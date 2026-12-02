@@ -240,6 +240,7 @@ class LocalIndex(TempDirCase):
         self.assertTrue(idx.keyword("pears"))
         self.assertEqual(len(idx.meaning([1.0] + [0.0] * 63)), 2)          # c.md got its vectors on retry
 
+    @unittest.skipIf(ix.fcntl is None, "no fcntl on this system")
     def test_lock_stops_a_second_refresh(self):
         import fcntl
         root = os.path.join(self.tmp, "n")
@@ -248,6 +249,35 @@ class LocalIndex(TempDirCase):
         with open(idx.path + ".lock", "a+") as f:
             fcntl.flock(f, fcntl.LOCK_EX)
             self.assertEqual(idx.refresh(), {"skipped": "locked"})
+
+    def test_refresh_without_fcntl_uses_a_lockfile(self):
+        root = os.path.join(self.tmp, "n")
+        os.mkdir(root)
+        idx = self.make(root, None)
+        run = idx.path + ".run"
+        with mock.patch.object(ix, "fcntl", None), mock.patch.object(ix, "msvcrt", None):
+            self.assertIn("added", idx.refresh())
+            self.assertFalse(os.path.exists(run))                       # released
+            open(run, "x").close()                                      # someone else holds it
+            self.assertEqual(idx.refresh(), {"skipped": "locked"})
+            self.assertTrue(os.path.exists(run))                        # not ours to remove
+            os.remove(run)
+            with mock.patch.object(idx, "_refresh", side_effect=RuntimeError("boom")):
+                self.assertRaises(RuntimeError, idx.refresh)
+            self.assertFalse(os.path.exists(run))                       # released after a failure too
+            self.assertIn("added", idx.refresh())
+
+    def test_refresh_without_fcntl_uses_msvcrt(self):
+        root = os.path.join(self.tmp, "n")
+        os.mkdir(root)
+        idx = self.make(root, None)
+        fake = mock.Mock(LK_NBLCK=2, LK_UNLCK=0)
+        with mock.patch.object(ix, "fcntl", None), mock.patch.object(ix, "msvcrt", fake):
+            self.assertIn("added", idx.refresh())
+            self.assertEqual([c.args[1:] for c in fake.locking.call_args_list], [(2, 1), (0, 1)])
+            fake.locking.side_effect = OSError("held")
+            self.assertEqual(idx.refresh(), {"skipped": "locked"})
+        self.assertFalse(os.path.exists(idx.path + ".run"))
 
     def test_vectors_are_checked(self):
         for bad in ([1.0, float("nan")], [0.0, 0.0], [1.0], [1.0, float("inf")], "x"):

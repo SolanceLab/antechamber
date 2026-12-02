@@ -14,7 +14,6 @@ Safety rules (review fixes 1, 2, 9, 10, 11, 12):
   - when a file changes or goes, files that skipped one of its ids are re-read, so a shared id never vanishes;
   - every skip (too big, binary, too many passages) is logged.
 """
-import fcntl
 import hashlib
 import itertools
 import json
@@ -26,6 +25,15 @@ import sqlite3
 import threading
 
 from .embedders import EmbedError, clean_vector, pack, unpack
+
+try:                                       # macOS and Linux
+    import fcntl
+except ImportError:                        # pragma: no cover - Windows
+    fcntl = None
+try:                                       # Windows
+    import msvcrt
+except ImportError:
+    msvcrt = None
 
 try:                                       # optional speed-up
     import numpy as _np
@@ -135,11 +143,13 @@ class Index:
         lock = os.fdopen(os.open(self.path + ".lock", os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o600), "a+")
         self._tighten()
         try:
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError:
+            release = _try_lock(lock, self.path + ".run")
+            if release is None:
                 return {"skipped": "locked"}
-            return self._refresh()
+            try:
+                return self._refresh()
+            finally:
+                release()
         finally:
             lock.close()
 
@@ -409,6 +419,36 @@ class Index:
     def count(self):
         with self._db() as db:
             return db.execute("SELECT COUNT(*) FROM passages").fetchone()[0]
+
+
+def _try_lock(lock, run_path):
+    """Take the refresh lock without waiting. Returns a function that releases it, or None when it is held.
+
+    fcntl (macOS, Linux): flock on the open lock file; closing the file releases it.
+    msvcrt (Windows): a one-byte lock at the start of the same file.
+    Neither: run_path is created exclusively and removed on release. A process killed mid-refresh leaves it
+    behind, and it must then be deleted by hand."""
+    if fcntl is not None:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return None
+        return lambda: None
+    if msvcrt is not None:
+        def locking(mode):
+            os.lseek(lock.fileno(), 0, os.SEEK_SET)       # the lock covers bytes from the current position
+            msvcrt.locking(lock.fileno(), mode, 1)
+        try:
+            locking(msvcrt.LK_NBLCK)
+        except OSError:
+            return None
+        return lambda: locking(msvcrt.LK_UNLCK)
+    try:
+        os.close(os.open(run_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+    except FileExistsError:
+        log.warning("index refresh skipped: %s exists (delete it if no refresh is running)", run_path)
+        return None
+    return lambda: os.remove(run_path)
 
 
 def file_sha256(path, opener=None, max_bytes=None):

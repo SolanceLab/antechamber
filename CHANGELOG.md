@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.4.2 — 2 December 2026
+
+- Fixed a crash on import on native Windows: the index no longer requires `fcntl`, and uses a Windows file lock for refreshes there. The rest of Antechamber is still untested on Windows.
+- The package and marketplace version numbers, left at 1.3.0, now match the plugin's.
+
 ## 1.4.1 — 23 November 2026
 
 Docs: What you need lists work-map as an optional source for the `workmap` store, next to vault-map and Graphify.

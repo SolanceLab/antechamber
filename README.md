@@ -23,7 +23,7 @@ Made by House of Solance · free for noncommercial use · credit required
 
 [Scriptorium](https://github.com/SolanceLab/scriptorium) writes entries and chat notes, and Antechamber finds notes and chat lines without writing anything.
 
-> 🆕 **New in 1.4.1:** What you need now lists work-map as an optional source for the `workmap` store, next to vault-map and Graphify.
+> 🆕 **New in 1.4.2:** A fix for a crash on import on native Windows (still untested as a whole), and one version number across the package and plugin files.
 
 <table>
 <tr>

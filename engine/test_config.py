@@ -1,8 +1,10 @@
 # Antechamber — Copyright (c) 2026 House of Solance. PolyForm Noncommercial 1.0.0. Required Notice: Copyright (c) 2026 House of Solance (https://github.com/SolanceLab)
 """Settings come from a file per machine, never from the code (12 Oct 2026).
 Run: python3 -m unittest test_config -v   (from engine/)"""
-import importlib, os, tempfile, unittest
+import importlib, json, os, tempfile, tomllib, unittest
 import config
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def load(path):
@@ -65,6 +67,25 @@ class Settings(unittest.TestCase):
         c = load("/nonexistent/antechamber.toml")
         self.assertEqual(c.INDEX_REFRESH_MINUTES, 15.0)
         self.assertEqual(set(c.raw()), {"_config_dir"})
+
+
+class Versions(unittest.TestCase):
+    def test_package_and_plugin_files_carry_one_version(self):
+        def read(*parts):
+            with open(os.path.join(REPO, *parts), "rb") as f:
+                return tomllib.load(f) if parts[-1].endswith(".toml") else json.load(f)
+
+        want = read("pyproject.toml")["project"]["version"]
+        market = read(".claude-plugin", "marketplace.json")
+        claude = read("plugin", ".claude-plugin", "plugin.json")
+        self.assertEqual(market["metadata"]["version"], want)
+        self.assertEqual([p["version"] for p in market["plugins"]], [want])
+        self.assertEqual(claude["version"], want)
+        self.assertEqual(read("plugin", ".codex-plugin", "plugin.json")["version"], want)
+        for servers in (claude["mcpServers"], read("plugin", ".mcp.json")["mcpServers"]):
+            args = servers["antechamber"]["args"]
+            self.assertEqual(args[args.index("--from") + 1],
+                             f"git+https://github.com/SolanceLab/antechamber@v{want}")
 
 
 if __name__ == "__main__":
