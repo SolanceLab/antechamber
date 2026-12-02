@@ -4,6 +4,7 @@
 
 - Fixed a crash on import on native Windows: the index no longer requires `fcntl`, and uses a Windows file lock for refreshes there. The rest of Antechamber is still untested on Windows.
 - The package and marketplace version numbers, left at 1.3.0, now match the plugin's.
+- Thanks to Lady Viper & Piper for catching and reporting both while testing Antechamber with Hermes.
 
 ## 1.4.1 — 23 November 2026
 
