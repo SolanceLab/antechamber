@@ -23,7 +23,7 @@ Made by House of Solance · free for noncommercial use · credit required
 
 [Scriptorium](https://github.com/SolanceLab/scriptorium) writes entries and chat notes, and Antechamber finds notes and chat lines without writing anything.
 
-> 🆕 **New in 1.4.2:** A fix for a crash on import on native Windows (still untested as a whole), and one version number across the package and plugin files.
+> 🆕 **New in 1.5.0:** a User info shelf for the notebook Scriptorium writes about you, one key per channel, and private sections kept out of the rooms you exclude.
 
 <table>
 <tr>

@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.5.0 — 5 December 2026
+
+- A **User info** shelf: it reads the notebook about you that Scriptorium 2.1.0 writes (`[[adapters.user_info]]`, see `docs/settings.md`). Each fact and each starting-page section is one item, ranked like everything else, with no reserved place.
+- One key per channel (`[mcp.channel_keys]`): the channel comes from the key the caller holds, never from a name it sends. A local stdio server takes its channel from `ANTECHAMBER_CHANNEL`.
+- Private sections stay out of the rooms you exclude: a channel listed on Scriptorium's **You** page, or a caller with no verified channel, gets no private fact, no private starting-page section, and none of the chat lines a private fact quotes, in recall, store search and item opening. A removed private fact keeps its chat line hidden. Changes apply on the next request.
+- Limits: the same thing said in an uncited message or another store can still appear. The User info shelf searches by words, not meaning.
+
 ## 1.4.2 — 2 December 2026
 
 - Fixed a crash on import on native Windows: the index no longer requires `fcntl`, and uses a Windows file lock for refreshes there. The rest of Antechamber is still untested on Windows.
