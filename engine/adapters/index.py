@@ -343,7 +343,7 @@ class Index:
         sims.sort(key=lambda s: (-s[0], s[1]))
         return [(ids[i], s) for s, i in sims[:k]]
 
-    def keyword(self, question, k=WORDS_K):
+    def keyword(self, question, k=WORDS_K, allowed_ids=None):
         """Passage ids holding the question's rarest words, best first."""
         qw = words(question)
         if not qw:
@@ -357,12 +357,13 @@ class Index:
                     continue
                 idf = math.log(1 + total / len(rows))
                 for (pid,) in rows:
-                    score[pid] = score.get(pid, 0.0) + idf
+                    if allowed_ids is None or pid in allowed_ids:
+                        score[pid] = score.get(pid, 0.0) + idf
         return sorted(score.items(), key=lambda kv: (-kv[1], kv[0]))[:k]
 
-    def search(self, question, qvec, limit=20):
+    def search(self, question, qvec, limit=20, keyword_ids=None):
         """One ranked list of passage rows: meaning and words fused by rank (k=60). qvec None -> words only."""
-        lists = [self.keyword(question)]
+        lists = [self.keyword(question, allowed_ids=keyword_ids)]
         if qvec is not None:
             lists.insert(0, self.meaning(qvec))
         score = {}
@@ -512,7 +513,7 @@ def mark_degraded(ctx, iid):
         pass
 
 
-def local_shelf(iid, index, embedder, to_item, limit=20):
+def local_shelf(iid, index, embedder, to_item, limit=20, keyword_ids=None):
     """One FnShelf over a local Index: meaning + words fused inside, one ranked list of items out."""
     from shelves import FnShelf
 
@@ -525,7 +526,9 @@ def local_shelf(iid, index, embedder, to_item, limit=20):
             except Exception as e:                    # words still answer; recall reports `degraded`
                 log.warning("adapter %s: question embedding failed (%s); answering by words only", iid, e)
                 mark_degraded(ctx, iid)
-        return [to_item(r) for r in index.search(q, qvec, limit)]
+        ids = keyword_ids(ctx) if keyword_ids is not None else None
+        rows = index.search(q, qvec, limit, keyword_ids=ids)
+        return [to_item(r) for r in rows]
 
     # Fusion is by RANK, never by score (a design rule of this engine). Coverage (share of the question's
     # rarity-weighted words in the passage) only BREAKS EXACT TIES: the nudge (< 1e-6 of a vote) can never reorder

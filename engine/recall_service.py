@@ -56,7 +56,14 @@ def route_recall(h, qs):
         if early is not None: return h._send(200, early)
         extras.update(more or {})
     try:
-        out=antechamber_recall.recall(q, n=n, windows=False)
+        headers = getattr(h, "headers", None) or {}
+        auth = headers.get("Authorization")
+        if auth:
+            from mcp_http import channel_for_bearer, channel_keys
+            channel = channel_for_bearer(auth, channel_keys())
+            out = antechamber_recall.recall(q, n=n, windows=False, channel=channel)
+        else:
+            out = antechamber_recall.recall(q, n=n, windows=False)
         # v2.2 DATES: the resolved dates ride inside the line text, so every renderer shows them with no
         # change of its own: "...yesterday...  (yesterday = Sunday 7 May 2023)"
         for w in out["winners"]:

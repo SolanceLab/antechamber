@@ -6,6 +6,7 @@ mcp_http's (recall, search_store, open_item) plus setup_stores and look_for_stor
 settings file at start; their indexes refresh in a background thread, never inside a call.
 Standard library only."""
 import json
+import os
 import sys
 
 if __name__ == "__main__":        # run directly (python3 mcp_stdio.py): set the plugin environment before config is read
@@ -35,7 +36,7 @@ def handle(msg):
                 return mcp_http._result(msg["id"], fn(params.get("arguments") or {}))
             if name in HOLD and not S.configured():
                 return mcp_http._result(msg["id"], mcp_http._text(S.NO_STORES))
-    return mcp_http.handle(msg, remote=False)
+    return mcp_http.handle(msg, channel=os.environ.get("ANTECHAMBER_CHANNEL", "").strip() or None)
 
 
 def handle_line(line):

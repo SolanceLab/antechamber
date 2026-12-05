@@ -15,7 +15,7 @@ from .chats import FORMATS
 from .pgvector import validate as pg_validate
 
 KNOWN_TOP = {"embedder", "index", "adapters", "_config_dir"}
-KINDS = ("notes", "chats", "chatnotes", "service", "pgvector", "vaultmap", "codemap", "workmap")
+KINDS = ("user_info", "notes", "chats", "chatnotes", "service", "pgvector", "vaultmap", "codemap", "workmap")
 
 
 def load_config(path):
@@ -57,7 +57,7 @@ def check(cfg):
         if any(not isinstance(inst, dict) for inst in entries):
             probs.append(f"[[adapters.{k}]] entries must be tables")
     if not insts:
-        probs.append("no adapters configured: add at least one [[adapters.notes]], [[adapters.chats]], "
+        probs.append("no adapters configured: add at least one [[adapters.user_info]], [[adapters.notes]], [[adapters.chats]], "
                      "[[adapters.chatnotes]], [[adapters.service]], [[adapters.pgvector]], [[adapters.vaultmap]], [[adapters.codemap]] or [[adapters.workmap]] table")
 
     # ids: present, well-formed, unique across every adapter
@@ -95,8 +95,8 @@ def check(cfg):
     elif needs_vec:
         probs.append("the pgvector adapter needs an [embedder] table")
 
-    # index dir: only needed by notes/chats/chatnotes
-    if any(k in ("notes", "chats", "chatnotes") for k, _ in insts):
+    # index dir: only needed by local indexed adapters
+    if any(k in ("user_info", "notes", "chats", "chatnotes") for k, _ in insts):
         d = _path(base, ((cfg.get("index") or {}).get("dir")) or ix.default_dir())
         try:
             os.makedirs(d, exist_ok=True)
@@ -108,7 +108,7 @@ def check(cfg):
     for k, inst in insts:
         iid = inst.get("id", "?")
         where = f"[[adapters.{k}]] {iid}"
-        if k == "notes":
+        if k in ("notes", "user_info"):
             if not inst.get("folder"):
                 probs.append(f"{where}: folder is missing")
             elif not os.path.isdir(_path(base, inst["folder"])):

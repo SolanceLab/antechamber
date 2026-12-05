@@ -49,6 +49,7 @@ from dates import resolve_relative, day_label, _day, _NUM, _WEEKDAYS, _REL  # no
 from embed import embed
 qwen = embed            # the name tests and harnesses patch or import
 from concurrent.futures import ThreadPoolExecutor
+from adapters.user_info import Visibility
 from shelves import Shelf, FnShelf, Ctx, KINDS, register_kind   # noqa: F401
 
 EMBED_TIMEOUT = 3      # s — the caller gives the whole recall a few seconds; a hung embedder must not eat it
@@ -76,7 +77,7 @@ _env_seats = os.environ.get("ANTECHAMBER_EXTRA_SEATS")
 EXTRA_SEATS = (int(_env_seats) if _env_seats else 0) if _env_seats is not None else int(C.get("recall", "extra_seats", 3))
 EXTRA_SEATS = EXTRA_SEATS if EXTRA_SEAT_NS else 0
 SHELVES = {}
-PUBLIC_KINDS = ("notes", "chats", "chatnotes", "service", "pgvector", "vaultmap", "codemap", "workmap")   # = adapters/check.py KINDS
+PUBLIC_KINDS = ("user_info", "notes", "chats", "chatnotes", "service", "pgvector", "vaultmap", "codemap", "workmap")   # = adapters/check.py KINDS
 
 
 def install(adapters):
@@ -88,8 +89,9 @@ def install(adapters):
 
 
 def default_shelves():
-    """Every registered adapter that recall searches unless told otherwise, in registry order (= tie order)."""
-    return tuple(s for s, a in SHELVES.items() if a.default)
+    """The default pool, with User info first and other shelves in registry order."""
+    defaults = [a for a in SHELVES.values() if a.default]
+    return tuple(a.name for a in sorted(defaults, key=lambda a: not hasattr(a, "notebook_path")))
 
 
 def _import_root():
@@ -101,7 +103,7 @@ def _import_root():
 
 def load_configured(specs=None, cfg=None, embedder=None):
     """Install the adapters the settings file names: first every [shelves] adapters entry ("module:attr" -> an
-    ordered list of Shelf), then the public adapters of its [[adapters.notes|chats|chatnotes|service|pgvector|vaultmap|codemap|workmap]] tables, in
+    ordered list of Shelf), then the public adapters of its [[adapters.user_info|notes|chats|chatnotes|service|pgvector|vaultmap|codemap|workmap]] tables, in
     config order. `cfg` (default: the settings file, C.raw()) and `embedder` (default: its [embedder] table) are
     for tests and demos. The public set is replaced as a whole on every call: built and validated first, then
     swapped in. An import error or a bad adapter setting raises: a recall service without its shelves must
@@ -200,7 +202,7 @@ CHRONO = os.environ.get("ANTECHAMBER_CHRONO") == "on"
 WIDE_N = int(os.environ.get("ANTECHAMBER_WIDE_N", "16"))
 
 
-def recall(q, db=None, n=N_DEFAULT, shelves=None, windows=True, links=None, solo=False):
+def recall(q, db=None, n=N_DEFAULT, shelves=None, windows=True, links=None, solo=False, channel=None):
     """Return {"query", "winners": [...], "shelves": {name: pool_size}, "failed": [names]}.
 
     Each winner is written out by the renderer registered for its kind (register_kind); an unregistered kind
@@ -221,6 +223,7 @@ def recall(q, db=None, n=N_DEFAULT, shelves=None, windows=True, links=None, solo
     for s, a in SHELVES.items():          # shelves that ride along with one being searched
         if not solo and a.rides_with and a.rides_with in shelves and s not in shelves and a.active():
             shelves += (s,)
+    visibility = Visibility(SHELVES.values(), channel)
     with ThreadPoolExecutor(len(shelves) + 1) as ex:
         # One bounded embed, started alongside the shelves that don't need it. Shelves that need the
         # fingerprint wait on it; the others never do. A failed or hung embed fails those shelves once —
@@ -228,6 +231,7 @@ def recall(q, db=None, n=N_DEFAULT, shelves=None, windows=True, links=None, solo
         emb = ex.submit(qwen, q, EMBED_TIMEOUT) if any(SHELVES[s].needs_vector for s in shelves) else None
         vec = lambda: "[" + ",".join(str(x) for x in emb.result()) + "]"
         ctx = Ctx(db, q, vec, q_raw=q_asked, pool=POOL)
+        ctx.notebook_items = visibility.items
         futs = {s: ex.submit(SHELVES[s].search, ctx) for s in shelves}
         pools, failed = {}, []
         for s, f in futs.items():
@@ -245,6 +249,7 @@ def recall(q, db=None, n=N_DEFAULT, shelves=None, windows=True, links=None, solo
         failed = [f"{s}_stale" if s in stale_names else s for s in failed]
     if failed and not any(pools.values()):
         raise AllShelvesFailed(",".join(failed))
+    pools = {s: visibility.filter_pool(SHELVES[s], pool) for s, pool in pools.items()}
     if solo:
         links = False
     elif links is None:
@@ -253,7 +258,7 @@ def recall(q, db=None, n=N_DEFAULT, shelves=None, windows=True, links=None, solo
         for s, a in SHELVES.items():      # shelves that start from another shelf's results
             if a.seeded_by and pools.get(a.seeded_by):
                 try:
-                    pools[s] = a.search_from(pools[a.seeded_by], ctx)
+                    pools[s] = visibility.filter_pool(a, a.search_from(pools[a.seeded_by], ctx))
                 except Exception:
                     pools[s] = []
                     failed.append(s)

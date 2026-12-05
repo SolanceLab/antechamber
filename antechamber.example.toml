@@ -4,10 +4,15 @@
 
 [service]                      # the local recall service (listens on 127.0.0.1 only)
 port = 8790
-extensions = ["mcp_http:register"]   # mounts POST /mcp; it stays off until [mcp] key is set
+extensions = ["mcp_http:register"]   # mounts POST /mcp; local access needs a bearer key
 
 [mcp]
 key = ""                       # or leave empty and set ANTECHAMBER_MCP_KEY in the environment
+
+# Keys are environment-variable names. Values are the channel names saved in the notebook.
+# [mcp.channel_keys]
+# ANTECHAMBER_DESKTOP_KEY = "desktop"
+# ANTECHAMBER_GROUP_KEY = "group"
 
 [embedder]                     # optional; without it notes and chats are searched by words only
 backend = "ollama"             # or "openai" (any OpenAI-compatible /embeddings endpoint)
@@ -37,6 +42,12 @@ folder = "~/notes"             # a folder of markdown notes (glob = "**/*.md" by
 # name = "Assistant chats"
 # path = "~/exports/claude"    # an export file, or a folder holding conversations*.json
 # format = "claude"            # or "chatgpt"
+
+# Owner notebook. The folder contains Scriptorium's you.json.
+# [[adapters.user_info]]
+# id = "user-info"
+# name = "User info"
+# folder = "~/chatnotes"
 
 # Chat notes from Scriptorium (https://github.com/SolanceLab/scriptorium) or a compatible writer.
 # Use one key: [[adapters.chatnotes]] or its legacy alias [[adapters.memories]].

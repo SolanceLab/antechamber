@@ -3,8 +3,8 @@
 
 Tools: `recall` (one question, the winners from every configured store), `search_store` (the same, one store) and
 `open_item` (one item in full, for stores that can open items), all as readable text.
-Off unless a key is set: [mcp] key = "..." in the settings file, or the ANTECHAMBER_MCP_KEY environment
-variable. Every request must carry `Authorization: Bearer <key>`. The service only listens on 127.0.0.1 and
+Local access requires a configured bearer key, either ANTECHAMBER_MCP_KEY (legacy) or a channel key
+listed under [mcp.channel_keys]. The service only listens on 127.0.0.1 and
 refuses requests whose Host or Origin is not local (recall_service.local_request), against DNS rebinding.
 A failing store's error text (which can name local paths) goes back to this keyed local client only.
 Standard library only."""
@@ -14,6 +14,7 @@ import os
 
 import config as C
 import antechamber_recall
+from adapters.user_info import Visibility
 
 TOOL = {
     "name": "recall",
@@ -68,6 +69,26 @@ def key():
     return os.environ.get("ANTECHAMBER_MCP_KEY") or C.get("mcp", "key", "")
 
 
+def channel_keys():
+    """Read bearer values from the server environment, never the tool arguments."""
+    configured = C.get("mcp", "channel_keys", {})
+    if not isinstance(configured, dict):
+        return []
+    return [(secret, channel.strip()) for env, channel in configured.items()
+            if isinstance(channel, str) and channel.strip() and (secret := os.environ.get(env))]
+
+
+def bearer_matches(header, secret):
+    return bool(secret) and hmac.compare_digest(header.encode(), f"Bearer {secret}".encode())
+
+
+def channel_for_bearer(header, keys):
+    if not header or bearer_matches(header, key()):
+        return None
+    matches = {channel for secret, channel in keys if bearer_matches(header, secret)}
+    return next(iter(matches)) if len(matches) == 1 else None
+
+
 def format_winners(out):
     """Winners as numbered plain text: date, source, title/section, then the text or the conversation lines."""
     ws = out.get("winners") or []
@@ -119,7 +140,9 @@ def _limit(args):
         return 8
 
 
-def _run_recall(q, n, remote, **kw):
+def _run_recall(q, n, remote, channel=None, **kw):
+    if channel is not None:
+        kw["channel"] = channel
     try:
         out = antechamber_recall.recall(q, n=n, windows=True, **kw)   # windows=True: how every published number was measured
     except Exception as e:  # a store failing must come back as a tool error, never a dropped connection
@@ -127,35 +150,35 @@ def _run_recall(q, n, remote, **kw):
     return _text(format_winners(out))
 
 
-def _tool_recall(args, remote):
+def _tool_recall(args, remote, channel):
     q = str(args.get("query") or "").strip()
     if not q:
         return _text("query is required", True)
-    return _run_recall(q, _limit(args), remote)
+    return _run_recall(q, _limit(args), remote, channel=channel)
 
 
-def _tool_search_store(args, remote):
+def _tool_search_store(args, remote, channel):
     store, q = str(args.get("store") or "").strip(), str(args.get("query") or "").strip()
     names = sorted(antechamber_recall.SHELVES)
     if store not in names:
         return _text(f'unknown store: {store[:80]!r}. Valid stores: {", ".join(names) or "(none)"}', True)
     if not q:
         return _text("query is required", True)
-    return _run_recall(q, _limit(args), remote, shelves=[store], solo=True)
+    return _run_recall(q, _limit(args), remote, shelves=[store], solo=True, channel=channel)
 
 
-def _tool_open_item(args, remote):
+def _tool_open_item(args, remote, channel):
     store, item_id = str(args.get("store") or "").strip(), str(args.get("id") or "").strip()
     names = sorted(antechamber_recall.SHELVES)
     if store not in names:
         return _text(f'unknown store: {store[:80]!r}. Valid stores: {", ".join(names) or "(none)"}', True)
     if not item_id:
         return _text("id is required", True)
-    opener = getattr(antechamber_recall.SHELVES[store], "open", None)
-    if not callable(opener):
+    shelf = antechamber_recall.SHELVES[store]
+    if not callable(getattr(shelf, "open", None)) and not getattr(shelf, "notebook_path", None):
         return _text("this store cannot open items; use recall", True)
     try:
-        text = opener(item_id)
+        text = Visibility(antechamber_recall.SHELVES.values(), channel).open_item(shelf, item_id)
     except Exception as e:   # refused ids, missing items: generic text only, never a local path
         return _text("could not open that item" + ("" if remote or not isinstance(e, ValueError) else f": {e}"), True)
     if not isinstance(text, str) or not text.strip():
@@ -165,7 +188,7 @@ def _tool_open_item(args, remote):
     return _text(text)
 
 
-def handle(msg, remote=False):
+def handle(msg, remote=False, channel=None):
     """One JSON-RPC message -> its response dict, or None for a notification."""
     if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0" or not isinstance(msg.get("method"), str):
         return _error(msg.get("id") if isinstance(msg, dict) else None, -32600, "invalid request")
@@ -185,17 +208,20 @@ def handle(msg, remote=False):
         fn = {"recall": _tool_recall, "search_store": _tool_search_store, "open_item": _tool_open_item}.get(name)
         if fn is None:
             return _error(rid, -32602, f'unknown tool: {name}')
-        return _result(rid, fn(params.get("arguments") or {}, remote))
+        return _result(rid, fn(params.get("arguments") or {}, remote, channel))
     return _error(rid, -32601, f"method not found: {method}")
 
 
 def route_mcp(h):
-    if not getattr(h, "remote_identity", None):          # a verified Access request (the remote door) needs no key
-        k = key()
-        if not k:
-            return _reply(h, 503, {"error": "MCP is off: set [mcp] key in the settings file or ANTECHAMBER_MCP_KEY"})
-        got = h.headers.get("Authorization") or ""
-        if not hmac.compare_digest(got.encode(), f"Bearer {k}".encode()):
+    remote = bool(getattr(h, "remote_identity", None))
+    keys = channel_keys()
+    header = h.headers.get("Authorization") or ""
+    channel = channel_for_bearer(header, keys)
+    if not remote:    # a verified Access request can use the tools without a channel key
+        legacy_key = key()
+        if not legacy_key and not keys:
+            return _reply(h, 503, {"error": "MCP is off: configure a bearer key"})
+        if channel is None and not bearer_matches(header, legacy_key):
             return _reply(h, 401, {"error": "unauthorized"})
     try:
         size = int(h.headers.get("Content-Length") or 0)
@@ -209,9 +235,9 @@ def route_mcp(h):
     if isinstance(body, list):
         if not body:
             return _reply(h, 400, _error(None, -32600, "empty batch"))
-        answers = [a for a in (handle(m, bool(getattr(h, "remote_identity", None))) for m in body) if a is not None]
+        answers = [a for a in (handle(m, remote, channel) for m in body) if a is not None]
         return _reply(h, 202) if not answers else _reply(h, 200, answers)
-    answer = handle(body, bool(getattr(h, "remote_identity", None)))
+    answer = handle(body, remote, channel)
     return _reply(h, 202) if answer is None else _reply(h, 200, answer)
 
 

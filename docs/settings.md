@@ -7,11 +7,12 @@ The service reads one settings file: `~/.config/antechamber/config.toml` (the pl
 | Section | What it sets |
 |---|---|
 | `[service]` | `port` (default 8790); `extensions = ["mcp_http:register"]` mounts the MCP endpoint |
-| `[mcp]` | `key`: the bearer key for POST /mcp. Empty = MCP off |
+| `[mcp]` | `key`: legacy bearer key for POST /mcp, also read from `ANTECHAMBER_MCP_KEY` |
+| `[mcp.channel_keys]` | maps a server environment variable holding a bearer key to its channel name |
 | `[embedder]` | `backend` (`ollama` or `openai`), `url`, `model`, `dims`; `api_key_env` names an environment variable, never the key |
 | `[index]` | `dir` for the local search indexes; `refresh_minutes` (default 15) |
 | `[recall]` | `extra_seat_shelves`, `extra_seats` (default 3): reserved seats, below |
-| `[[adapters.*]]` | one table per store: `notes`, `chats`, `chatnotes`, `vaultmap`, `codemap`, `workmap`, `service`, `pgvector` (`codemap` reads a code map written by [Graphify](https://github.com/Graphify-Labs/graphify) with `graphify extract <dir> --code-only`: `graph = "path/to/graph.json"`; `workmap` reads the decisions, pipeline items, tasks and ships that [work-map](https://github.com/SolanceLab/work-map) indexes: `work_map = "path/to/work_map.py"`, `config = "path/to/work-map.json"`, optional `work_map_sha256`) |
+| `[[adapters.*]]` | one table per store: `user_info`, `notes`, `chats`, `chatnotes`, `vaultmap`, `codemap`, `workmap`, `service`, `pgvector` (`codemap` reads a code map written by [Graphify](https://github.com/Graphify-Labs/graphify) with `graphify extract <dir> --code-only`: `graph = "path/to/graph.json"`; `workmap` reads the decisions, pipeline items, tasks and ships that [work-map](https://github.com/SolanceLab/work-map) indexes: `work_map = "path/to/work_map.py"`, `config = "path/to/work-map.json"`, optional `work_map_sha256`) |
 
 Each adapter's file in `engine/adapters/` documents its full table. Ids are lower-case letters, digits, `-` or `_`, and never change once chosen.
 
@@ -28,3 +29,28 @@ Measured on our notes: vault notes in the final results went from 0 to 7 of 24 o
 ### Chat notes
 
 Use `[[adapters.chatnotes]]` for a folder of chat notes such as those written by [Scriptorium](https://github.com/SolanceLab/scriptorium). Existing `[[adapters.memories]]` tables work as an alias. Use one spelling per config and keep the existing store `id` when switching. The `[[adapters.notes]]` adapter still reads Markdown and text folders.
+
+### User info
+
+Point the shelf at the folder containing Scriptorium's `you.json`:
+
+```toml
+[[adapters.user_info]]
+id = "user-info"
+name = "User info"
+folder = "~/chatnotes"
+```
+
+Recall ranks each fact and each non-empty starting-page section alongside the other shelves. Facts include the original quote, date, and source. The shelf uses a local word index, refreshed on the usual schedule. The notebook supplies current visibility on every request, including when it changes between refreshes.
+
+Give each HTTP channel its own bearer key. Put the keys in the server environment and map their variable names to the same channel names you use on Scriptorium's **You** page:
+
+```toml
+[mcp.channel_keys]
+ANTECHAMBER_DESKTOP_KEY = "desktop"
+ANTECHAMBER_GROUP_KEY = "group"
+```
+
+The client sends its assigned key in the `Authorization: Bearer` header. Keep channel keys distinct from one another and from the shared MCP key. The shared key and Cloudflare Access alone give no channel identity. For local stdio, set `ANTECHAMBER_CHANNEL` in the server's trusted launch environment to the assigned channel name. Tool arguments and channel-name headers have no effect on identity.
+
+A channel excluded on the **You** page, or a caller without a verified channel, sees only shared notebook entries. Private facts' cited message IDs, including recorded aliases, are also hidden from the built-in chat and chat-notes adapters. The filter covers chat windows and whole-conversation opens. A missing or unreadable configured notebook temporarily hides results from those adapters because their private citations cannot be checked. The same information can still appear in an uncited message or another store.

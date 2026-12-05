@@ -240,7 +240,7 @@ def make_to_item(iid, name):
 
 def make_open(index):
     """id -> the memory's full text plus the conversation lines it points at (MCP open_item)."""
-    def open_memory(item_id):
+    def open_memory(item_id, allows_message=None):
         rows = index.rows([str(item_id)])
         if not rows:
             raise ValueError("not found")
@@ -248,6 +248,9 @@ def make_open(index):
             meta = json.loads(rows[0].get("metadata") or "{}")
         except ValueError:
             meta = {}
+        if allows_message is not None and (not allows_message(rows[0]["id"]) or
+                not all(allows_message(mid) for mid in meta.get("source_line_ids", ()))):
+            raise ValueError("not found")
         out = [rows[0].get("text") or ""]
         lines = meta.get("lines") or []
         if lines:
@@ -289,7 +292,7 @@ def from_config(cfg, embedder=None):
                             make_reader(export, mex), max_passages=int(inst.get("max_passages", 5000)),
                             max_bytes=mx, opener=open_nofollow, export_path=export)
         shelf = ix.local_shelf(iid, index, embedder, make_to_item(iid, name), int(inst.get("limit", 20)))
-        shelf.open = make_open(index)   # read only by the MCP open_item tool
+        shelf.open_visible = shelf.open = make_open(index)
         shelf.redundant_with = list(red)   # declared for seating; recall does not act on it yet
         shelves.append(shelf)
     return shelves

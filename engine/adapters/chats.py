@@ -247,9 +247,10 @@ OPEN_STOP = 25_000   # stop reading a thread past this many characters; the MCP 
 
 def make_open(index):
     """id -> the whole conversation that message belongs to, as 'sender: text' lines (MCP open_item)."""
-    def open_thread(item_id):
+    def open_thread(item_id, allows_message=None):
         rows = index.rows([str(item_id)])
-        if not rows or rows[0].get("thread") is None:
+        if (not rows or rows[0].get("thread") is None
+                or (allows_message is not None and not allows_message(rows[0]["id"]))):
             raise ValueError("not found")
         lines, size, pos = [], 0, 0
         while size <= OPEN_STOP:   # page through the thread and stop once the caller's cap is passed (bounded memory)
@@ -257,6 +258,8 @@ def make_open(index):
             if not page:
                 break
             for m in page:
+                if allows_message is not None and not allows_message(m["id"]):
+                    continue
                 line = f'[{m.get("sender") or "?"}]: {m.get("text") or ""}'
                 lines.append(line)
                 size += len(line) + 1
@@ -291,6 +294,6 @@ def from_config(cfg, embedder=None):
                          make_reader(fmt, mx), max_passages=int(inst.get("max_passages", 2_000_000)), max_bytes=mx,
                          opener=open_nofollow)
         shelf = ix.local_shelf(iid, index, embedder, make_to_item(iid, name, index), int(inst.get("limit", 20)))
-        shelf.open = make_open(index)   # read only by the MCP open_item tool
+        shelf.open_visible = shelf.open = make_open(index)
         shelves.append(shelf)
     return shelves

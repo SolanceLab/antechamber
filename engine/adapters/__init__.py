@@ -24,6 +24,10 @@ Config shape (TOML):
     path = "~/exports/claude"
     format = "claude"              # or "chatgpt"
 
+    [[adapters.user_info]]         # owner notebook written by Scriptorium
+    id = "user-info"
+    folder = "~/chatnotes"         # folder containing you.json
+
     [[adapters.chatnotes]]         # chat notes (see memories.py for the file format)
     id = "memories"
     folder = "~/memories"
@@ -85,11 +89,12 @@ log = logging.getLogger("antechamber.adapters")
 
 
 def load(cfg, embedder=None):
-    """Every configured public adapter -> shelves, in config order by kind (notes, chats, chatnotes, service, vaultmap, codemap, workmap, pgvector).
+    """Every configured public adapter -> shelves, in config order by kind (user_info, notes, chats, chatnotes, service, vaultmap, codemap, workmap, pgvector).
     The pgvector module (and psycopg) is only imported when a pgvector adapter is configured."""
-    from . import notes, chats, service, memories, vaultmap, codemap, workmap
+    from . import notes, chats, service, memories, vaultmap, codemap, workmap, user_info
     a = (cfg or {}).get("adapters") or {}
-    out = (notes.from_config(cfg, embedder) + chats.from_config(cfg, embedder) + memories.from_config(cfg, embedder)
+    out = ((user_info.from_config(cfg) if a.get("user_info") else [])
+           + notes.from_config(cfg, embedder) + chats.from_config(cfg, embedder) + memories.from_config(cfg, embedder)
            + service.from_config(cfg) + vaultmap.from_config(cfg) + codemap.from_config(cfg)
            + workmap.from_config(cfg))
     if a.get("pgvector"):
