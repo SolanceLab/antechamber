@@ -1,5 +1,5 @@
 # Antechamber — Copyright (c) 2026 House of Solance. PolyForm Noncommercial 1.0.0. Required Notice: Copyright (c) 2026 House of Solance (https://github.com/SolanceLab)
-"""Scriptorium's owner notebook, with live section visibility and a local word index."""
+"""Scriptorium's owner notebook, with live per-fact visibility and an allowed-rooms filter."""
 
 import json
 import os
@@ -15,10 +15,14 @@ def read_notebook(path):
     with open_nofollow(path) as f:
         doc = json.load(f)
     if not isinstance(doc, dict) or any(not isinstance(doc.get(k), list)
-                                        for k in ("sections", "facts", "excluded_channels")):
+                                        for k in ("sections", "facts")):
         raise ValueError("invalid notebook")
-    if any(not isinstance(channel, str) or not channel.strip() for channel in doc["excluded_channels"]):
-        raise ValueError("invalid channel exclusions")
+    allowed = doc.get("allowed_channels")
+    if allowed is not None and (
+        not isinstance(allowed, list)
+        or any(not isinstance(channel, str) or not channel.strip() for channel in allowed)
+    ):
+        raise ValueError("invalid allowed channels")
     return doc
 
 
@@ -30,14 +34,11 @@ def notebook_items(doc):
     """Yield (private, item, source message ids) for every searchable entry."""
     sections = {}
     for section in doc["sections"]:
-        private = section["private"]
-        if not isinstance(private, bool):
-            raise ValueError("invalid section visibility")
         if section["id"] in sections:
             raise ValueError("duplicate section id")
         sections[section["id"]] = section
         if section["starting_page"].strip():
-            yield private, live_item({
+            yield False, live_item({
                 "id": f'starting-page/{section["id"]}', "text": section["starting_page"],
                 "section": section["name"],
             }), ()
@@ -48,6 +49,10 @@ def notebook_items(doc):
         if not isinstance(fact_id, str) or fact_id.startswith("starting-page/") or fact_id in fact_ids:
             raise ValueError("invalid or duplicate fact id")
         fact_ids.add(fact_id)
+        raw_private = fact.get("private")
+        if raw_private is not None and not isinstance(raw_private, bool):
+            raise ValueError("invalid fact visibility")
+        private = raw_private is not False
         section = sections[fact["section"]]
         source = fact["source"]
         aliases = source["message_ids"]
@@ -57,7 +62,7 @@ def notebook_items(doc):
         if any(not isinstance(mid, str) or not mid for mid in message_ids):
             raise ValueError("invalid message id")
         label = " / ".join(filter(None, (source["site"], source.get("title") or source["conversation_id"])))
-        yield section["private"], live_item({
+        yield private, live_item({
             "id": fact_id, "text": f'{fact["fact"]}\n{fact["quote"]}',
             "section": section["name"], "date": fact.get("said_on") or fact.get("recorded_on"),
             "source": label, "metadata": {"source": source},
@@ -65,14 +70,13 @@ def notebook_items(doc):
 
 
 def removed_private_ids(doc):
-    """Message ids cited by removed facts that sat in a private section. Removing a fact does not make the
-    chat line it quoted public; a removal record whose section is missing or unknown counts as private."""
-    public = {section["id"] for section in doc["sections"] if section.get("private") is False}
+    """Message ids cited by removed private facts. Removing a fact does not make the
+    chat line it quoted public; a removal record without an explicit private=False counts as private."""
     ids = set()
     for entry in doc.get("removed", []):
         if not isinstance(entry, dict):
             continue
-        if entry.get("section") in public:   # only a section known to be public lets the line show
+        if entry.get("private") is False:
             continue
         source = entry.get("source") or {}
         for mid in (source.get("message_id"), *(source.get("message_ids") or ())):
@@ -108,8 +112,8 @@ class Visibility:
             self.items[shelf.name] = visible = {}
             try:
                 doc = read_notebook(path)
-                excluded = {c.strip().casefold() for c in doc["excluded_channels"]}
-                private_allowed = bool(channel) and channel.strip().casefold() not in excluded
+                allowed = {c.strip().casefold() for c in (doc.get("allowed_channels") or [])}
+                private_allowed = bool(channel) and channel.strip().casefold() in allowed
                 if not private_allowed:
                     self.denied_ids.update(removed_private_ids(doc))
                 for private, item, ids in notebook_items(doc):

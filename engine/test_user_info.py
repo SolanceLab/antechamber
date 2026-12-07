@@ -23,15 +23,15 @@ class UserInfo(unittest.TestCase):
         self.notebook = root / "you.json"
         self.doc = {
             "sections": [
-                {"id": "hobbies", "name": "Hobbies", "private": False, "starting_page": "Canoeing checklist"},
-                {"id": "home", "name": "Home", "private": True, "starting_page": "Moonstone cupboard"},
+                {"id": "hobbies", "name": "Hobbies", "starting_page": "Canoeing checklist"},
+                {"id": "home", "name": "Home", "starting_page": "Moonstone cupboard"},
             ],
-            "excluded_channels": ["group"],
+            "allowed_channels": ["desktop"],
             "facts": [
                 self.fact("fact-hobby", "hobbies", "I collect astrolabes", "Astrolabes are my favourite",
-                          "hobby-turn"),
+                          "hobby-turn", private=False),
                 self.fact("fact-home", "home", "I keep a sunstone", "My sunstone lives here",
-                          "capture-turn", aliases=["export-turn"]),
+                          "capture-turn", aliases=["export-turn"], private=True),
             ],
         }
         self.save_notebook()
@@ -78,9 +78,10 @@ class UserInfo(unittest.TestCase):
         refreshed = adapters.refresh_all(recall.PUBLIC_SHELVES)
         self.assertTrue(all("error" not in result for result in refreshed.values()), refreshed)
 
-    def fact(self, fact_id, section, fact, quote, message, aliases=()):
+    def fact(self, fact_id, section, fact, quote, message, aliases=(), private=True):
         return {"id": fact_id, "section": section, "fact": fact, "quote": quote, "status": "automatic",
-                "said_on": "2026-12-01", "recorded_on": "2026-12-03", "message_keys": ["scriptorium-digest"],
+                "private": private, "said_on": "2026-12-01", "recorded_on": "2026-12-03",
+                "message_keys": ["scriptorium-digest"],
                 "source": {"site": "claude", "conversation_id": "conversation", "title": "Weekend chat",
                            "message_id": message, "message_ids": [message, *aliases]}}
 
@@ -117,12 +118,14 @@ class UserInfo(unittest.TestCase):
         self.assertIn("2026-12-01 · claude / Weekend chat", text)
         self.assertIn("Canoeing checklist", self.content("search_store", store="user-info", query="canoeing"))
 
-    def test_excluded_channel_cannot_read_notebook_entries(self):
-        for query, item in [("sunstone", "fact-home"), ("moonstone", "starting-page/home")]:
-            with self.subTest(item=item):
-                self.assertIn("No matches", self.content("recall", query=query, channel="desktop"))
-                self.assertIn("No matches", self.content("search_store", query=query, store="user-info"))
-                self.assertTrue(self.result("open_item", store="user-info", id=item)["isError"])
+    def test_unlisted_channel_cannot_read_private_facts_while_starting_pages_stay_shared(self):
+        self.assertIn("No matches", self.content("recall", query="sunstone", channel="desktop"))
+        self.assertIn("No matches", self.content("search_store", query="sunstone", store="user-info"))
+        self.assertTrue(self.result("open_item", store="user-info", id="fact-home")["isError"])
+        self.assertIn("Moonstone cupboard", self.content("recall", query="moonstone"))
+        self.assertIn("Moonstone cupboard", self.content("search_store", query="moonstone", store="user-info"))
+        self.assertIn("Moonstone cupboard", self.content("open_item", store="user-info", id="starting-page/home"))
+        self.assertIn("Canoeing checklist", self.content("open_item", store="user-info", id="starting-page/hobbies"))
 
     def test_private_candidates_do_not_fill_notebook_search_limit(self):
         self.doc["facts"].extend(
@@ -186,17 +189,22 @@ class UserInfo(unittest.TestCase):
             self.assertFalse(self.result("open_item", bearer="test-desktop", **args).get("isError", False))
 
     def test_policy_changes_without_reindexing(self):
-        self.assertIn("Canoeing checklist", self.content("recall", query="canoeing"))
+        self.assertIn("I collect astrolabes", self.content("recall", query="astrolabes"))
         self.assertIn("Astrolabes are my favourite", self.content("open_item", store="history", id="hobby-turn"))
-        self.doc["sections"][0]["private"] = True
+        self.doc["facts"][0]["private"] = True
         self.save_notebook()
         self.assertIn("No matches", self.content("recall", query="astrolabes"))
-        self.assertIn("No matches", self.content("search_store", store="user-info", query="canoeing"))
+        self.assertIn("No matches", self.content("search_store", store="user-info", query="astrolabes"))
         self.assertTrue(self.result("open_item", store="history", id="hobby-turn")["isError"])
-        self.assertIn("Canoeing checklist", self.content("recall", bearer="test-desktop", query="canoeing"))
-        self.doc["excluded_channels"] = []
+        self.assertIn("I collect astrolabes", self.content("recall", bearer="test-desktop", query="astrolabes"))
+        self.doc["allowed_channels"] = ["desktop", "group"]
         self.save_notebook()
         self.assertIn("I collect astrolabes", self.content("recall", query="astrolabes"))
+        self.assertIn("I keep a sunstone", self.content("recall", query="sunstone"))
+        self.doc["allowed_channels"] = []
+        self.save_notebook()
+        self.assertIn("No matches", self.content("recall", query="astrolabes"))
+        self.assertIn("No matches", self.content("recall", bearer="test-desktop", query="sunstone"))
 
     def test_chat_notes_cannot_return_a_private_source_line(self):
         allowed = self.content("search_store", store="chatnotes", query="sunstone", bearer="test-desktop")
@@ -230,28 +238,51 @@ class VisibilityRules(unittest.TestCase):
         return SimpleNamespace(name="User info", notebook_path=str(path))
 
     def doc(self, **extra):
-        doc = {"sections": [{"id": "home", "name": "Home", "private": True, "starting_page": ""},
-                            {"id": "hobbies", "name": "Hobbies", "private": False, "starting_page": ""}],
-               "facts": [], "excluded_channels": ["Group"]}
+        doc = {"sections": [{"id": "home", "name": "Home", "starting_page": ""},
+                            {"id": "hobbies", "name": "Hobbies", "starting_page": ""}],
+               "facts": [], "allowed_channels": ["Desktop"]}
         doc.update(extra)
         return doc
 
     def test_removed_private_fact_keeps_its_chat_line_hidden(self):
-        removed = [{"id": "gone", "section": "home", "source": {"message_id": "m1", "message_ids": ["m1b"]}},
-                   {"id": "public", "section": "hobbies", "source": {"message_id": "m2", "message_ids": []}},
+        removed = [{"id": "gone", "section": "home", "private": True, "source": {"message_id": "m1", "message_ids": ["m1b"]}},
+                   {"id": "public", "section": "hobbies", "private": False, "source": {"message_id": "m2", "message_ids": []}},
                    {"id": "old", "source": {"message_id": "m3", "message_ids": []}},
-                   {"id": "deleted-section", "section": "gone", "source": {"message_id": "m4", "message_ids": []}}]
+                   {"id": "bad-flag", "section": "hobbies", "private": "no", "source": {"message_id": "m4", "message_ids": []}}]
         from adapters.user_info import Visibility
         vis = Visibility([self.notebook(self.doc(removed=removed))], "group")
         self.assertFalse(vis.allows_message("m1"))
         self.assertFalse(vis.allows_message("m1b"))
         self.assertTrue(vis.allows_message("m2"))
-        self.assertFalse(vis.allows_message("m3"))   # no known section: kept hidden
-        self.assertFalse(vis.allows_message("m4"))   # section since deleted: kept hidden
+        self.assertFalse(vis.allows_message("m3"))   # missing private flag: kept hidden
+        self.assertFalse(vis.allows_message("m4"))   # invalid private flag: kept hidden
 
     def test_channel_names_match_without_case_or_spaces(self):
         from adapters.user_info import Visibility
-        removed = [{"id": "gone", "section": "home", "source": {"message_id": "m1", "message_ids": []}}]
+        removed = [{"id": "gone", "section": "home", "private": True, "source": {"message_id": "m1", "message_ids": []}}]
         shelf = self.notebook(self.doc(removed=removed))
-        self.assertFalse(Visibility([shelf], " GROUP ").allows_message("m1"))
-        self.assertTrue(Visibility([shelf], "desktop").allows_message("m1"))
+        self.assertTrue(Visibility([shelf], " DESKTOP ").allows_message("m1"))
+        self.assertFalse(Visibility([shelf], "group").allows_message("m1"))
+        self.assertFalse(Visibility([shelf], "").allows_message("m1"))
+
+    def test_legacy_excluded_channels_without_allowed_channels_fails_closed(self):
+        from adapters.user_info import Visibility
+        doc = {"sections": [{"id": "home", "name": "Home", "private": True, "starting_page": ""}],
+               "facts": [{"id": "f1", "section": "home", "fact": "Secret", "quote": "Secret",
+                          "source": {"site": "claude", "conversation_id": "c1", "message_id": "m0", "message_ids": []}}],
+               "removed": [{"id": "gone", "section": "home", "source": {"message_id": "m1", "message_ids": []}}],
+               "excluded_channels": ["group"]}
+        shelf = self.notebook(doc)
+        for ch in ("desktop", "group", ""):
+            vis = Visibility([shelf], ch)
+            self.assertEqual(vis.items["User info"], {})
+            self.assertFalse(vis.allows_message("m0"))
+            self.assertFalse(vis.allows_message("m1"))
+
+    def test_fact_without_private_flag_defaults_to_private(self):
+        from adapters.user_info import Visibility
+        doc = self.doc(facts=[{"id": "f1", "section": "hobbies", "fact": "Default private", "quote": "Default private",
+                               "source": {"site": "claude", "conversation_id": "c1", "message_id": "m1", "message_ids": []}}])
+        shelf = self.notebook(doc)
+        self.assertNotIn("f1", Visibility([shelf], "group").items["User info"])
+        self.assertIn("f1", Visibility([shelf], "desktop").items["User info"])
