@@ -213,8 +213,8 @@ def recall(q, db=None, n=N_DEFAULT, shelves=None, windows=True, links=None, solo
     `links` (default: ANTECHAMBER_LINKS=on) runs the shelves seeded by another shelf's results.
     `solo` searches exactly the shelves named: no riding shelves, no linked shelves (the MCP search_store tool).
     `"degraded": [ids]` appears only when a public adapter answered by words only.
-    `room` (a rooms.Caller) decides private access by room id; a room without it gets `"sealed": SEALED_MARKER`
-    when a private record matched, and nothing when none did (adapters.user_info.Visibility).
+    `room` (a rooms.Caller) decides private access by room id. Barred rooms can receive a randomized
+    `"sealed": SEALED_MARKER` (adapters.user_info.Visibility).
     """
     db = db or C.PG_DB
     n = max(1, min(20, int(n)))
@@ -253,8 +253,6 @@ def recall(q, db=None, n=N_DEFAULT, shelves=None, windows=True, links=None, solo
     if failed and not any(pools.values()):
         raise AllShelvesFailed(",".join(failed))
     pools = {s: visibility.filter_pool(SHELVES[s], pool) for s, pool in pools.items()}
-    for s in pools:
-        visibility.probe_hidden(SHELVES[s], q)
     if solo:
         links = False
     elif links is None:
@@ -336,8 +334,8 @@ def recall(q, db=None, n=N_DEFAULT, shelves=None, windows=True, links=None, solo
         deg = public.degraded(ctx)
         if deg:
             out["degraded"] = deg             # adapters that answered by words only (their question embedding failed)
-    if visibility.sealed:
-        out["sealed"] = SEALED_MARKER         # one fixed marker, whatever matched and however much
+    if visibility.sealed_marker(q_asked):
+        out["sealed"] = SEALED_MARKER
         # The shared winners beside it lose their source metadata (date, source, title, thread), all of them alike,
         # so none of them can point at where or when the sealed record was said.
         out["winners"] = [{k: v for k, v in w.items() if k not in _SOURCE_FIELDS} for w in winners]

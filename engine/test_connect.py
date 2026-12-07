@@ -803,9 +803,22 @@ class Join(Case):
             self.reg().enrol(owner, "codex", "c9", "laptop")
         with self.assertRaises(rooms.ShuttingDown):
             self.reg().leave(self.stored("claude-code")["key"])
-        self.assertEqual(self.cli(["connect", "codex"]), 5)
-        self.assertIn(rooms.SHUTTING_DOWN, self.text())
         self.assertEqual(len(self.reg()._read()["rooms"]), 1)   # leave refused: the room and its key stay
+        self.assertEqual(self.cli(["connect", "codex"]), 0)     # a healthy host can reopen a stale close
+        self.assertNotIn("closing", self.reg()._read())
+        self.assertEqual(self.world.restarts, 0)
+        self.assertEqual(len(self.reg()._read()["rooms"]), 2)
+
+    def test_reopen_failure_is_reported_without_a_traceback(self):
+        self.assertEqual(self.cli(["connect", "claude-code"]), 0)
+        with connect._registry_locked(self.paths.rooms):
+            self.assertTrue(connect._close_engine(self.paths.rooms, only_if_empty=False))
+        self.out.clear()
+        with patch.object(rooms.Registry, "reopen", side_effect=OSError("write failed")):
+            self.assertEqual(self.cli(["connect", "codex"]), 5)
+        self.assertIn("Could not reopen the engine's room registry", self.text())
+        self.assertNotIn("Traceback", self.text())
+        self.assertIsNone(self.stored("codex"))
 
     def test_uninstall_sets_closing_so_a_waiting_join_is_refused_with_its_code_unused(self):
         self.cli(["connect", "claude-code"])
@@ -981,28 +994,25 @@ class LastRoomShutdown(Case):
         self.assertEqual(result, [False])
         self.assertTrue(self.world.running)
 
-    def test_a_join_cannot_succeed_while_the_engine_is_stopping(self):
+    def test_a_join_waits_for_shutdown_and_can_join_if_the_engine_survives(self):
         self.cli(["connect", "claude-code"])
         owner = self.kc.get("owner")
         code = self.reg().make_join_code(owner, "codex")["code"]
         self.reg().cancel_room_key(owner, self.stored("claude-code")["room"])     # zero rooms left
-        holding, release, refused = threading.Event(), threading.Event(), []
+        holding, release, joined = threading.Event(), threading.Event(), []
 
         def hold(seconds):
             holding.set()
-            self.assertTrue(release.wait(5))     # on the real computer the process ends here
+            self.assertTrue(release.wait(5))
 
         def redeem():
-            try:
-                self.reg().redeem_join_code(code, "c2", "laptop")
-            except rooms.ShuttingDown as e:
-                refused.append(str(e))
+            joined.append(self.reg().redeem_join_code(code, "c2", "laptop"))
 
         stopper = threading.Thread(target=lambda: connect.remove_own_service_if_unused(
-            self.home, run=self.world.run, system="darwin", sleep=hold), daemon=True)
+            self.home, run=lambda cmd: 127, system="darwin", sleep=hold), daemon=True)
         stopper.start()
         self.assertTrue(holding.wait(5))
-        self.assertFalse(self.world.running)    # the stop was issued
+        self.assertTrue(self.reg()._read()["closing"])
         joiner = threading.Thread(target=redeem, daemon=True)
         joiner.start()
         joiner.join(0.3)
@@ -1011,8 +1021,10 @@ class LastRoomShutdown(Case):
         stopper.join(5)
         joiner.join(5)
         self.assertFalse(stopper.is_alive() or joiner.is_alive())
-        self.assertEqual(refused, [rooms.SHUTTING_DOWN])
-        self.assertEqual(len(self.reg()._read()["codes"]), 1)
+        self.assertEqual(len(joined), 1)
+        self.assertNotIn("closing", self.reg()._read())
+        self.assertEqual(self.reg()._read()["codes"], [])
+        self.assertEqual(self.cli(["connect", "antigravity"]), 0)
 
 
 class Redirects(unittest.TestCase):

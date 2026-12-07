@@ -30,6 +30,9 @@ refresh_minutes = 15           # refreshed in the background, never inside a rec
 extra_seat_shelves = []        # e.g. ["vault"]: these shelves ride in extra seats beside the regular ones
 extra_seats = 3
 
+[rooms]
+sealed_probes_per_hour = 30    # per room without private access; 0 disables sealed markers
+
 # ---- your stores: one table per instance. Ids: lower-case letters, digits, - or _; never change them.
 
 [[adapters.notes]]

@@ -14,9 +14,12 @@ the file again, so a change made by the owner takes effect on a room's next call
 import contextlib
 import datetime
 import hashlib
+import hmac
 import json
 import os
 import secrets
+import stat
+import tempfile
 import threading
 import time
 import uuid
@@ -29,6 +32,7 @@ _LOCK = threading.Lock()
 SEEN_EVERY = 60            # seconds: last_seen is written at most this often per room
 _CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"   # no 0/O, 1/I/L
 CODE_MINUTES = 15
+PROBES_PER_HOUR = 30
 
 
 class NotOwner(PermissionError):
@@ -64,12 +68,18 @@ def mark_closing(data, only_if_empty=False):
 class Caller:
     """A verified room calling the engine: its room record (as stored) and the agent its badge names, if any."""
 
-    def __init__(self, room, agent=None):
+    def __init__(self, room, agent=None, registry=None):
         self.room_id = room["id"]
         self.app = room["app"]
         self.name = room["name"]
         self.private = bool(room["private"])
         self.agent = agent
+        self._registry = registry
+
+    def sealed_coin(self, words):
+        if not self.private and self._registry is not None and len(words) >= 2:
+            return self._registry._sealed_coin(self.room_id, words)
+        return None
 
     def __repr__(self):
         return f"Caller({self.room_id!r}, agent={self.agent!r})"
@@ -126,8 +136,8 @@ class Registry:
             raise
 
     @contextlib.contextmanager
-    def _edit(self):
-        """Read, change and write the registry under one lock (threads here, other processes through flock)."""
+    def locked(self):
+        """Serialize registry changes across threads and processes."""
         with _LOCK:
             os.makedirs(os.path.dirname(os.path.abspath(self.path)), exist_ok=True)
             lock_fd = os.open(self.path + ".lock", os.O_WRONLY | os.O_CREAT, 0o600)
@@ -137,13 +147,78 @@ class Registry:
                     fcntl.flock(lock_fd, fcntl.LOCK_EX)
                 except ImportError:
                     pass
-                data = self._read()
-                if data is None:
-                    raise NotOwner("no owner credential yet")
-                yield data
-                self._write(data)
+                yield
             finally:
                 os.close(lock_fd)
+
+    def _read_required(self):
+        data = self._read()
+        if data is None:
+            raise NotOwner("no owner credential yet")
+        return data
+
+    @contextlib.contextmanager
+    def _edit(self):
+        with self.locked():
+            data = self._read_required()
+            yield data
+            self._write(data)
+
+    @property
+    def seal_secret_path(self):
+        return self.path + ".seal-secret"
+
+    def _seal_secret(self):
+        """Read or atomically create the engine-only secret under the registry lock."""
+        path = self.seal_secret_path
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            secret = secrets.token_bytes(32)
+            fd, tmp = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(path)))
+            try:
+                with os.fdopen(fd, "wb") as f:
+                    os.fchmod(f.fileno(), 0o600)
+                    f.write(secret)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp, path)
+            finally:
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(tmp)
+            return secret
+        with os.fdopen(fd, "rb") as f:
+            info = os.fstat(f.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o600:
+                raise OSError("invalid sealed marker secret permissions")
+            secret = f.read(33)
+        if len(secret) != 32:
+            raise ValueError("invalid sealed marker secret")
+        return secret
+
+    def _sealed_coin(self, room_id, words):
+        """Spend one probe from the rolling hourly budget and return a stable quartile."""
+        limit = C.get("rooms", "sealed_probes_per_hour", PROBES_PER_HOUR)
+        if type(limit) is not int or limit < 0:
+            limit = PROBES_PER_HOUR
+        if limit == 0:
+            return None
+        with contextlib.suppress(OSError, ValueError):
+            with self.locked():
+                data = self._read_required()
+                room = data["rooms"].get(room_id)
+                if room is None or room["private"] or data.get("closing"):
+                    return None
+                now = self.clock()
+                recent = [t for t in room.get("sealed_probes", ()) if t > now - 3600]
+                if len(recent) >= limit:
+                    return None
+                message = json.dumps([room_id, sorted(words)], separators=(",", ":")).encode()
+                coin = hmac.digest(self._seal_secret(), message, "sha256")[0] >> 6
+                room["sealed_probes"] = [*recent, now]
+                self._write(data)
+                return coin
+        return None
 
     def exists(self):
         return os.path.exists(self.path)
@@ -267,7 +342,7 @@ class Registry:
         now = self.clock()
         if room["last_seen"] is None or now - _parse(room["last_seen"]) >= SEEN_EVERY:
             self._seen(room["id"], now)
-        return Caller(room, agent)
+        return Caller(room, agent, self)
 
     def leave(self, room_key):
         """A room cancels its own key (its app was removed from that computer): the room, key and badges go, as with
@@ -287,9 +362,11 @@ class Registry:
 
     def reopen(self, cred):
         """The owner sets this engine up again on its own computer (connect after a shutdown): "closing" is cleared."""
-        with self._edit() as data:
+        with self.locked():
+            data = self._read_required()
             self._owner(data, cred)
-            data.pop("closing", None)
+            if data.pop("closing", None):
+                self._write(data)
 
     def _seen(self, room_id, now):
         with contextlib.suppress(NotOwner, OSError, ValueError):

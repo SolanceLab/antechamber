@@ -58,6 +58,10 @@ def words(text):
             if (len(w) >= 3 or (w.isdigit() and len(w) >= 2)) and w not in STOP}
 
 
+def inverse_document_frequency(total, frequency):
+    return math.log(1 + total / frequency)
+
+
 def default_dir():
     return os.path.join(os.path.expanduser("~"), ".cache", "antechamber")
 
@@ -355,7 +359,7 @@ class Index:
                 rows = db.execute("SELECT pid FROM terms WHERE term=?", (w,)).fetchall()
                 if not rows:
                     continue
-                idf = math.log(1 + total / len(rows))
+                idf = inverse_document_frequency(total, len(rows))
                 for (pid,) in rows:
                     if allowed_ids is None or pid in allowed_ids:
                         score[pid] = score.get(pid, 0.0) + idf

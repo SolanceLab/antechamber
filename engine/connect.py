@@ -244,9 +244,9 @@ class Http:
 
 
 # ---------------------------------------------------------------- the always-on service
-def _real_run(cmd):
+def _real_run(cmd, timeout=60):
     try:
-        return subprocess.run(cmd, capture_output=True, timeout=60).returncode
+        return subprocess.run(cmd, capture_output=True, timeout=timeout).returncode
     except (OSError, subprocess.SubprocessError):
         return 127
 
@@ -337,23 +337,11 @@ def remove_own_service(home=None, run=None, system=None):
         run(["systemctl", "--user", "stop", "--no-block", UNIT])
 
 
-@contextlib.contextmanager
 def _registry_locked(rooms_path):
     """The registry's own lock, the one a join code is redeemed under (same order as Registry._edit: thread lock,
     then file lock). Every shutdown re-checks the room count and stops the service inside it, so a join either
     finishes first (and the service stays) or waits and finds the engine gone (its code unused)."""
-    with rooms._LOCK:
-        os.makedirs(os.path.dirname(os.path.abspath(rooms_path)), exist_ok=True)
-        fd = os.open(rooms_path + ".lock", os.O_WRONLY | os.O_CREAT, 0o600)
-        try:
-            try:
-                import fcntl
-                fcntl.flock(fd, fcntl.LOCK_EX)
-            except ImportError:
-                pass
-            yield
-        finally:
-            os.close(fd)
+    return rooms.Registry(rooms_path).locked()
 
 
 def _close_engine(rooms_path, only_if_empty):
@@ -380,9 +368,8 @@ def remove_own_service_if_unused(home=None, run=None, system=None, sleep=time.sl
     """remove_own_service, but only when the engine still has no room key, checked under the lock connect takes
     and the registry's own lock (the one a join code is redeemed under). A connect or join that registered a room
     since the last key left keeps the service. Both locks are then held until the stop ends this process (they are
-    released at exit), so no connect or join can register on an engine that is going away, and a join waiting on
-    it fails without spending its code; if the stop never comes, they are released after `hold` seconds.
-    Returns True when the service was removed."""
+    released at exit), so no connect or join can register during shutdown. If the process survives the hold,
+    clear closing before unlocking."""
     paths = Paths(home or os.path.expanduser("~"))
     try:
         os.makedirs(paths.config_dir, mode=0o700, exist_ok=True)
@@ -399,10 +386,22 @@ def remove_own_service_if_unused(home=None, run=None, system=None, sleep=time.sl
             with _registry_locked(paths.rooms):
                 if not _close_engine(paths.rooms, only_if_empty=True):
                     return False
-                remove_own_service(paths.home, run=run, system=system)
-                sleep(hold)
-                return True
-        except OSError:
+                deadline = time.monotonic() + hold
+
+                def bounded_run(cmd):
+                    remaining = deadline - time.monotonic()
+                    return _real_run(cmd, timeout=remaining) if remaining > 0 else 127
+
+                try:
+                    remove_own_service(paths.home, run=run or bounded_run, system=system)
+                    sleep(max(0, deadline - time.monotonic()))
+                finally:
+                    reg = rooms.Registry(paths.rooms)
+                    data = reg._read()
+                    if data is not None and data.pop("closing", None):
+                        reg._write(data)
+                return False  # the engine process is still alive
+        except (OSError, ValueError):
             return False
     finally:
         os.close(fd)
@@ -669,8 +668,6 @@ class Setup:
             if health is None or health.get("ok") is not True:
                 if here:
                     self._make_healthy(state, url, health)
-                    if health is None:
-                        rooms.Registry(self.paths.rooms).reopen(owner)
                 elif health is not None:
                     raise Stop(f"An Antechamber engine is already running at {url}, but this computer doesn't hold "
                                "its owner credential, so it can't add a key here. Get a join code from the computer "
@@ -698,6 +695,12 @@ class Setup:
                 raise Stop(f"An Antechamber engine is already running at {url}, but this computer doesn't hold its "
                            "owner credential, so it can't add a key here. Get a join code from the computer that "
                            "set it up (antechamber engine code), then run connect again with --join and the code.", 4)
+            if here:
+                try:
+                    rooms.Registry(self.paths.rooms).reopen(owner)
+                except (OSError, ValueError):
+                    raise Stop("Could not reopen the engine's room registry. Check that it is readable and "
+                               "writable, then run connect again.", 5) from None
             return self._register(state, app, kind, room_name, agents, plugin, owner)
 
     def _ask_choice(self, prompt, options):
@@ -959,8 +962,9 @@ class Setup:
                 if self.service and self.service.installed():
                     self.service.remove()
                     removed.append("the background service")
-                with contextlib.suppress(FileNotFoundError):
-                    os.unlink(self.paths.rooms)
+                for path in (self.paths.rooms, rooms.Registry(self.paths.rooms).seal_secret_path):
+                    with contextlib.suppress(FileNotFoundError):
+                        os.unlink(path)
             for app in list((state.get("apps") or {})):
                 self.keys.delete(f"room:{app}")
             for app in rooms.APP_NAMES:
