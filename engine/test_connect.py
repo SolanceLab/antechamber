@@ -387,9 +387,29 @@ class SameEngine(Case):
         self.assertEqual(self.cli(["connect", "antigravity", "--new-agent", "Luca"]), 0)   # a second Luca, by choice
         self.assertNotEqual(aid(self.stored("antigravity"), "Luca"), luca)
         listed = {r["app"]: r["agents"] for r in self.reg().list_rooms(self.kc.get("owner"))}
-        self.assertIn({"id": luca, "name": "Luca"}, listed["codex"])
+        self.assertIn({"id": luca, "name": "Luca", "origin": "owner"}, listed["codex"])
         self.assertEqual(self.cli(["connect", "claude-code", "--plugin", "scriptorium", "--agent", "scout"]), 0)
         self.assertEqual(aid(self.stored("claude-code"), "scout"), aid(got, "scout"))  # badge added, key kept
+        second = aid(self.stored("antigravity"), "Luca")
+        self.out.clear()       # codex already holds one Luca in its keychain record: the bare name is still refused
+        self.assertEqual(self.cli(["connect", "codex", "--agent", "Luca"]), 2)
+        self.assertIn(luca, self.text())
+        self.assertIn(second, self.text())
+        self.assertEqual(self.cli(["connect", "codex", "--agent", luca]), 0)   # by id it reconnects
+
+    def test_upgraded_record_keyed_by_name_still_refuses_an_ambiguous_name(self):
+        self.cli(["connect", "codex", "--agent", "Luca"])
+        got = self.stored("codex")
+        luca = aid(got, "Luca")
+        old = {"key": got["key"], "badges": {"Luca": badge(got, "Luca")}, "room": got["room"],
+               "engine": got["engine"]}                      # a keychain record from before engine-issued ids
+        self.kc.set("room:codex", json.dumps(old))
+        self.assertEqual(self.cli(["connect", "antigravity", "--new-agent", "Luca"]), 0)
+        second = aid(self.stored("antigravity"), "Luca")
+        self.out.clear()
+        self.assertEqual(self.cli(["connect", "codex", "--agent", "Luca"]), 2)
+        self.assertIn(luca, self.text())
+        self.assertIn(second, self.text())
 
     def test_bare_connect_never_shares_an_existing_agent_of_the_apps_name(self):
         self.cli(["connect", "claude-code", "--agent", "codex", "--new-agent", "antigravity"])

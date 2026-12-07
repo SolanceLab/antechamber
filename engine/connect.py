@@ -777,7 +777,11 @@ class Setup:
         stored = self._stored(app)
         if stored and reg.identify(stored["key"]) is not None:
             held = stored.get("agents") or {}
-            known = set(stored.get("badges") or {}) | set(held) | set(held.values())
+            # ids only: a bare name always goes to the engine, which reaches owner-origin agents only and refuses
+            # a name several of them share
+            # (a record from before engine-issued ids keys its badges by name, and a name may itself start with
+            # "agent_": only the ids the engine issued, kept under "agents", count)
+            known = set(held)
             # no agents named: the room keeps the ones it has (a second plugin on the same app adds none)
             missing = [a for a in agents if isinstance(a, dict) or a not in known] \
                 if getattr(self, "_agents_given", True) else []
@@ -817,7 +821,9 @@ class Setup:
         lines = [f"Agents on this engine (an agent keeps one journal in every app it is in):"]
         for n, a in enumerate(existing, 1):
             where = f"in {len(a['rooms'])} app{'s' if len(a['rooms']) != 1 else ''}" if a["rooms"] else "in no app now"
-            lines.append(f"  {n}  {a['name']}  ({a['id']}, {where})")
+            came = {rooms.JOIN: ", made by a joining room",
+                    rooms.UNKNOWN: ", origin unknown: reach it by id"}.get(a.get("origin"), "")
+            lines.append(f"  {n}  {a['name']}  ({a['id']}, {where}{came})")
         lines.append(f"Which agents should {app_label(app)} carry? Type numbers for existing agents and names for new "
                      f"ones, separated by commas, or press Enter for a new agent named "
                      f"{next(iter(default[0].values())) if isinstance(default[0], dict) else default[0]}: ")
@@ -916,7 +922,8 @@ class Setup:
                 got = reg.make_join_code(owner, app, agents)
             except ValueError as e:
                 raise Stop(f"{e}. No code was made.", 2) from None
-            carried = [a for a in reg.list_agents(owner) if a["id"] in agents or a["name"] in agents] if agents else []
+            carried = [a for a in reg.list_agents(owner) if a["id"] in agents
+                       or (a["name"] in agents and a["origin"] == rooms.OWNER)] if agents else []
         ticket = f"{got['code']}@{address}"
         self.say(f"Join code for {room_name or app_label(app)}: {ticket}")
         self.say("It works once, for 15 minutes; a new code cancels this one.")
@@ -1068,7 +1075,8 @@ def parser():
     c.add_argument("--join", metavar="CODE", help="join an existing engine with a code from `antechamber engine code`")
     c.add_argument("--engine", metavar="URL", help="the engine's address, for --join")
     c.add_argument("--agent", action="append", default=[], metavar="ID_OR_NAME",
-                   help="an existing agent this app carries, by id or name (a name no agent has makes a new one)")
+                   help="an existing agent this app carries, by id or name (a name reaches only agents you made, never one "
+                        "a joining room made; a name no such agent has makes a new one)")
     c.add_argument("--new-agent", action="append", default=[], metavar="NAME",
                    help="a new agent on this app, with its own id and journal")
     c.add_argument("--plugin", help="the plugin calling connect (default antechamber)")

@@ -119,18 +119,46 @@ def _agent_name(name):
     return name.strip()
 
 
-def _new_agent(data, name, now):
-    agent = {"id": "agent_" + secrets.token_hex(8), "name": _agent_name(name), "created": _iso(now)}
+OWNER, JOIN = "owner", "join"     # an agent's origin: made by the owner, or by a joining room naming it
+UNKNOWN = "unknown"               # recorded before origins existed: it may have come from a join, so it is not owner
+
+
+def _new_agent(data, name, now, origin=OWNER):
+    agent = {"id": "agent_" + secrets.token_hex(8), "name": _agent_name(name), "created": _iso(now),
+             "origin": origin}
     data.setdefault("agents", {})[agent["id"]] = agent
     return agent
+
+
+def _origin(agent):
+    return agent.get("origin") or UNKNOWN
+
+
+def _owner_named(data, name):
+    """The owner-origin agents with this display name. A name never reaches an agent a joining room made: that one
+    is reached only by its id, with the owner credential (or after the owner promotes it)."""
+    return [a for a in data.get("agents", {}).values() if a["name"] == name and _origin(a) == OWNER]
+
+
+def _pick_by_name(data, name):
+    """The one owner-origin agent with this name, or None when there is none. Several: refused with their ids."""
+    same = _owner_named(data, name)
+    if len(same) > 1:
+        raise ValueError(f"more than one agent is named {name}: pick one by id ("
+                         + ", ".join(a["id"] for a in same) + ")")
+    return same[0] if same else None
 
 
 def _migrate(data, now):
     """Badges from before engine-issued agent ids name their agent by name. Each distinct name gets one agent record
     (so the same name already bound in the owner's rooms stays one agent) and its badges are bound to that id.
-    Returns the names migrated (empty when nothing changed)."""
+    Those bindings were the owner's, so the agents are owner-origin. An agent recorded before origins existed may
+    have been made by a joining room, so it is marked unknown: its name reaches it only after the owner promotes it
+    by id. Returns the names migrated (empty when nothing changed)."""
     agents = data.setdefault("agents", {})
     data.setdefault("badges", {})
+    for a in agents.values():
+        a.setdefault("origin", UNKNOWN)
     by_name, migrated = {}, []
     for b in data["badges"].values():
         if b.get("agent") in agents:
@@ -148,7 +176,8 @@ def _migrate(data, now):
 
 def _needs_migration(data):
     agents = data.get("agents")
-    return not isinstance(agents, dict) or any(b.get("agent") not in agents for b in (data.get("badges") or {}).values())
+    return not isinstance(agents, dict) or any(b.get("agent") not in agents for b in (data.get("badges") or {}).values()) \
+        or any("origin" not in a for a in agents.values())
 
 
 def default_path():
@@ -332,40 +361,42 @@ class Registry:
     def _find(self, data, app, computer_id):
         return next((r for r in data["rooms"].values() if r["app"] == app and r["computer_id"] == computer_id), None)
 
-    def _resolve(self, data, spec, owner, prefer=()):
+    def _resolve(self, data, spec, owner, prefer=(), keep=()):
         """The agent record one agent spec names, creating it when it is new.
 
-        {"default": name} is an app's default agent: the room's own agent of that name (in `prefer`), else a new
-        one; it never reaches another room's agent.
-        With the owner credential (`owner` True): an existing agent id; {"new": name} for a new agent; or a name, which
-        reuses the one agent with that name (several with it: refused, pick by id) and makes a new one when none
-        has it. Without it (a join code's room): every name is a new agent, even one an agent already has; an existing
-        agent's id is refused."""
+        {"default": name} is an app's default agent: the room's own agent of that name (in `prefer`), else a new one;
+        it never reaches another room's agent. A join-origin (or unknown-origin) agent is matched only when its
+        binding stays as it is (in `keep`: nothing new is issued); reissuing its badge (a rotation) needs its exact
+        id, so an implicit default is refused.
+        With the owner credential (`owner` True): an existing agent id (any origin); {"new": name} for a new agent; or
+        a name, which reaches only owner-origin agents (never one a joining room made): the one with that name, a
+        new one when none has it, and several with it refused with their ids (even when the room holds one of them).
+        Without it (a join code's room): every name is a new join-origin agent, even one an agent already has; an
+        existing agent's id is refused."""
         agents = data.setdefault("agents", {})
         now = self.clock()
+        origin = OWNER if owner else JOIN
         if isinstance(spec, dict) and "default" in spec:
             # the app's default agent: this room's own agent of that name, never another room's; else a new one
             name = _agent_name(spec.get("default"))
-            mine = [a for a in agents.values() if a["id"] in prefer and a["name"] == name] if owner else []
-            return mine[0] if len(mine) == 1 else _new_agent(data, name, now)
+            mine = [agents[i] for i in prefer if i in agents and agents[i]["name"] == name] if owner else []
+            if len(mine) == 1:
+                if _origin(mine[0]) == OWNER or mine[0]["id"] in keep:
+                    return mine[0]
+                raise ValueError(f"the agent {name} in this room was made by a joining room: name it by its id "
+                                 f"({mine[0]['id']}) to give it a new badge")
+            return _new_agent(data, name, now, origin)
         if isinstance(spec, dict):
-            return _new_agent(data, spec.get("new"), now)
+            return _new_agent(data, spec.get("new"), now, origin)
         name = _agent_name(spec)
         if not owner:
             if name in agents:
                 raise JoinRefused("only the owner can give an existing agent to a new room: ask for a code that "
                                   "carries it")
-            return _new_agent(data, name, now)
+            return _new_agent(data, name, now, JOIN)
         if name in agents:
             return agents[name]
-        same = [a for a in agents.values() if a["name"] == name]
-        mine = [a for a in same if a["id"] in prefer]      # the room's own agent of that name comes first
-        if len(mine) == 1:
-            return mine[0]
-        if len(same) > 1:
-            raise ValueError(f"more than one agent is named {name}: pick one by id ("
-                             + ", ".join(a["id"] for a in same) + ")")
-        return same[0] if same else _new_agent(data, name, now)
+        return _pick_by_name(data, name) or _new_agent(data, name, now, OWNER)
 
     def _register(self, data, app, computer_id, computer_name, kind, name, agents, rotate=False, owner=True,
                   bound=()):
@@ -414,7 +445,7 @@ class Registry:
             if not owner and isinstance(spec, dict) and "default" in spec and chosen \
                     and _agent_name(spec.get("default")) in taken:
                 continue                       # an implicit default the code already carries: no second identity
-            chosen.append(self._resolve(data, spec, owner, prefer=had))
+            chosen.append(self._resolve(data, spec, owner, prefer=had, keep=held))
         badges, made, done = {}, [], set()
         for agent in chosen:
             if agent["id"] in done:
@@ -465,7 +496,9 @@ class Registry:
             return self._badge(data, room_id, self._resolve(data, agent, owner=True, prefer=held)["id"])
 
     def list_agents(self, cred):
-        """Every agent this engine has issued: [{id, name, created, rooms: [room ids]}], oldest first. Owner only."""
+        """Every agent this engine has issued: [{id, name, origin, created, rooms: [room ids]}], oldest first.
+        `origin` is "owner" (the owner made it), "join" (a joining room named it) or "unknown" (recorded before origins
+        existed; promote it by id to reach it by name). Owner only."""
         data = self._load()
         if not data:
             raise NotOwner("no owner credential yet")
@@ -473,8 +506,22 @@ class Registry:
         out = []
         for a in sorted(data.get("agents", {}).values(), key=lambda a: (a["created"], a["id"])):
             held = sorted({b["room"] for b in data["badges"].values() if b["agent"] == a["id"]})
-            out.append({"id": a["id"], "name": a["name"], "created": a["created"], "rooms": held})
+            out.append({"id": a["id"], "name": a["name"], "origin": _origin(a), "created": a["created"],
+                        "rooms": held})
         return out
+
+    def promote_agent(self, cred, agent_id):
+        """The owner makes a join-origin (or unknown-origin) agent an owner agent, by its exact id: from then on its name reaches it like
+        any agent the owner made. Returns {id, name, origin}."""
+        if not isinstance(agent_id, str) or not agent_id:
+            raise ValueError("agent id required")
+        with self._edit() as data:
+            self._owner(data, cred)
+            agent = data.get("agents", {}).get(agent_id)
+            if agent is None:
+                raise KeyError("no such agent")
+            agent["origin"] = OWNER
+            return {"id": agent["id"], "name": agent["name"], "origin": OWNER}
 
     def identify(self, room_key, badge=None):
         """The Caller for a room key (and its badge), or None. A badge from another room refuses the call."""
@@ -541,12 +588,14 @@ class Registry:
 
     def _room_agents(self, data, room_id):
         ids = {b["agent"] for b in data["badges"].values() if b["room"] == room_id}
-        return sorted(({"id": i, "name": data["agents"][i]["name"]} for i in ids if i in data["agents"]),
+        return sorted(({"id": i, "name": data["agents"][i]["name"], "origin": _origin(data["agents"][i])}
+                       for i in ids if i in data["agents"]),
                       key=lambda a: (a["name"].lower(), a["id"]))
 
     def list_rooms(self, cred):
         """listRooms(): this computer first, then other computers, then remote rooms; most recently seen first. Each
-        room lists its agents by name and id, so two agents with one name are told apart."""
+        room lists its agents by name, id and origin ("join": a joining room named it), so two agents with one name
+        are told apart."""
         data = self._load()
         if not data:
             raise NotOwner("no owner credential yet")
@@ -576,8 +625,9 @@ class Registry:
 
     # ---- join codes: 15 minutes, single use, a new code voids any unused older one
     def make_join_code(self, cred, app, agents=()):
-        """makeJoinCode(app, agents) -> {code, command, expires_at}. `agents` are existing agents (ids, or names
-        that name exactly one agent) the owner gives the joining room; redemption binds exactly those."""
+        """makeJoinCode(app, agents) -> {code, command, expires_at}. `agents` are existing agents (ids, or
+        names that name exactly one owner-origin agent) the owner gives the joining room; redemption binds exactly
+        those. A join-origin agent is reached only by its id."""
         if not isinstance(app, str) or not app.strip():
             raise ValueError("app required")
         if isinstance(agents, str) or not all(isinstance(a, str) for a in agents):
@@ -588,17 +638,11 @@ class Registry:
             ids = []
             for spec in agents:
                 name = _agent_name(spec)
-                if name in data["agents"]:
-                    found = [data["agents"][name]]
-                else:
-                    found = [a for a in data["agents"].values() if a["name"] == name]
-                if not found:
+                found = data["agents"].get(name) or _pick_by_name(data, name)
+                if found is None:
                     raise ValueError(f"no agent is named {name}")
-                if len(found) > 1:
-                    raise ValueError(f"more than one agent is named {name}: pick one by id ("
-                                     + ", ".join(a["id"] for a in found) + ")")
-                if found[0]["id"] not in ids:
-                    ids.append(found[0]["id"])
+                if found["id"] not in ids:
+                    ids.append(found["id"])
             expires = self.clock() + CODE_MINUTES * 60
             data["codes"] = [{"hash": _hash(code), "app": app.strip(), "expires": expires, "agents": ids}]
         return {"code": code, "command": f"connect {app.strip()} --join {code}", "expires_at": _iso(expires)}
@@ -725,6 +769,7 @@ ROUTES = {
     ("POST", "/antechamber/rooms/code"): lambda reg, cred, body: reg.make_join_code(cred, body.get("app"),
                                                                                     body.get("agents") or ()),
     ("GET", "/antechamber/rooms/agents"): lambda reg, cred, body: {"agents": reg.list_agents(cred)},
+    ("POST", "/antechamber/rooms/agents/promote"): lambda reg, cred, body: reg.promote_agent(cred, body.get("id")),
     ("GET", "/antechamber/rooms/old-names"): _legacy,
     ("POST", "/antechamber/rooms/old-names/clear"): _clear_legacy,
 }
