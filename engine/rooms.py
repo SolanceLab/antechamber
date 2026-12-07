@@ -39,6 +39,28 @@ class JoinRefused(ValueError):
     """The join code is unknown, already used, replaced by a newer code, or expired."""
 
 
+SHUTTING_DOWN = "this engine is shutting down"
+
+
+class ShuttingDown(RuntimeError):
+    """The engine is closing (a shutdown set "closing" under the registry lock): no room may join, register or
+    leave, and a join code is not spent."""
+
+
+def _open(data):
+    if data.get("closing"):
+        raise ShuttingDown(SHUTTING_DOWN)
+
+
+def mark_closing(data, only_if_empty=False):
+    """Set the engine's "closing" state on registry data read under the registry lock. With `only_if_empty` (the
+    last room left) it is set only while the registry still has no room. Returns True when it was set."""
+    if only_if_empty and data.get("rooms"):
+        return False
+    data["closing"] = True
+    return True
+
+
 class Caller:
     """A verified room calling the engine: its room record (as stored) and the agent its badge names, if any."""
 
@@ -158,6 +180,7 @@ class Registry:
         its grant and its key: `key` comes back None and the plugin reuses the key it already holds; badges are made
         only for agents that have none. `rotate=True` (the owner's explicit act) mints a new key and new badges for
         the agents named; the old key and every one of its badges stop working."""
+        _open(data)
         if kind not in ("local", "remote"):
             raise ValueError("kind must be local or remote")
         if not app or not computer_id:
@@ -219,6 +242,7 @@ class Registry:
     def add_badge(self, cred, room_id, agent):
         with self._edit() as data:
             self._owner(data, cred)
+            _open(data)
             if room_id not in data["rooms"]:
                 raise KeyError("no such room")
             return self._badge(data, room_id, agent)
@@ -244,6 +268,28 @@ class Registry:
         if room["last_seen"] is None or now - _parse(room["last_seen"]) >= SEEN_EVERY:
             self._seen(room["id"], now)
         return Caller(room, agent)
+
+    def leave(self, room_key):
+        """A room cancels its own key (its app was removed from that computer): the room, key and badges go, as with
+        cancelRoomKey. Returns (room id, rooms left), or None when the key is not (or no longer) valid. A failed write
+        raises OSError: the key is then still valid and must not be reported as cancelled."""
+        if not isinstance(room_key, str) or not room_key:
+            return None
+        h = _hash(room_key)
+        with self._edit() as data:
+            _open(data)
+            room = next((r for r in data["rooms"].values() if secrets.compare_digest(r.get("key_hash", ""), h)), None)
+            if room is None:
+                return None
+            del data["rooms"][room["id"]]
+            data["badges"] = {k: b for k, b in data["badges"].items() if b["room"] != room["id"]}
+            return room["id"], len(data["rooms"])
+
+    def reopen(self, cred):
+        """The owner sets this engine up again on its own computer (connect after a shutdown): "closing" is cleared."""
+        with self._edit() as data:
+            self._owner(data, cred)
+            data.pop("closing", None)
 
     def _seen(self, room_id, now):
         with contextlib.suppress(NotOwner, OSError, ValueError):
@@ -300,14 +346,19 @@ class Registry:
             data["codes"] = [{"hash": _hash(code), "app": app.strip(), "expires": expires}]
         return {"code": code, "command": f"connect {app.strip()} --join {code}", "expires_at": _iso(expires)}
 
-    def redeem_join_code(self, code, computer_id, computer_name="", kind="local", name=None, agents=()):
+    def redeem_join_code(self, code, computer_id, computer_name="", kind="local", name=None, agents=(), app=None):
         """One new room for the code's app, private access off. A code never touches an existing room: if this app
-        on this computer is already connected, the join is refused (its key, badges and grant stay as they are)."""
+        on this computer is already connected, the join is refused (its key, badges and grant stay as they are).
+        `app`, when given, must be the code's app; a mismatch is refused and the code stays usable."""
         norm = str(code or "").strip().upper()
         with self._edit() as data:
+            _open(data)                          # before the code is looked at: it stays unused
             entry = next((c for c in data["codes"] if secrets.compare_digest(c["hash"], _hash(norm))), None)
             if entry is None or self.clock() >= entry["expires"]:
                 raise JoinRefused("this code is not valid: it was used, replaced or has expired")
+            if app is not None and app != entry["app"]:
+                raise JoinRefused(f"this code is for {APP_NAMES.get(entry['app'], entry['app'])}, "
+                                  f"not {APP_NAMES.get(app, app)}")
             if self._find(data, entry["app"], computer_id) is not None:
                 raise JoinRefused("this app on this computer is already connected; use the key it already has")
             data["codes"].remove(entry)
@@ -417,6 +468,77 @@ ROUTES = {
 }
 
 
+def _join(h):
+    """POST /antechamber/rooms/join: a join code (not the owner credential) registers one new room. Local requests
+    only, like every route but /mcp."""
+    if getattr(h, "remote_identity", None):
+        return h._send(403, {"error": "not a local request"})
+    body = _body(h)
+    if body is None:
+        return h._send(400, {"error": "bad request"})
+    agents = body.get("agents") or []
+    if not isinstance(agents, list) or not all(isinstance(a, str) for a in agents) or len(agents) > 20:
+        return h._send(400, {"error": "agents must be a list of names"})
+    try:
+        got = default().redeem_join_code(body.get("code"), str(body.get("computer_id") or ""),
+                                         str(body.get("computer_name") or ""), str(body.get("kind") or "local"),
+                                         body.get("name") or None, agents, app=body.get("app") or None)
+    except NotOwner:
+        return h._send(403, {"error": "this engine has no owner yet"})
+    except ShuttingDown:
+        return h._send(503, {"error": SHUTTING_DOWN})
+    except JoinRefused as e:
+        return h._send(403, {"error": str(e)})
+    except (KeyError, ValueError) as e:
+        return h._send(400, {"error": str(e).strip("'")[:200]})
+    return h._send(200, got)
+
+
+def _me(h, *qs):
+    """GET /antechamber/rooms/me: 200 with the room's id when the room key is valid, else 401. Lets an app tell a
+    cancelled key from an engine that is down."""
+    if getattr(h, "remote_identity", None):
+        return h._send(403, {"error": "not a local request"})
+    try:
+        caller = default().identify(_bearer(h))
+    except (OSError, ValueError):
+        caller = None
+    if caller is None:
+        return h._send(401, {"error": "unauthorized"})
+    return h._send(200, {"room": caller.room_id, "app": caller.app})
+
+
+def _last_room_left():
+    """The last room key was cancelled by its own app (disconnect on another computer): this engine's service on
+    this computer is stopped and removed, as disconnect does when the last key goes from here."""
+    import connect
+    connect.remove_own_service_later()
+
+
+def _leave(h):
+    """POST /antechamber/rooms/leave: a room key cancels its own room (never another one). 401 only when the key is
+    not valid; 503 when the change could not be saved (the key then still works)."""
+    if getattr(h, "remote_identity", None):
+        return h._send(403, {"error": "not a local request"})
+    try:
+        gone = default().leave(_bearer(h))
+    except NotOwner:
+        gone = None
+    except ShuttingDown:
+        return h._send(503, {"error": SHUTTING_DOWN})
+    except (OSError, ValueError):
+        return h._send(503, {"error": "the engine could not save the change; the key was not cancelled"})
+    if gone is None:
+        return h._send(401, {"error": "unauthorized"})
+    room_id, left = gone
+    h._send(200, {"cancelled": room_id, "rooms_left": left})
+    if left == 0:
+        _last_room_left()
+
+
 def register(service):
     for (method, path), fn in ROUTES.items():
         (service.add_get if method == "GET" else service.add_post)(path, _managed(fn))
+    service.add_post("/antechamber/rooms/join", _join)
+    service.add_get("/antechamber/rooms/me", _me)
+    service.add_post("/antechamber/rooms/leave", _leave)

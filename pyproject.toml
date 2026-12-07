@@ -8,11 +8,12 @@ version = "1.5.0"
 description = "Antechamber: one question searches every store you connect and returns only the best matches (MCP over stdio)."
 readme = "README.md"
 requires-python = ">=3.11"
-dependencies = []
+dependencies = ["keyring>=24"]   # the OS keychain for app keys (antechamber connect)
 license = { file = "LICENSE.md" }   # PolyForm Noncommercial 1.0.0
 
 [project.scripts]
 antechamber-mcp = "antechamber_launch:main"
+antechamber = "antechamber_launch:cli"
 
 [tool.setuptools]
 packages = ["antechamber_launch", "antechamber_launch._engine", "antechamber_launch._engine.adapters", "antechamber_launch._engine.shelves"]

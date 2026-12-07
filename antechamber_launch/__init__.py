@@ -44,3 +44,12 @@ def main():
     stdio_env.apply()
     import mcp_stdio
     mcp_stdio.main()
+
+
+def cli():
+    """`antechamber`: connect, disconnect, uninstall and engine code (engine/connect.py)."""
+    d = engine_dir()
+    os.environ.setdefault("ANTECHAMBER_CONFIG", os.path.join(os.path.expanduser("~"), ".config", "antechamber", "engine.toml"))
+    sys.path.insert(0, d)
+    import connect
+    sys.exit(connect.main())

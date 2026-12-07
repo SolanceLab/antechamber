@@ -60,6 +60,8 @@ def route_recall(h, qs):
         room, refused = room_auth(auth, badge)
     if refused:      # a failed room key or badge never falls back to the legacy (shared) recall, nor to a hook's answer
         return h._send(401, {"error": "unauthorized"})
+    if room is None and C.get("service", "require_room_key", False) is True:
+        return h._send(401, {"error": "a room key is required"})     # set by antechamber connect: no keyless recall
     extras={}
     for hook in HOOKS["before_recall"]:
         early, more = hook(q)

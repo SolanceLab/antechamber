@@ -1,0 +1,1042 @@
+# Antechamber — Copyright (c) 2026 House of Solance. PolyForm Noncommercial 1.0.0. Required Notice: Copyright (c) 2026 House of Solance (https://github.com/SolanceLab)
+"""`antechamber connect`: one engine per person, one key per app.
+
+    antechamber connect <app> [--join CODE] [--engine URL] [--agent NAME]... [--plugin NAME] [--local|--cloud]
+    antechamber disconnect <app> [--plugin NAME]
+    antechamber uninstall [--delete-notes [--yes]]
+    antechamber engine code [app]
+
+A join code carries the engine's encrypted (https) address, CODE@https://host, so the second computer types nothing
+else. The engine itself listens on this computer only: a code is given out only when the engine has an https address
+([service] public_url, set by the tunnel or cloud setup), and a join never sends a code or receives a key over plain
+http to another computer.
+
+The first connect on a computer starts the engine: it finds the embedder, writes the engine's settings
+(~/.config/antechamber/engine.toml), creates the owner credential, and installs an always-on user service
+(launchd on macOS, systemd --user on Linux). Later connects only check the engine is up (restarting the service if
+it stopped) and register their own app. Every key goes into the OS keychain (python keyring, service "antechamber");
+an owner-only file is used only when asked for with --key-file. Everything runs under one file lock, so two
+installs at once end with one engine.
+
+The service manager, keychain, HTTP and prompts are passed in, so the tests never touch the real ones."""
+import argparse
+import contextlib
+import hashlib
+import json
+import os
+import platform
+import plistlib
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+import tomllib
+import urllib.error
+import urllib.request
+import uuid
+
+import rooms
+
+KEYCHAIN_SERVICE = "antechamber"
+DEFAULT_PORT = 8790
+PRIVATE_OFF = "It can't see your private facts until you switch it on."
+WORDS_ONLY = ("Search will work by words only: it finds the words you use, but can miss a note written in other "
+              "words. Add an embedder later to search by meaning (see docs/settings.md).")
+OLLAMA = "http://localhost:11434"
+HEADER = "# Written by antechamber connect. Hand edits are kept until you run antechamber uninstall."
+UNIT = "antechamber.service"
+ENGINE_DIR = os.path.dirname(os.path.abspath(__file__))
+LABEL = "org.solancelab.antechamber"
+SUGGESTED_MODEL = "qwen3-embedding:4b"
+
+
+class Stop(Exception):
+    """A plain reason to stop, said to the person as is."""
+
+    def __init__(self, message, code=1):
+        super().__init__(message)
+        self.code = code
+
+
+class KeychainUnavailable(Stop):
+    pass
+
+
+# ---------------------------------------------------------------- where things live
+class Paths:
+    def __init__(self, home):
+        self.home = home
+        self.config_dir = os.path.join(home, ".config", "antechamber")
+        self.settings = os.path.join(self.config_dir, "engine.toml")
+        self.rooms = os.path.join(self.config_dir, "rooms.json")
+        self.state = os.path.join(self.config_dir, "engine.json")
+        self.lock = os.path.join(self.config_dir, "connect.lock")
+        self.index = os.path.join(self.config_dir, "engine-index")
+        self.logs = os.path.join(self.config_dir, "logs")
+        self.notes = os.path.join(home, ".local", "share", "antechamber", "notes")
+
+
+# ---------------------------------------------------------------- keys
+def _fix_keychain(system):
+    if system == "darwin":
+        return "Unlock your login keychain (open Keychain Access), then run this again."
+    return ("Start and unlock a keyring in your desktop session (GNOME Keyring or KWallet), then run this again "
+            "from that session. On a machine with no desktop, you can run it again with --key-file PATH to keep "
+            "the keys in a file only you can read instead.")
+
+
+class Keychain:
+    """The OS keychain through python keyring. Every value sits under the service name "antechamber"."""
+
+    def __init__(self, system=None, service=KEYCHAIN_SERVICE):
+        self.system = system or sys.platform
+        self.service = service
+        self.where = "your system keychain"
+
+    def _kr(self):
+        try:
+            import keyring
+        except ImportError:
+            raise KeychainUnavailable("The keychain can't be reached: the Python package keyring is not installed. "
+                                      "Install it with: python3 -m pip install keyring", 3)
+        return keyring
+
+    def _refused(self, e, what="reached"):
+        return KeychainUnavailable(f"The keychain can't be {what} ({type(e).__name__}). " + _fix_keychain(self.system), 3)
+
+    def check(self):
+        """A read and a write: a keychain that lets this read but refuses writes would strand the first install."""
+        kr = self._kr()
+        try:
+            backend = kr.get_keyring()
+            if getattr(backend, "priority", 1) <= 0 or type(backend).__module__.endswith(".fail"):
+                raise RuntimeError("no usable keychain backend")
+            kr.get_password(self.service, "check")
+            kr.set_password(self.service, "check", "ok")
+        except Exception as e:     # keyring raises its own errors, D-Bus errors and RuntimeError here
+            raise self._refused(e)
+        with contextlib.suppress(Exception):
+            kr.delete_password(self.service, "check")
+
+    def get(self, account):
+        kr = self._kr()
+        try:
+            return kr.get_password(self.service, account)
+        except Exception as e:
+            raise self._refused(e, "read")
+
+    def set(self, account, value):
+        kr = self._kr()
+        try:
+            kr.set_password(self.service, account, value)
+        except Exception as e:
+            raise self._refused(e, "written to")
+
+    def delete(self, account):
+        kr = self._kr()
+        with contextlib.suppress(Exception):
+            kr.delete_password(self.service, account)
+
+
+class KeyFile:
+    """Keys in one file only the owner can read (0600). Used only when asked for with --key-file. The file is marked as
+    Antechamber's; an existing file without the mark is never used, so uninstall can never remove someone's data."""
+
+    MARK = "antechamber_key_file"
+
+    def __init__(self, path):
+        self.path = os.path.abspath(os.path.expanduser(path))
+        self.where = f"the file {self.path}"
+
+    def _read(self):
+        try:
+            with open(self.path, encoding="utf-8") as f:
+                data = json.load(f)
+        except FileNotFoundError:
+            return {}
+        except (ValueError, OSError):
+            data = None
+        if not isinstance(data, dict) or data.get(self.MARK) is not True:
+            raise KeychainUnavailable(f"{self.path} already exists and isn't an Antechamber key file, so it was left "
+                                      "as it is. Pick a new file name for --key-file.", 3)
+        return data
+
+    def _write(self, data):
+        data[self.MARK] = True
+        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        tmp = self.path + ".tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, self.path)
+
+    def check(self):
+        d = os.path.dirname(self.path)
+        os.makedirs(d, exist_ok=True)
+        if not os.access(d, os.W_OK):
+            raise KeychainUnavailable(f"Can't write the key file in {d}.", 3)
+        self._read()
+
+    def get(self, account):
+        return self._read().get(account)
+
+    def set(self, account, value):
+        data = self._read()
+        data[account] = value
+        try:
+            self._write(data)
+        except OSError as e:
+            raise KeychainUnavailable(f"Can't write the key file {self.path} ({type(e).__name__}).", 3)
+
+    def delete(self, account):
+        data = self._read()
+        if data.pop(account, None) is not None:
+            self._write(data)
+
+    def remove(self):
+        """Removes the file only when nothing but Antechamber's mark is left in it."""
+        try:
+            data = self._read()
+        except KeychainUnavailable:
+            return
+        if set(data) <= {self.MARK}:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(self.path)
+
+
+# ---------------------------------------------------------------- HTTP
+class _NoUnsafeRedirect(urllib.request.HTTPRedirectHandler):
+    """A request carrying a key or a code is never redirected (the Authorization header would follow it to another
+    host, or over plain http). Anything else follows a redirect only to an address _safe_address accepts."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if req.has_header("Authorization") or req.data is not None or not _safe_address(newurl):
+            return None          # urllib then reports the 3xx itself, so nothing is sent onward
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+class Http:
+    def __init__(self):
+        self._open = urllib.request.build_opener(_NoUnsafeRedirect()).open
+
+    def _call(self, req, timeout):
+        try:
+            with self._open(req, timeout=timeout) as r:
+                return r.status, json.loads(r.read() or b"null")
+        except urllib.error.HTTPError as e:
+            try:
+                return e.code, json.loads(e.read() or b"null")
+            except (ValueError, OSError):
+                return e.code, None
+        except (OSError, ValueError):
+            return None, None
+
+    def get(self, url, timeout=2, headers=None):
+        return self._call(urllib.request.Request(url, headers=headers or {}), timeout)
+
+    def post(self, url, body, timeout=10, headers=None):
+        return self._call(urllib.request.Request(url, data=json.dumps(body).encode(), method="POST",
+                                                 headers={"Content-Type": "application/json", **(headers or {})}),
+                          timeout)
+
+
+# ---------------------------------------------------------------- the always-on service
+def _real_run(cmd):
+    try:
+        return subprocess.run(cmd, capture_output=True, timeout=60).returncode
+    except (OSError, subprocess.SubprocessError):
+        return 127
+
+
+class Launchd:
+    name = "launchd user agent"
+
+    def __init__(self, paths, run, uid):
+        self.paths, self.run, self.uid = paths, run, uid
+        self.file = os.path.join(paths.home, "Library", "LaunchAgents", LABEL + ".plist")
+
+    def installed(self):
+        return os.path.exists(self.file)
+
+    def install(self, program, env):
+        os.makedirs(os.path.dirname(self.file), exist_ok=True)
+        os.makedirs(self.paths.logs, exist_ok=True)
+        log = os.path.join(self.paths.logs, "engine.log")
+        with open(self.file, "wb") as f:
+            plistlib.dump({"Label": LABEL, "ProgramArguments": program, "WorkingDirectory": ENGINE_DIR,
+                           "EnvironmentVariables": env, "RunAtLoad": True, "KeepAlive": True,
+                           "StandardOutPath": log, "StandardErrorPath": log}, f)
+        self.run(["launchctl", "bootout", f"gui/{self.uid}/{LABEL}"])        # an old copy, if one is loaded
+        if self.run(["launchctl", "bootstrap", f"gui/{self.uid}", self.file]):
+            raise Stop("macOS refused to start the engine's background service (launchctl bootstrap failed).")
+
+    def restart(self):
+        if self.run(["launchctl", "kickstart", "-k", f"gui/{self.uid}/{LABEL}"]):
+            if self.run(["launchctl", "bootstrap", f"gui/{self.uid}", self.file]):
+                raise Stop("macOS refused to restart the engine's background service.")
+
+    def remove(self):
+        self.run(["launchctl", "bootout", f"gui/{self.uid}/{LABEL}"])
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(self.file)
+
+
+class Systemd:
+    name = "systemd user service"
+
+    def __init__(self, paths, run, uid=None):
+        self.paths, self.run = paths, run
+        self.file = os.path.join(paths.home, ".config", "systemd", "user", UNIT)
+
+    def installed(self):
+        return os.path.exists(self.file)
+
+    def install(self, program, env):
+        os.makedirs(os.path.dirname(self.file), exist_ok=True)
+        q = lambda s: '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
+        lines = ["[Unit]", "Description=Antechamber engine", "", "[Service]",
+                 "ExecStart=" + " ".join(q(p) for p in program), "WorkingDirectory=" + ENGINE_DIR]
+        lines += [f"Environment={q(f'{k}={v}')}" for k, v in env.items()]
+        lines += ["Restart=on-failure", "RestartSec=3", "", "[Install]", "WantedBy=default.target", ""]
+        with open(self.file, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines))
+        self.run(["systemctl", "--user", "daemon-reload"])
+        if self.run(["systemctl", "--user", "enable", "--now", UNIT]):
+            raise Stop("systemd refused to start the engine's background service "
+                       "(systemctl --user enable --now antechamber.service failed).")
+
+    def restart(self):
+        if self.run(["systemctl", "--user", "restart", UNIT]):
+            raise Stop("systemd refused to restart the engine's background service.")
+
+    def remove(self):
+        self.run(["systemctl", "--user", "disable", "--now", UNIT])
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(self.file)
+        self.run(["systemctl", "--user", "daemon-reload"])
+
+
+def remove_own_service(home=None, run=None, system=None):
+    """Called inside the engine when its last room key was cancelled from another computer: remove the service files
+    first, then stop it (stopping ends this very process, so nothing may come after)."""
+    paths, run, system = Paths(home or os.path.expanduser("~")), run or _real_run, system or sys.platform
+    if system == "darwin":
+        svc = Launchd(paths, run, os.getuid() if hasattr(os, "getuid") else None)
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(svc.file)
+        run(["launchctl", "bootout", f"gui/{svc.uid}/{LABEL}"])
+    elif system.startswith("linux"):
+        svc = Systemd(paths, run)
+        run(["systemctl", "--user", "disable", UNIT])
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(svc.file)
+        run(["systemctl", "--user", "daemon-reload"])
+        run(["systemctl", "--user", "stop", "--no-block", UNIT])
+
+
+@contextlib.contextmanager
+def _registry_locked(rooms_path):
+    """The registry's own lock, the one a join code is redeemed under (same order as Registry._edit: thread lock,
+    then file lock). Every shutdown re-checks the room count and stops the service inside it, so a join either
+    finishes first (and the service stays) or waits and finds the engine gone (its code unused)."""
+    with rooms._LOCK:
+        os.makedirs(os.path.dirname(os.path.abspath(rooms_path)), exist_ok=True)
+        fd = os.open(rooms_path + ".lock", os.O_WRONLY | os.O_CREAT, 0o600)
+        try:
+            try:
+                import fcntl
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            except ImportError:
+                pass
+            yield
+        finally:
+            os.close(fd)
+
+
+def _close_engine(rooms_path, only_if_empty):
+    """Set the engine's "closing" state. Call it under _registry_locked, before deciding to stop: from then on a join,
+    register or leave is refused ("this engine is shutting down") and its code stays unused. With `only_if_empty`
+    (the last room left) it is set only while the registry still has no room, and False means keep the service.
+    Full uninstall passes False: it closes whatever the registry holds."""
+    reg = rooms.Registry(rooms_path)
+    try:
+        data = reg._read()
+        if data is None:
+            return not only_if_empty
+        if not rooms.mark_closing(data, only_if_empty):
+            return False
+        reg._write(data)
+    except (OSError, ValueError):
+        if only_if_empty:
+            return False
+        raise Stop("Could not mark the engine as shutting down. Its service, keys and settings are still in place.", 5)
+    return True
+
+
+def remove_own_service_if_unused(home=None, run=None, system=None, sleep=time.sleep, hold=30.0):
+    """remove_own_service, but only when the engine still has no room key, checked under the lock connect takes
+    and the registry's own lock (the one a join code is redeemed under). A connect or join that registered a room
+    since the last key left keeps the service. Both locks are then held until the stop ends this process (they are
+    released at exit), so no connect or join can register on an engine that is going away, and a join waiting on
+    it fails without spending its code; if the stop never comes, they are released after `hold` seconds.
+    Returns True when the service was removed."""
+    paths = Paths(home or os.path.expanduser("~"))
+    try:
+        os.makedirs(paths.config_dir, mode=0o700, exist_ok=True)
+        fd = os.open(paths.lock, os.O_WRONLY | os.O_CREAT, 0o600)
+    except OSError:
+        return False
+    try:
+        try:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        except ImportError:
+            pass
+        try:
+            with _registry_locked(paths.rooms):
+                if not _close_engine(paths.rooms, only_if_empty=True):
+                    return False
+                remove_own_service(paths.home, run=run, system=system)
+                sleep(hold)
+                return True
+        except OSError:
+            return False
+    finally:
+        os.close(fd)
+
+
+def remove_own_service_later(delay=1.0):
+    """remove_own_service_if_unused after the reply has gone out."""
+    import threading
+    threading.Timer(delay, remove_own_service_if_unused).start()
+
+
+def _safe_address(url):
+    """https, or plain http only to this computer (127.0.0.1 / localhost / ::1)."""
+    import urllib.parse
+    u = urllib.parse.urlsplit(url)
+    return u.scheme == "https" or (u.scheme == "http" and u.hostname in ("127.0.0.1", "localhost", "::1"))
+
+
+# ---------------------------------------------------------------- the setup itself
+def _toml(s):
+    return json.dumps(str(s))
+
+
+def app_label(app):
+    return rooms.APP_NAMES.get(app, app)
+
+
+def parse_app(app):
+    """(app id, kind, room name): the three apps are local rooms; anything else names a remote room."""
+    raw = str(app or "").strip()
+    if raw in rooms.APP_NAMES:
+        return raw, "local", None
+    slug = re.sub(r"[^a-z0-9]+", "-", raw.lower()).strip("-")
+    if len(slug) > 60:                  # the id comes from the whole name: long names differing late stay apart
+        slug = slug[:51].strip("-") + "-" + hashlib.sha256(slug.encode()).hexdigest()[:8]
+    if not slug:
+        raise Stop("Name the app to connect: claude-code, codex, antigravity, or a name for a remote room "
+                   '(for example "Phone via tunnel").')
+    return "remote:" + slug, "remote", raw[:80]
+
+
+def cli_app(app, room_name=None):
+    """The app as typed on the command line: a remote room by its own name (shell-quoted), never its internal
+    remote: id, which connect would read as a new name."""
+    return shlex.quote(room_name) if room_name else app
+
+
+class Setup:
+    def __init__(self, home, run=None, http=None, keychain=None, system=None, ask=None, say=print,
+                 sleep=time.sleep, uid=None, interactive=None, health_timeout=60.0, key_file=None):
+        self.paths = Paths(home)
+        self.system = system or sys.platform
+        self.http = http or Http()
+        self.say = say
+        self.ask = ask or input
+        self.sleep = sleep
+        self.interactive = sys.stdin.isatty() if interactive is None else interactive
+        self.health_timeout = health_timeout
+        run = run or _real_run
+        uid = os.getuid() if uid is None and hasattr(os, "getuid") else uid
+        if self.system == "darwin":
+            self.service = Launchd(self.paths, run, uid)
+        elif self.system.startswith("linux"):
+            self.service = Systemd(self.paths, run, uid)
+        else:
+            self.service = None
+        state = self._state()
+        key_file = key_file or state.get("key_file")
+        self.key_file = os.path.abspath(os.path.expanduser(key_file)) if key_file else None
+        self.keys = KeyFile(self.key_file) if self.key_file else (keychain or Keychain(self.system))
+
+    # ---- local state (no secrets): this computer's id, the engine's address, the apps connected here
+    def _state(self):
+        try:
+            with open(self.paths.state, encoding="utf-8") as f:
+                data = json.load(f)
+            return data if isinstance(data, dict) else {}
+        except (FileNotFoundError, ValueError):
+            return {}
+
+    def _save(self, state):
+        os.makedirs(self.paths.config_dir, mode=0o700, exist_ok=True)
+        tmp = self.paths.state + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(state, f, indent=1, sort_keys=True)
+        os.replace(tmp, self.paths.state)
+
+    def _computer(self, state):
+        if not state.get("computer_id"):
+            state["computer_id"] = uuid.uuid4().hex
+            state["computer_name"] = (platform.node() or "this computer").split(".")[0]
+        return state["computer_id"], state.get("computer_name", "")
+
+    @contextlib.contextmanager
+    def _locked(self):
+        """One connect, disconnect or uninstall at a time on this computer (other processes and threads alike)."""
+        os.makedirs(self.paths.config_dir, mode=0o700, exist_ok=True)
+        fd = os.open(self.paths.lock, os.O_WRONLY | os.O_CREAT, 0o600)
+        try:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        except ImportError:
+            pass
+        try:
+            yield
+        finally:
+            os.close(fd)
+
+    # ---- the engine
+    def local_url(self, state=None):
+        return f"http://127.0.0.1:{int((state or {}).get('port') or DEFAULT_PORT)}"
+
+    def answers(self, url):
+        """The engine's /health as a dict when an Antechamber engine answers at url, else None."""
+        status, body = self.http.get(url + "/health")
+        return body if status == 200 and isinstance(body, dict) and "ok" in body else None
+
+    def wait_for_health(self, url):
+        """Returns once /health says ok; anything else after the timeout stops connect (nothing is registered)."""
+        tries = max(1, int(self.health_timeout / 0.5))
+        last = None
+        for _ in range(tries):
+            last = self.answers(url)
+            if last and last.get("ok") is True:
+                return True
+            self.sleep(0.5)
+        log = os.path.join(self.paths.logs, "engine.log")
+        if last is not None:
+            raise Stop("The engine is running but isn't ready yet (it may still be reading your notes for the first "
+                       f"time). Run connect again in a few minutes. If it keeps saying this, look at its log: {log}.")
+        raise Stop(f"The engine did not start. Its log is at {log}.")
+
+    def _make_healthy(self, state, url, health):
+        """The engine on this computer, up and ok: wait for it, restart it once, or stop with a plain reason."""
+        if health is not None and health.get("ok") is True:
+            return
+        if health is None:
+            return self._restart(state, "isn't answering")
+        try:
+            return self.wait_for_health(url)
+        except Stop:
+            return self._restart(state, "isn't healthy")
+
+    def _engine_here(self, state):
+        return state.get("role") == "host" or os.path.exists(self.paths.rooms) or bool(
+            self.service and self.service.installed())
+
+    def _program(self):
+        return [sys.executable, os.path.join(ENGINE_DIR, "recall_service.py")], {"ANTECHAMBER_CONFIG": self.paths.settings}
+
+    def _need_service(self):
+        if self.service is None:
+            raise Stop(f"This computer's system ({self.system}) isn't supported yet: the engine runs on macOS and Linux.")
+        return self.service
+
+    def find_embedder(self):
+        """The first Ollama model that answers a test embed, as {model, dims}; None means words only."""
+        status, tags = self.http.get(OLLAMA + "/api/tags")
+        if status != 200 or not isinstance(tags, dict):
+            self.say("Ollama isn't running on this computer, so no embedder was found.")
+            self.say(WORDS_ONLY)
+            return None
+        for attempt in range(3):
+            names = [m.get("name") or m.get("model") for m in tags.get("models") or [] if isinstance(m, dict)]
+            names = [n for n in names if isinstance(n, str) and n]
+            looks = [n for n in names if "embed" in n.lower() or n.lower().startswith(("bge", "all-minilm"))]
+            looks.sort(key=lambda n: (not n.startswith("qwen3-embedding"), n))
+            for model in looks:
+                st, out = self.http.post(OLLAMA + "/api/embed", {"model": model, "input": "test"}, timeout=120)
+                vec = (out or {}).get("embeddings", [[]])[0] if st == 200 and isinstance(out, dict) else None
+                if isinstance(vec, list) and vec:
+                    self.say(f"Found the embedder {model} in Ollama: search will work by meaning as well as by words.")
+                    return {"model": model, "dims": len(vec)}
+            self.say(f"Ollama is running but has no model for search by meaning. The suggested one is "
+                     f"{SUGGESTED_MODEL}; to add it, run: ollama pull {SUGGESTED_MODEL}")
+            if not self.interactive or attempt == 2:
+                break
+            if self.ask("Run that in another window, then press Enter to check again, or type skip: ").strip().lower() == "skip":
+                break
+            status, tags = self.http.get(OLLAMA + "/api/tags")
+            if status != 200 or not isinstance(tags, dict):
+                break
+        self.say(WORDS_ONLY)
+        return None
+
+    def _write_settings(self, port, embedder):
+        lines = [HEADER, "", "[service]", f"port = {port}", 'extensions = ["mcp_http:register"]',
+                 "require_room_key = true", "",
+                 "[rooms]", f"path = {_toml(self.paths.rooms)}", "", "[index]", f"dir = {_toml(self.paths.index)}", ""]
+        if embedder:
+            lines += ["[embedder]", 'backend = "ollama"', f"url = {_toml(OLLAMA)}", f"model = {_toml(embedder['model'])}",
+                      f"dims = {int(embedder['dims'])}", ""]
+        lines += ["[[adapters.notes]]", 'id = "notes"', 'name = "My notes"', f"folder = {_toml(self.paths.notes)}", ""]
+        os.makedirs(self.paths.notes, exist_ok=True)
+        tmp = self.paths.settings + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines))
+        os.replace(tmp, self.paths.settings)
+
+    def _start_new_engine(self, state):
+        service = self._need_service()
+        embedder = self.find_embedder()
+        port = int(state.get("port") or DEFAULT_PORT)
+        self._write_settings(port, embedder)
+        cid, cname = self._computer(state)
+        owner = rooms.Registry(self.paths.rooms).create_owner(computer_id=cid, computer_name=cname)
+        try:
+            self.keys.set("owner", owner)        # the only copy: without it nothing is set up (no service, no state)
+        except BaseException:
+            for p in (self.paths.rooms, self.paths.rooms + ".lock"):
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(p)
+            raise
+        state.update({"role": "host", "port": port, "engine": self.local_url({"port": port})})
+        if self.key_file:
+            state["key_file"] = self.key_file
+        self._save(state)
+        service.install(*self._program())
+        self.wait_for_health(state["engine"])
+        self.say(f"Started a new engine on this computer. It runs in the background as a {service.name} and "
+                 "starts again when you log in.")
+        self.say(f"Settings: {self.paths.settings}. Notes folder: {self.paths.notes}.")
+        return owner
+
+    def _restart(self, state, why="isn't answering"):
+        service = self._need_service()
+        self.say(f"The engine on this computer {why}; restarting it.")
+        if not os.path.exists(self.paths.settings):
+            raise Stop(f"The engine's settings file is missing ({self.paths.settings}). Run antechamber uninstall, "
+                       "then connect again; your notes are kept.")
+        if service.installed():
+            service.restart()
+        else:
+            service.install(*self._program())
+        self.wait_for_health(state.get("engine") or self.local_url(state))
+        self.say("The engine is running again.")
+
+    # ---- connect
+    def connect(self, app, join=None, engine=None, agents=(), plugin=None, where=None):
+        original = app
+        app, kind, room_name = parse_app(app)
+        typed = cli_app(app, original.strip() if room_name else None)
+        agents = [a.strip() for a in agents if a and a.strip()] or [app.split(":")[-1]]
+        plugin = plugin or "antechamber"
+        self.keys.check()
+        with self._locked():
+            state = self._state()
+            if join:
+                return self._join(state, app, kind, room_name, join, engine, agents, plugin, typed)
+            url = state.get("engine") or self.local_url(state)
+            if state.get("role") == "joined":
+                if not self.keys.get(f"room:{app}"):
+                    raise Stop(f"This computer joined an engine on another computer. To add {app_label(app)}, run "
+                               f"antechamber engine code {typed} on that computer, then connect again here with --join "
+                               "and the code.", 4)
+                return self._reuse(state, app, plugin, typed)
+            owner = self.keys.get("owner")
+            health = self.answers(url)
+            here = self._engine_here(state)
+            if here and not owner:
+                raise Stop(f"The engine on this computer is set up, but its owner credential is missing from "
+                           f"{self.keys.where}, so no app can be added. Run antechamber uninstall (your notes are "
+                           "kept), then connect again.", 4)
+            if health is None or health.get("ok") is not True:
+                if here:
+                    self._make_healthy(state, url, health)
+                    if health is None:
+                        rooms.Registry(self.paths.rooms).reopen(owner)
+                elif health is not None:
+                    raise Stop(f"An Antechamber engine is already running at {url}, but this computer doesn't hold "
+                               "its owner credential, so it can't add a key here. Get a join code from the computer "
+                               "that set it up (antechamber engine code), then run connect again with --join and the "
+                               "code.", 4)
+                else:
+                    if not owner and self.interactive and where is None:
+                        pick = self._ask_choice(
+                            "No engine is running on this computer.\n"
+                            "  1  Start a new engine here (pick this for your first computer)\n"
+                            "  2  Join an engine you already run on another computer, with a code from it\n"
+                            "Type 1 or 2: ", {"1", "2"})
+                        if pick == "2":
+                            code = self.ask("Join code (the whole code from antechamber engine code): ").strip()
+                            return self._join(state, app, kind, room_name, code, engine, agents, plugin, typed)
+                    if where is None:
+                        where = self._ask_choice("Run the engine on this computer (local) or in the cloud? "
+                                                 "Type local or cloud: ", {"local", "cloud"}) if self.interactive else "local"
+                    if where == "cloud":
+                        raise Stop("The cloud engine isn't available yet in this version. Run connect again and "
+                                   "pick local.", 2)
+                    owner = self._start_new_engine(state)
+                    state = self._state()
+            elif not owner:
+                raise Stop(f"An Antechamber engine is already running at {url}, but this computer doesn't hold its "
+                           "owner credential, so it can't add a key here. Get a join code from the computer that "
+                           "set it up (antechamber engine code), then run connect again with --join and the code.", 4)
+            return self._register(state, app, kind, room_name, agents, plugin, owner)
+
+    def _ask_choice(self, prompt, options):
+        for _ in range(3):
+            got = self.ask(prompt).strip().lower()
+            if got in options:
+                return got
+        raise Stop("No choice made; nothing was changed.")
+
+    def _remember(self, state, app, room_id, plugin):
+        entry = state.setdefault("apps", {}).setdefault(app, {"room": room_id, "plugins": []})
+        entry["room"] = room_id
+        if plugin not in entry["plugins"]:
+            entry["plugins"].append(plugin)
+        if self.key_file:
+            state["key_file"] = self.key_file
+        self._save(state)
+
+    def _stored(self, app):
+        raw = self.keys.get(f"room:{app}")
+        try:
+            data = json.loads(raw) if raw else None
+        except ValueError:
+            return None
+        return data if isinstance(data, dict) and data.get("key") else None
+
+    def _key_status(self, stored):
+        """"valid", "refused" (the engine no longer knows this key: it was cancelled) or "unknown" (no answer)."""
+        url = (stored.get("engine") or "").rstrip("/")
+        if not url:
+            return "unknown"
+        status, _ = self.http.get(url + "/antechamber/rooms/me", headers={"Authorization": f"Bearer {stored['key']}"})
+        return "valid" if status == 200 else "refused" if status == 401 else "unknown"
+
+    def _healthy_elsewhere(self, url, joining=False):
+        """An engine on another computer, answering and ok; else stop (nothing is registered or remembered)."""
+        health = self.answers(url)
+        if health is None:
+            raise Stop(f"No engine answers at {url}. " + ("Joining never starts a new engine: check the address and "
+                       "that the engine's computer is on, then try again." if joining else "Check that the engine's "
+                       "computer is on, then run connect again; nothing was changed."), 5)
+        if health.get("ok") is not True:
+            raise Stop(f"The engine at {url} answers but isn't ready (it may still be reading notes, or its settings "
+                       "need fixing on its own computer). Nothing was changed; try again in a few minutes.", 5)
+
+    def _disconnected(self, app, typed):
+        return Stop(f"{app_label(app)} was disconnected from the engine, so its key no longer works. Get a new code "
+                    f"with antechamber engine code {typed} on the engine's computer, then run connect again here with "
+                    "--join and the code.", 4)
+
+    def _reuse(self, state, app, plugin, typed):
+        stored = self._stored(app)
+        if not stored:
+            raise self._disconnected(app, typed)
+        status = self._key_status(stored)
+        if status == "refused":
+            self.keys.delete(f"room:{app}")
+            raise self._disconnected(app, typed)
+        if status == "unknown":
+            raise Stop(f"The engine at {stored.get('engine')} isn't answering. It runs on another computer, so connect "
+                       "won't start one here. Check that the engine's computer is on, then run connect again; "
+                       "nothing was changed.", 5)
+        self._healthy_elsewhere((stored.get("engine") or "").rstrip("/"))
+        self._remember(state, app, stored.get("room"), plugin)
+        self.say(f"{app_label(app)} already has its key on this computer; this plugin uses the same one.")
+        return 0
+
+    def _register(self, state, app, kind, room_name, agents, plugin, owner):
+        reg = rooms.Registry(self.paths.rooms)
+        cid, cname = self._computer(state)
+        stored = self._stored(app)
+        if stored and reg.identify(stored["key"]) is not None:
+            missing = [a for a in agents if a not in (stored.get("badges") or {})]
+            for agent in missing:
+                stored.setdefault("badges", {})[agent] = reg.add_badge(owner, stored["room"], agent)
+            if missing:
+                self.keys.set(f"room:{app}", json.dumps(stored))
+            self._remember(state, app, stored["room"], plugin)
+            self.say(f"{app_label(app)} already has its key on this computer; this plugin uses the same one.")
+            return 0
+        got = reg.enrol(owner, app, cid, cname, kind=kind, name=room_name, agents=agents)
+        if got["key"] is None:       # the room is here but its key was lost from the keychain: a new key replaces it
+            got = reg.rotate_room_key(owner, got["room"]["id"], agents)
+        self.keys.set(f"room:{app}", json.dumps({"key": got["key"], "badges": got["badges"], "room": got["room"]["id"],
+                                                 "engine": state.get("engine") or self.local_url(state)}))
+        self._remember(state, app, got["room"]["id"], plugin)
+        self.say(f"Connected {got['room']['name']}. Its key is saved in {self.keys.where}. {PRIVATE_OFF}")
+        return 0
+
+    def _join(self, state, app, kind, room_name, code, engine, agents, plugin, typed):
+        code, _, address = str(code or "").strip().partition("@")
+        code, address = code.strip(), address.strip()
+        if not code:
+            raise Stop("No join code given; nothing was changed.")
+        if address and "://" not in address:
+            address = "https://" + address
+        url = (engine or address or (state.get("engine") if state.get("role") else "") or "").rstrip("/")
+        if not url:
+            raise Stop("This code has no engine address. Use the whole code printed by antechamber engine code "
+                       "(it ends with @ and the engine's address); nothing was changed.", 5)
+        if not _safe_address(url):
+            raise Stop(f"{url} isn't an encrypted (https) address, so the code and the key would cross the network "
+                       "in plain text. Use the https address from antechamber engine code; nothing was changed.", 5)
+        stored = self._stored(app)
+        if stored:
+            status = self._key_status(stored)
+            if status == "valid":
+                self._healthy_elsewhere((stored.get("engine") or "").rstrip("/"))
+                self._remember(state, app, stored.get("room"), plugin)
+                self.say(f"{app_label(app)} is already connected on this computer; the code was not used.")
+                return 0
+            if status == "unknown":
+                raise Stop(f"{app_label(app)} already holds a key here, but its engine ({stored.get('engine')}) isn't "
+                           "answering, so the code was not used. Check that the engine's computer is on, then try "
+                           "again.", 5)
+            self.say(f"The key {app_label(app)} held here was cancelled on the engine; using the code to connect again.")
+            self.keys.delete(f"room:{app}")
+        self._healthy_elsewhere(url, joining=True)
+        cid, cname = self._computer(state)
+        status, body = self.http.post(url + "/antechamber/rooms/join", {
+            "code": code, "app": app, "computer_id": cid, "computer_name": cname, "kind": kind, "name": room_name,
+            "agents": agents})
+        if status != 200 or not isinstance(body, dict) or not body.get("key"):
+            reason = (body or {}).get("error") if isinstance(body, dict) else None
+            if reason == rooms.SHUTTING_DOWN:
+                raise Stop(f"The engine at {url} is shutting down, so it can't take a new app. The code was not used "
+                           "and nothing was changed here.", 6)
+            raise Stop(f"The engine refused the code ({reason or 'no answer'}). Nothing was changed. Get a new code "
+                       f"with antechamber engine code {typed} on the engine's computer.", 6)
+        self.keys.set(f"room:{app}", json.dumps({"key": body["key"], "badges": body.get("badges") or {},
+                                                 "room": body["room"]["id"], "engine": url}))
+        if state.get("role") != "host":
+            state.update({"role": "joined", "engine": url})
+        self._remember(state, app, body["room"]["id"], plugin)
+        self.say(f"Joined the engine at {url} as {body['room']['name']}. Its key is saved in {self.keys.where}. "
+                 f"{PRIVATE_OFF}")
+        return 0
+
+    # ---- engine code
+    def engine_code(self, app="claude-code"):
+        original = app
+        app, _, room_name = parse_app(app)
+        typed = cli_app(app, original.strip() if room_name else None)
+        self.keys.check()
+        owner = self.keys.get("owner")
+        if not owner or not os.path.exists(self.paths.rooms):
+            raise Stop("This computer doesn't hold the engine's owner credential. Run this on the computer where "
+                       "the engine was first set up.", 4)
+        with self._locked():
+            state = self._state()
+            url = self.local_url(state)
+            health = self.answers(url)
+            if not (self.service and self.service.installed()) or health is None:
+                raise Stop(f"The engine isn't running on this computer. Run antechamber connect {typed} here first, then "
+                           "ask for a code again.", 5)
+            address = self._public_url()
+            got = rooms.Registry(self.paths.rooms).make_join_code(owner, app)
+        ticket = f"{got['code']}@{address}"
+        self.say(f"Join code for {room_name or app_label(app)}: {ticket}")
+        self.say("It works once, for 15 minutes; a new code cancels this one.")
+        self.say(f"On the other computer, run: antechamber connect {typed} --join {ticket}")
+        self.say("The new room can't see your private facts until you switch it on.")
+        return 0
+
+    def _public_url(self):
+        """The engine's https address for other computers ([service] public_url). Codes and keys never cross the
+        network in plain text, so without one there is no code."""
+        try:
+            with open(self.paths.settings, "rb") as f:
+                url = str((tomllib.load(f).get("service") or {}).get("public_url") or "").strip().rstrip("/")
+        except (OSError, tomllib.TOMLDecodeError):
+            url = ""
+        if not url.lower().startswith("https://") or len(url) <= len("https://"):
+            raise Stop("Other computers can join only over an encrypted (https) address, and this engine doesn't "
+                       "have one yet: it listens on this computer only. The tunnel that gives it one comes in a later "
+                       "version. Nothing was changed.", 5)
+        return url
+
+    # ---- disconnect and uninstall
+    def disconnect(self, app, plugin=None):
+        app, _, _ = parse_app(app)
+        with self._locked():
+            state = self._state()
+            entry = (state.get("apps") or {}).get(app)
+            if plugin and entry and plugin in entry["plugins"]:
+                entry["plugins"].remove(plugin)
+                if entry["plugins"]:
+                    self._save(state)
+                    self.say(f"Removed {plugin}. {app_label(app)} keeps its key: "
+                             f"{', '.join(entry['plugins'])} still uses it.")
+                    return 0
+            stored = self._stored(app)
+            if not stored and not entry:
+                self.say(f"{app_label(app)} isn't connected on this computer; nothing to do.")
+                return 0
+            room_id = (stored or {}).get("room") or (entry or {}).get("room")
+            owner = self.keys.get("owner")
+            rooms_left = None
+            if owner and os.path.exists(self.paths.rooms):
+                reg = rooms.Registry(self.paths.rooms)
+                try:
+                    rooms_left = reg.cancel_room_key(owner, room_id)["rooms_left"]
+                except KeyError:
+                    rooms_left = len(reg.list_rooms(owner))
+                self.say(f"Cancelled {app_label(app)}'s key in the engine.")
+            elif stored and stored.get("engine"):
+                url = stored["engine"].rstrip("/")
+                status, reply = self.http.post(url + "/antechamber/rooms/leave", {},
+                                           headers={"Authorization": f"Bearer {stored['key']}"})
+                if status == 200:
+                    self.say(f"Cancelled {app_label(app)}'s key in the engine at {url}.")
+                    if isinstance(reply, dict) and reply.get("rooms_left") == 0:
+                        self.say("That was the engine's last key, so the engine's computer stops and removes its "
+                                 "background service.")
+                elif status == 401:
+                    self.say(f"{app_label(app)}'s key was already cancelled on the engine.")
+                else:
+                    why = ("didn't answer" if status is None else "is shutting down"
+                           if isinstance(reply, dict) and reply.get("error") == rooms.SHUTTING_DOWN
+                           else "couldn't save the change")
+                    raise Stop(f"The engine at {url} {why}, so {app_label(app)}'s key could not be cancelled "
+                               "there; it is kept on this computer. Run disconnect again when the engine's computer "
+                               "is on, or cancel it on the engine's Rooms page.", 5)
+            else:
+                self.say(f"Removed {app_label(app)} from this computer. No key for it was stored here.")
+            self.keys.delete(f"room:{app}")
+            (state.get("apps") or {}).pop(app, None)
+            if state.get("role") == "joined" and not state.get("apps"):
+                state.pop("role", None)            # nothing joined is left: a later connect offers start or join again
+                state.pop("engine", None)
+            self._save(state)
+            if rooms_left == 0 and self.service and self.service.installed():
+                with _registry_locked(self.paths.rooms):      # a join redeemed since the cancel keeps the engine
+                    stop = _close_engine(self.paths.rooms, only_if_empty=True)
+                    if stop:
+                        self.service.remove()
+                if stop:
+                    self.say("That was the engine's last key, so its background service was stopped and removed. "
+                             f"Your notes are still in {self.paths.notes}; run antechamber uninstall to remove the "
+                             "settings too.")
+                else:
+                    self.say("Another app joined the engine meanwhile, so its background service keeps running.")
+            return 0
+
+    def uninstall(self, delete_notes=False, yes=False):
+        if delete_notes and not yes and not self.interactive:
+            raise Stop("Deleting notes needs a confirmation: run antechamber uninstall --delete-notes --yes.")
+        if delete_notes and not yes:
+            if self.ask(f"This deletes every note in {self.paths.notes} for good. Type delete to go on: ").strip() != "delete":
+                raise Stop("Not confirmed; nothing was changed.")
+        with self._locked():
+            state = self._state()
+            removed = []
+            # "closing" is set under the lock a join is redeemed under, whatever the registry holds (the owner asked
+            # to remove everything): a join that finished first is removed with the rest; one waiting or arriving
+            # later is refused and its code stays unused.
+            with _registry_locked(self.paths.rooms):
+                _close_engine(self.paths.rooms, only_if_empty=False)
+                if self.service and self.service.installed():
+                    self.service.remove()
+                    removed.append("the background service")
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(self.paths.rooms)
+            for app in list((state.get("apps") or {})):
+                self.keys.delete(f"room:{app}")
+            for app in rooms.APP_NAMES:
+                self.keys.delete(f"room:{app}")
+            self.keys.delete("owner")
+            removed.append("the keys")
+            if isinstance(self.keys, KeyFile):
+                self.keys.remove()
+            for p in (self.paths.settings, self.paths.state):     # lock files stay: see below
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(p)
+            for d in (self.paths.index, self.paths.logs):
+                shutil.rmtree(d, ignore_errors=True)
+            removed.append("the engine's settings")
+            self.say("Removed " + ", ".join(removed[:-1]) + " and " + removed[-1] + ".")
+            if delete_notes:
+                shutil.rmtree(self.paths.notes, ignore_errors=True)
+                self.say(f"Deleted the notes in {self.paths.notes}.")
+            elif os.path.isdir(self.paths.notes):
+                self.say(f"Your notes are kept in {self.paths.notes}. To delete them too, run: "
+                         "antechamber uninstall --delete-notes")
+        # connect.lock and rooms.json.lock are kept: a command already waiting on one holds that very file, and a
+        # new file in its place would let the next command run beside it. They are empty.
+        return 0
+
+
+# ---------------------------------------------------------------- command line
+def parser():
+    p = argparse.ArgumentParser(prog="antechamber", description="Set up and connect apps to your Antechamber engine.")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    c = sub.add_parser("connect", help="connect an app to your engine (starts the engine the first time)")
+    c.add_argument("app", help="claude-code, codex, antigravity, or a name for a remote room")
+    c.add_argument("--join", metavar="CODE", help="join an existing engine with a code from `antechamber engine code`")
+    c.add_argument("--engine", metavar="URL", help="the engine's address, for --join")
+    c.add_argument("--agent", action="append", default=[], help="an agent on this app that gets its own badge")
+    c.add_argument("--plugin", help="the plugin calling connect (default antechamber)")
+    w = c.add_mutually_exclusive_group()
+    w.add_argument("--local", dest="where", action="store_const", const="local", help="start the engine on this computer")
+    w.add_argument("--cloud", dest="where", action="store_const", const="cloud", help="run the engine in the cloud")
+    c.add_argument("--key-file", metavar="PATH", help="keep keys in a file only you can read, instead of the keychain")
+    d = sub.add_parser("disconnect", help="remove an app's key (when its last plugin is removed)")
+    d.add_argument("app")
+    d.add_argument("--plugin", help="the plugin being removed; the key stays while another plugin on the app uses it")
+    u = sub.add_parser("uninstall", help="remove the engine's service, keys and settings (notes are kept)")
+    u.add_argument("--delete-notes", action="store_true", help="also delete your notes")
+    u.add_argument("--yes", action="store_true", help="confirm --delete-notes without being asked")
+    e = sub.add_parser("engine", help="engine tasks")
+    esub = e.add_subparsers(dest="ecmd", required=True)
+    code = esub.add_parser("code", help="print a one-time join code for another computer")
+    code.add_argument("app", nargs="?", default="claude-code")
+    return p
+
+
+def main(argv=None, **deps):
+    args = parser().parse_args(argv)
+    home = deps.pop("home", None) or os.path.expanduser("~")
+    try:
+        s = Setup(home, key_file=getattr(args, "key_file", None), **deps)
+        if args.cmd == "connect":
+            return s.connect(args.app, join=args.join, engine=args.engine, agents=args.agent, plugin=args.plugin,
+                             where=args.where)
+        if args.cmd == "disconnect":
+            return s.disconnect(args.app, plugin=args.plugin)
+        if args.cmd == "uninstall":
+            return s.uninstall(delete_notes=args.delete_notes, yes=args.yes)
+        return s.engine_code(args.app)
+    except Stop as e:
+        (deps.get("say") or print)(str(e))
+        return e.code
+    except rooms.ShuttingDown as e:
+        (deps.get("say") or print)(str(e))
+        return 5
+    except (EOFError, KeyboardInterrupt):
+        (deps.get("say") or print)("Stopped; nothing more was changed.")
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

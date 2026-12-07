@@ -253,35 +253,36 @@ class Visibility:
         except (OSError, ValueError, TypeError, AttributeError):
             return ()
 
+    def _sealed_or_missing(self):
+        """A barred room's one reply for a direct read it can't see, the same whether the id is private or doesn't
+        exist, so ids can't be probed."""
+        if self.seal:
+            self.sealed = True
+            return SEALED_MARKER
+        raise ValueError("not found")
+
     def open_item(self, shelf, item_id):
         if shelf.name in self.items:
             item = self.items[shelf.name].get(item_id)
             if item is None:
-                if self.seal and item_id in self.hidden.get(shelf.name, {}):
-                    self.sealed = True
-                    return SEALED_MARKER
-                raise ValueError("not found")
+                return self._sealed_or_missing()
             heading = " · ".join(filter(None, (item["date"], item["source"], item["section"])))
             return f'{heading}\n\n{item["text"]}'
         if getattr(shelf, "people", False):
             if not self.people_allowed:
                 fact = shelf.fact(item_id) if callable(getattr(shelf, "fact", None)) else None
-                if fact is None:
-                    raise ValueError("not found")
-                if not self._person_visible(fact):
-                    if self.seal:
-                        self.sealed = True
-                        return SEALED_MARKER
-                    raise ValueError("not found")
+                if fact is None or not self._person_visible(fact):
+                    return self._sealed_or_missing()
             return shelf.open(item_id)
         if getattr(shelf, "open_visible", None):
             if self.seal and not self.unreadable and (not self.allows_message(item_id) or not all(
                     self.allows_message(mid) for mid in self._source_ids(shelf, item_id))):
-                self.sealed = True
-                return SEALED_MARKER
-            return shelf.open_visible(item_id, self.allows_message)
+                return self._sealed_or_missing()
+            try:
+                return shelf.open_visible(item_id, self.allows_message)
+            except ValueError:
+                return self._sealed_or_missing()
         return shelf.open(item_id)
-
 
 def from_config(cfg):
     base = base_dir_of(cfg)

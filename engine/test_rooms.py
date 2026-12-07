@@ -342,6 +342,14 @@ class EnginePaths(unittest.TestCase):
         out = recall.recall("sunstone", room=self.reg.identify(key))
         self.assertEqual((out["winners"], out["sealed"]), ([], SEALED_MARKER))
 
+    def test_a_barred_room_cannot_tell_a_private_id_from_a_missing_one(self):
+        key = self.barred["key"]
+        for store, hidden in (("user-info", "fact-home"), ("history", "home-turn")):
+            self.assertEqual(self.call(key, "open_item", store=store, id="no-such-id"),
+                             self.call(key, "open_item", store=store, id=hidden))
+        self.assertTrue(self.call(self.allowed["key"], "open_item", store="user-info", id="no-such-id")[1]
+                        ["result"]["isError"])                    # a room with access still gets "not found"
+
     def test_chat_note_drawn_from_a_private_line_is_sealed_on_open(self):
         allowed = recall.recall("quartz geode", room=self.reg.identify(self.allowed["key"]),
                                 shelves=["chatnotes"], solo=True)
@@ -384,6 +392,7 @@ class EnginePaths(unittest.TestCase):
         self.assertFalse(shared_only.sealed)
         self.assertEqual(vis(self.barred["key"]).open_item(people, "card-private"), SEALED_MARKER)
         self.assertEqual(vis(self.barred["key"]).open_item(people, "card-unflagged"), SEALED_MARKER)
+        self.assertEqual(vis(self.barred["key"]).open_item(people, "card-missing"), SEALED_MARKER)
         self.assertEqual(vis(self.barred["key"]).open_item(people, "card-name"), "Robin Vale, they/them")
         self.assertEqual(vis(self.allowed["key"]).open_item(people, "card-private"), "Robin is moving to Lisbon")
         legacy = recall_service.antechamber_recall.Visibility(recall.SHELVES.values(), None)   # shared key
