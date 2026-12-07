@@ -3,8 +3,9 @@
 
 Tools: `recall` (one question, the winners from every configured store), `search_store` (the same, one store) and
 `open_item` (one item in full, for stores that can open items), all as readable text.
-Local access requires a configured bearer key, either ANTECHAMBER_MCP_KEY (legacy) or a channel key
-listed under [mcp.channel_keys]. The service only listens on 127.0.0.1 and
+Access requires a bearer key: a room key from the engine's room registry (rooms.py; the badge, if any, in the
+X-Antechamber-Badge header), or, until the upgrade step retires them, ANTECHAMBER_MCP_KEY (legacy) or a channel
+key listed under [mcp.channel_keys]. The service only listens on 127.0.0.1 and
 refuses requests whose Host or Origin is not local (recall_service.local_request), against DNS rebinding.
 A failing store's error text (which can name local paths) goes back to this keyed local client only.
 Standard library only."""
@@ -14,7 +15,8 @@ import os
 
 import config as C
 import antechamber_recall
-from adapters.user_info import Visibility
+import rooms
+from adapters.user_info import Visibility, SEALED_MARKER
 
 TOOL = {
     "name": "recall",
@@ -93,7 +95,7 @@ def format_winners(out):
     """Winners as numbered plain text: date, source, title/section, then the text or the conversation lines."""
     ws = out.get("winners") or []
     if not ws:
-        return f'No matches for: {out.get("query", "")}'
+        return out["sealed"] if out.get("sealed") else f'No matches for: {out.get("query", "")}'
     parts = []
     for i, w in enumerate(ws, 1):
         head = " · ".join(x for x in (w.get("date"), w.get("source"), w.get("title"), w.get("section")) if x)
@@ -106,6 +108,8 @@ def format_winners(out):
         parts.append(f"{i}. {head or w.get('kind', 'result')}{ref}\n{body}".rstrip())
     if out.get("failed"):
         parts.append("(not searched this time: " + ", ".join(out["failed"]) + ")")
+    if out.get("sealed"):
+        parts.append(out["sealed"])
     return "\n\n".join(parts)
 
 
@@ -140,9 +144,11 @@ def _limit(args):
         return 8
 
 
-def _run_recall(q, n, remote, channel=None, **kw):
+def _run_recall(q, n, remote, channel=None, room=None, **kw):
     if channel is not None:
         kw["channel"] = channel
+    if room is not None:
+        kw["room"] = room
     try:
         out = antechamber_recall.recall(q, n=n, windows=True, **kw)   # windows=True: how every published number was measured
     except Exception as e:  # a store failing must come back as a tool error, never a dropped connection
@@ -150,24 +156,24 @@ def _run_recall(q, n, remote, channel=None, **kw):
     return _text(format_winners(out))
 
 
-def _tool_recall(args, remote, channel):
+def _tool_recall(args, remote, channel, room=None):
     q = str(args.get("query") or "").strip()
     if not q:
         return _text("query is required", True)
-    return _run_recall(q, _limit(args), remote, channel=channel)
+    return _run_recall(q, _limit(args), remote, channel=channel, room=room)
 
 
-def _tool_search_store(args, remote, channel):
+def _tool_search_store(args, remote, channel, room=None):
     store, q = str(args.get("store") or "").strip(), str(args.get("query") or "").strip()
     names = sorted(antechamber_recall.SHELVES)
     if store not in names:
         return _text(f'unknown store: {store[:80]!r}. Valid stores: {", ".join(names) or "(none)"}', True)
     if not q:
         return _text("query is required", True)
-    return _run_recall(q, _limit(args), remote, shelves=[store], solo=True, channel=channel)
+    return _run_recall(q, _limit(args), remote, shelves=[store], solo=True, channel=channel, room=room)
 
 
-def _tool_open_item(args, remote, channel):
+def _tool_open_item(args, remote, channel, room=None):
     store, item_id = str(args.get("store") or "").strip(), str(args.get("id") or "").strip()
     names = sorted(antechamber_recall.SHELVES)
     if store not in names:
@@ -178,7 +184,7 @@ def _tool_open_item(args, remote, channel):
     if not callable(getattr(shelf, "open", None)) and not getattr(shelf, "notebook_path", None):
         return _text("this store cannot open items; use recall", True)
     try:
-        text = Visibility(antechamber_recall.SHELVES.values(), channel).open_item(shelf, item_id)
+        text = Visibility(antechamber_recall.SHELVES.values(), channel, room).open_item(shelf, item_id)
     except Exception as e:   # refused ids, missing items: generic text only, never a local path
         return _text("could not open that item" + ("" if remote or not isinstance(e, ValueError) else f": {e}"), True)
     if not isinstance(text, str) or not text.strip():
@@ -188,7 +194,7 @@ def _tool_open_item(args, remote, channel):
     return _text(text)
 
 
-def handle(msg, remote=False, channel=None):
+def handle(msg, remote=False, channel=None, room=None):
     """One JSON-RPC message -> its response dict, or None for a notification."""
     if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0" or not isinstance(msg.get("method"), str):
         return _error(msg.get("id") if isinstance(msg, dict) else None, -32600, "invalid request")
@@ -208,18 +214,56 @@ def handle(msg, remote=False, channel=None):
         fn = {"recall": _tool_recall, "search_store": _tool_search_store, "open_item": _tool_open_item}.get(name)
         if fn is None:
             return _error(rid, -32602, f'unknown tool: {name}')
-        return _result(rid, fn(params.get("arguments") or {}, remote, channel))
+        return _result(rid, fn(params.get("arguments") or {}, remote, channel, room))
     return _error(rid, -32601, f"method not found: {method}")
+
+
+def room_for_bearer(header, badge=None):
+    """The rooms.Caller for a room key in `header` (Bearer ..., scheme case-insensitive), or None.
+    A badge from another room refuses."""
+    token = rooms.bearer_token(header)
+    if not token:
+        return None
+    try:
+        return rooms.default().identify(token, badge or None)
+    except (OSError, ValueError):     # an unreadable registry admits no room (fail closed)
+        return None
+
+
+def room_auth(header, badge=None):
+    """(room, refused) for one request. `refused` is True when the request tried to authenticate as a room and failed:
+    a room key that is unknown or cancelled, or a badge that does not belong to the key's room. Such a request is
+    refused at every door before dispatch; it never falls back to the legacy paths. Requests that carry no room
+    credential (the shared key, a channel key, no key) are left to the legacy rules."""
+    header = header or ""
+    room = room_for_bearer(header, badge)
+    if room is not None:
+        return room, False
+    return None, bool(badge) or rooms.bearer_token(header).startswith(rooms.ROOM_KEY_PREFIX)
+
+
+def _rooms_exist():
+    """True once this engine has a room registry: an unknown key is then refused (401), not "MCP is off"."""
+    try:
+        return rooms.default().exists()
+    except OSError:
+        return False
 
 
 def route_mcp(h):
     remote = bool(getattr(h, "remote_identity", None))
-    keys = channel_keys()
     header = h.headers.get("Authorization") or ""
-    channel = channel_for_bearer(header, keys)
-    if not remote:    # a verified Access request can use the tools without a channel key
+    room, refused = room_auth(header, h.headers.get("X-Antechamber-Badge"))
+    if refused:      # a failed room key or badge, local or through the remote door: never the legacy paths
+        return _reply(h, 401, {"error": "unauthorized"})
+    keys = [] if room else channel_keys()
+    channel = None if room else channel_for_bearer(header, keys)
+    # TODO(one-engine plan, "How a badge is tied to an agent": "After the upgrade has moved every note, the old shared
+    # key is retired, and the engine stops accepting it" / "A remote caller ... no longer gets in keyless"): the
+    # shared key, channel keys and keyless verified-Access calls keep working until the upgrade step (a later part).
+    if not remote and room is None:    # a verified Access request can use the tools without a channel key
         legacy_key = key()
-        if not legacy_key and not keys:
+        if not legacy_key and not keys and not _rooms_exist():
             return _reply(h, 503, {"error": "MCP is off: configure a bearer key"})
         if channel is None and not bearer_matches(header, legacy_key):
             return _reply(h, 401, {"error": "unauthorized"})
@@ -235,9 +279,9 @@ def route_mcp(h):
     if isinstance(body, list):
         if not body:
             return _reply(h, 400, _error(None, -32600, "empty batch"))
-        answers = [a for a in (handle(m, remote, channel) for m in body) if a is not None]
+        answers = [a for a in (handle(m, remote, channel, room) for m in body) if a is not None]
         return _reply(h, 202) if not answers else _reply(h, 200, answers)
-    answer = handle(body, remote, channel)
+    answer = handle(body, remote, channel, room)
     return _reply(h, 202) if answer is None else _reply(h, 200, answer)
 
 

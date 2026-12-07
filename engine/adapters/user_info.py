@@ -37,8 +37,12 @@ def notebook_items(doc):
         if section["id"] in sections:
             raise ValueError("duplicate section id")
         sections[section["id"]] = section
+        legacy_private = section.get("private")
+        if legacy_private is not None and not isinstance(legacy_private, bool):
+            raise ValueError("invalid section visibility")
         if section["starting_page"].strip():
-            yield False, live_item({
+            # An unmigrated notebook may still mark a whole section private; keep its starting page private.
+            yield legacy_private is True, live_item({
                 "id": f'starting-page/{section["id"]}', "text": section["starting_page"],
                 "section": section["name"],
             }), ()
@@ -98,32 +102,91 @@ def scan(path):
     return {path: (st.st_mtime, st.st_size)}
 
 
-class Visibility:
-    """One current notebook snapshot per request, shared by search and its chat windows."""
+# The one sealed marker: what a room without private access gets in place of private records that matched.
+# Fixed text: no fact, quote, topic, count or source. The model speaks of it only when asked about it, in its own words.
+SEALED_MARKER = ("[private] Something private matched this and is sealed for this room; nothing about it can be "
+                 "shown here. Do not mention it unless you are asked directly about something it could touch; "
+                 "then say, in your own words, that it is private.")
 
-    def __init__(self, shelves, channel):
+
+# Indexed fields a live People record may carry over: what ranking and routing need, never content.
+ROUTING_KEYS = ("id", "path", "score", "rank")
+
+class Visibility:
+    """One current notebook snapshot per request, shared by search, its chat windows and direct item reads.
+
+    The engine's one visibility check. `room` (a rooms.Caller) decides private access by its room id's switch, and
+    the notebook's typed allowed_channels grant it nothing. A room without private access gets SEALED_MARKER where a
+    private record matched (`sealed` turns True), and no marker when none did.
+    TODO(one-engine plan, "How a badge is tied to an agent": "After the upgrade has moved every note, the old shared
+    key is retired, and the engine stops accepting it"): callers without a room (channel keys, the shared key, the
+    stdio channel) keep today's allowed_channels rule and today's reply until the upgrade step retires them.
+
+    People shelves (`shelf.people = True`, any adapter) go through the same check. Each item's metadata says what it
+    is: `identity: True` (name, nickname, pronouns, chat ids) is readable to every room; any other fact is shown to a
+    room without private access only when it carries `private: False` (no flag reads as private). A People shelf
+    provides `fact(item_id)` -> the current item (with its text and metadata) or None; search, recall and direct
+    reads all take the flag and the text from it, never from the index's copy. Without it, a barred caller gets no People facts."""
+
+    def __init__(self, shelves, channel, room=None):
         self.items = {}
+        self.hidden = {}
         self.denied_ids = set()
         self.unreadable = False
+        self.seal = room is not None and not room.private
+        self.sealed = False
+        legacy_allowed = False
         for shelf in shelves:
             path = getattr(shelf, "notebook_path", None)
             if path is None:
                 continue
             self.items[shelf.name] = visible = {}
+            self.hidden[shelf.name] = hidden = {}
             try:
                 doc = read_notebook(path)
-                allowed = {c.strip().casefold() for c in (doc.get("allowed_channels") or [])}
-                private_allowed = bool(channel) and channel.strip().casefold() in allowed
+                if room is not None:
+                    private_allowed = bool(room.private)
+                else:
+                    allowed = {c.strip().casefold() for c in (doc.get("allowed_channels") or [])}
+                    private_allowed = bool(channel) and channel.strip().casefold() in allowed
+                    legacy_allowed = legacy_allowed or private_allowed
                 if not private_allowed:
                     self.denied_ids.update(removed_private_ids(doc))
                 for private, item, ids in notebook_items(doc):
                     if private and not private_allowed:
                         self.denied_ids.update(str(mid) for mid in ids if mid)
+                        hidden[item["id"]] = item
                     else:
                         visible[item["id"]] = dict(item, _ns=shelf.name)
             except (OSError, ValueError, TypeError, KeyError, AttributeError):
                 visible.clear()
+                hidden.clear()
                 self.unreadable = True
+        # People facts: a room by its switch; a legacy caller by the typed allowed_channels (an unreadable notebook
+        # allows nothing).
+        self.people_allowed = bool(room.private) if room is not None else (legacy_allowed and not self.unreadable)
+
+    def _person_visible(self, item):
+        meta = (item or {}).get("metadata") or {}
+        return self.people_allowed or meta.get("identity") is True or meta.get("private") is False
+
+    @staticmethod
+    def _live_fact(shelf, item):
+        """The shelf's current record for a People search hit: its flag, not the index's copy, decides. False when
+        the fact is gone; None (read as private) when the shelf cannot say or the read fails."""
+        fact = getattr(shelf, "fact", None)
+        if not callable(fact):
+            return None
+        try:
+            live = fact(item["id"])
+        except Exception:
+            return None
+        return False if live is None else live
+
+    def _matched_private(self, item):
+        """A withheld item counts as a match when it shares a word with the question (or carries no word share)."""
+        if self.seal and (item.get("_cover") is None or item.get("_cover") > 0):
+            self.sealed = True
 
     def allows_message(self, item_id):
         if self.unreadable:
@@ -134,30 +197,88 @@ class Visibility:
 
     def filter_pool(self, shelf, pool):
         if shelf.name in self.items:
-            visible = self.items[shelf.name]
+            visible, hidden = self.items[shelf.name], self.hidden[shelf.name]
+            for it in pool:      # a withheld fact counts only while its indexed text is still the live text
+                if it["id"] in hidden and it["text"] == hidden[it["id"]]["text"][:TEXT_CAP]:
+                    self._matched_private(it)
             return [dict(visible[it["id"]], _cover=it["_cover"]) for it in pool
                     if it["id"] in visible and it["text"] == visible[it["id"]]["text"][:TEXT_CAP]]
+        if getattr(shelf, "people", False):
+            if self.people_allowed:
+                return pool
+            out = []
+            for item in pool:
+                live = self._live_fact(shelf, item)
+                if live is False:          # gone from the shelf since it was indexed: nothing to show or seal
+                    continue
+                if live is not None and self._person_visible(live):
+                    if isinstance(live.get("text"), str):   # the live record only; the index adds ranking keys
+                        out.append(dict({k: v for k, v in item.items() if k in ROUTING_KEYS or k.startswith("_")},
+                                        **live))
+                else:
+                    self._matched_private(item)
+            return out
         if not getattr(shelf, "open_visible", None):
             return pool
         out = []
         for item in pool:
-            if not self.allows_message(item["id"]):
-                continue
-            if not all(self.allows_message(mid) for mid in item["metadata"].get("source_line_ids", ())):
+            if not self.allows_message(item["id"]) or not all(
+                    self.allows_message(mid) for mid in item["metadata"].get("source_line_ids", ())):
+                if not self.unreadable:
+                    self._matched_private(item)
                 continue
             if item.get("lines"):
                 item = dict(item, lines=[line for line in item["lines"] if self.allows_message(line["id"])])
             out.append(item)
         return out
 
+    def probe_hidden(self, shelf, question):
+        """Words match over this notebook's withheld facts only (search itself never ranks them)."""
+        hidden = self.hidden.get(shelf.name)
+        if self.seal and not self.sealed and hidden:
+            # Matched against the live private text, not the index: words an unrefreshed edit removed seal nothing,
+            # words the live fact still holds do.
+            asked = ix.words(question)
+            if asked and any(asked & ix.words(item["text"]) for item in hidden.values()):
+                self.sealed = True
+
+    def _source_ids(self, shelf, item_id):
+        """The conversation lines an indexed item (a chat note) was drawn from, as its index records them."""
+        index = getattr(shelf, "index", None)
+        try:
+            rows = index.rows([str(item_id)]) if index is not None else []
+            meta = json.loads(rows[0].get("metadata") or "{}") if rows else {}
+            ids = meta.get("source_line_ids") or () if isinstance(meta, dict) else ()
+            return ids if isinstance(ids, list) else ()
+        except (OSError, ValueError, TypeError, AttributeError):
+            return ()
+
     def open_item(self, shelf, item_id):
         if shelf.name in self.items:
             item = self.items[shelf.name].get(item_id)
             if item is None:
+                if self.seal and item_id in self.hidden.get(shelf.name, {}):
+                    self.sealed = True
+                    return SEALED_MARKER
                 raise ValueError("not found")
             heading = " · ".join(filter(None, (item["date"], item["source"], item["section"])))
             return f'{heading}\n\n{item["text"]}'
+        if getattr(shelf, "people", False):
+            if not self.people_allowed:
+                fact = shelf.fact(item_id) if callable(getattr(shelf, "fact", None)) else None
+                if fact is None:
+                    raise ValueError("not found")
+                if not self._person_visible(fact):
+                    if self.seal:
+                        self.sealed = True
+                        return SEALED_MARKER
+                    raise ValueError("not found")
+            return shelf.open(item_id)
         if getattr(shelf, "open_visible", None):
+            if self.seal and not self.unreadable and (not self.allows_message(item_id) or not all(
+                    self.allows_message(mid) for mid in self._source_ids(shelf, item_id))):
+                self.sealed = True
+                return SEALED_MARKER
             return shelf.open_visible(item_id, self.allows_message)
         return shelf.open(item_id)
 

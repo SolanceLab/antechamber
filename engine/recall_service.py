@@ -12,6 +12,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import config as C   # machine settings (~/.config/antechamber/config.toml), never in code
 import antechamber_recall
 import remote_access
+import rooms
 
 LIVE_CHRONO=False    # True when an extension hands the CHRONO ordering to its caller: answers then say order=chrono
 
@@ -50,15 +51,24 @@ def route_recall(h, qs):
     try: n=int((qs.get("limit") or ["8"])[0])
     except ValueError: n=8
     if not q.strip(): return h._send(400,{"error":"q required"})
+    headers = getattr(h, "headers", None) or {}
+    auth = headers.get("Authorization")
+    room, refused = None, False
+    badge = headers.get("X-Antechamber-Badge")
+    if auth or badge:
+        from mcp_http import room_auth
+        room, refused = room_auth(auth, badge)
+    if refused:      # a failed room key or badge never falls back to the legacy (shared) recall, nor to a hook's answer
+        return h._send(401, {"error": "unauthorized"})
     extras={}
     for hook in HOOKS["before_recall"]:
         early, more = hook(q)
         if early is not None: return h._send(200, early)
         extras.update(more or {})
     try:
-        headers = getattr(h, "headers", None) or {}
-        auth = headers.get("Authorization")
-        if auth:
+        if room is not None:
+            out = antechamber_recall.recall(q, n=n, windows=False, room=room)
+        elif auth:
             from mcp_http import channel_for_bearer, channel_keys
             channel = channel_for_bearer(auth, channel_keys())
             out = antechamber_recall.recall(q, n=n, windows=False, channel=channel)
@@ -109,6 +119,7 @@ def route_health(h, qs):
 
 add_get("/antechamber/recall", route_recall)
 add_get("/health", route_health)
+rooms.register(sys.modules[__name__])   # owner-only room management (local requests only)
 
 # Requests must name a local host (and, from a browser, a local origin): a page on another site cannot reach this
 # service through DNS rebinding. Extra host names (e.g. a tunnel's) go in [service] allowed_hosts.

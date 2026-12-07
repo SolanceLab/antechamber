@@ -1,0 +1,576 @@
+# Antechamber — Copyright (c) 2026 House of Solance. PolyForm Noncommercial 1.0.0. Required Notice: Copyright (c) 2026 House of Solance (https://github.com/SolanceLab)
+"""Room registry, badges, owner-only management, join codes, old typed names, and the sealed marker on every path."""
+
+import io
+import json
+import os
+from pathlib import Path
+import stat
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+import adapters
+import antechamber_recall as recall
+import mcp_http
+import recall_service
+import rooms
+from adapters.user_info import SEALED_MARKER
+
+CONTRACT = {"id", "name", "app", "kind", "computer_id", "computer_name", "this_computer", "engine_location",
+            "tunnel", "created", "last_seen", "private"}
+
+
+class Clock:
+    def __init__(self):
+        self.now = 1_800_000_000.0
+
+    def __call__(self):
+        return self.now
+
+
+class RegistryCase(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.path = self.root / "rooms.json"
+        self.clock = Clock()
+        self.reg = rooms.Registry(str(self.path), clock=self.clock)
+        self.owner = self.reg.create_owner(computer_id="desk", computer_name="Desk Mac")
+
+    def enrol(self, app="claude-code", computer="desk", name="", **kw):
+        return self.reg.enrol(self.owner, app, computer, name or "Desk Mac", **kw)
+
+
+class Registry(RegistryCase):
+    def test_file_is_owner_only_and_keeps_only_hashes(self):
+        got = self.enrol(agents=["helper"])
+        self.assertEqual(stat.S_IMODE(os.stat(self.path).st_mode), 0o600)
+        raw = self.path.read_text()
+        for secret in (self.owner, got["key"], got["badges"]["helper"]):
+            self.assertNotIn(secret, raw)
+
+    def test_a_new_room_starts_without_private_access(self):
+        room = self.enrol()["room"]
+        self.assertEqual(set(room), CONTRACT)
+        self.assertFalse(room["private"])
+        self.assertIsNone(room["last_seen"])
+        self.assertEqual(room["name"], "Claude Code · Desk Mac")
+
+    def test_one_room_per_app_and_computer(self):
+        first = self.enrol()
+        self.reg.set_room_private(self.owner, first["room"]["id"], True)
+        again = self.enrol()                         # a second plugin, a reinstall or an upgrade on the same app
+        self.assertEqual(again["room"]["id"], first["room"]["id"])
+        self.assertTrue(again["room"]["private"])     # the grant stays
+        with self.assertRaises(ValueError):           # still one record per (app, computer), whatever the kind
+            self.enrol(kind="remote")
+        other_app = self.enrol(app="codex")
+        other_computer = self.enrol(computer="laptop", name="Travel laptop")
+        ids = {first["room"]["id"], other_app["room"]["id"], other_computer["room"]["id"]}
+        self.assertEqual(len(ids), 3)
+        self.assertEqual(len(self.reg.list_rooms(self.owner)), 3)
+
+    def test_two_plugins_on_one_app_share_the_key_and_badges(self):
+        first = self.enrol(agents=["helper"])
+        second = self.enrol(agents=["helper", "scribe"])      # the second plugin reuses the key it finds
+        self.assertIsNone(second["key"])
+        self.assertEqual(set(second["badges"]), {"scribe"})   # only the agent with no badge yet gets one
+        self.assertEqual(self.reg.identify(first["key"], first["badges"]["helper"]).agent, "helper")
+        self.assertEqual(self.reg.identify(first["key"], second["badges"]["scribe"]).agent, "scribe")
+
+    def test_explicit_rotation_replaces_the_key(self):
+        first = self.enrol(agents=["helper"])
+        self.reg.set_room_private(self.owner, first["room"]["id"], True)
+        with self.assertRaises(rooms.NotOwner):
+            self.reg.rotate_room_key(first["key"], first["room"]["id"])
+        rotated = self.reg.rotate_room_key(self.owner, first["room"]["id"], agents=["helper"])
+        self.assertEqual(rotated["room"]["id"], first["room"]["id"])
+        self.assertTrue(rotated["room"]["private"])
+        self.assertIsNone(self.reg.identify(first["key"]))
+        self.assertIsNone(self.reg.identify(rotated["key"], first["badges"]["helper"]))
+        self.assertEqual(self.reg.identify(rotated["key"], rotated["badges"]["helper"]).agent, "helper")
+
+    def test_rotation_voids_badges_of_agents_left_out(self):
+        first = self.enrol(agents=["helper", "scribe"])
+        for agents in (["helper"], []):
+            with self.subTest(agents=agents):
+                old = first if agents else self.reg.rotate_room_key(self.owner, first["room"]["id"], ["scribe"])
+                rotated = self.reg.rotate_room_key(self.owner, first["room"]["id"], agents=agents)
+                for badge in old["badges"].values():
+                    self.assertIsNone(self.reg.identify(rotated["key"], badge))
+                self.assertIsNotNone(self.reg.identify(rotated["key"]))
+
+    def test_cancel_is_for_good_and_leaves_other_rooms(self):
+        a, b = self.enrol(agents=["helper"]), self.enrol(app="codex", agents=["helper"])
+        self.reg.set_room_private(self.owner, a["room"]["id"], True)
+        self.reg.cancel_room_key(self.owner, a["room"]["id"])
+        self.assertIsNone(self.reg.identify(a["key"]))
+        self.assertIsNone(self.reg.identify(a["key"], a["badges"]["helper"]))
+        self.assertEqual(self.reg.identify(b["key"], b["badges"]["helper"]).agent, "helper")
+        back = self.enrol(agents=["helper"])
+        self.assertNotEqual(back["room"]["id"], a["room"]["id"])
+        self.assertFalse(back["room"]["private"])     # enrolling again inherits nothing
+        self.assertIsNone(self.reg.identify(back["key"], a["badges"]["helper"]))
+
+
+class Badges(RegistryCase):
+    def test_writer_comes_from_the_badge_never_the_request(self):
+        got = self.enrol(agents=["helper", "scribe"])
+        caller = self.reg.identify(got["key"], got["badges"]["scribe"])
+        self.assertEqual(rooms.writer(caller, requested="helper"), "scribe")
+        self.assertEqual(rooms.writer(caller, requested=None), "scribe")
+        with self.assertRaises(PermissionError):
+            rooms.writer(self.reg.identify(got["key"]), requested="helper")   # no badge: no write
+
+    def test_badge_from_another_room_is_refused(self):
+        a, b = self.enrol(agents=["helper"]), self.enrol(app="codex", agents=["helper"])
+        self.assertIsNone(self.reg.identify(a["key"], b["badges"]["helper"]))
+        self.assertIsNone(self.reg.identify(a["key"], "ak_badge_made_up"))
+
+    def test_owner_adds_a_badge_and_a_new_one_replaces_the_old(self):
+        got = self.enrol(agents=["helper"])
+        fresh = self.reg.add_badge(self.owner, got["room"]["id"], "helper")
+        self.assertIsNone(self.reg.identify(got["key"], got["badges"]["helper"]))
+        self.assertEqual(self.reg.identify(got["key"], fresh).agent, "helper")
+        with self.assertRaises(rooms.NotOwner):
+            self.reg.add_badge(got["key"], got["room"]["id"], "intruder")
+
+
+class OwnerOnly(RegistryCase):
+    def test_room_keys_badges_and_strangers_cannot_manage(self):
+        got = self.enrol(agents=["helper"])
+        rid = got["room"]["id"]
+        for cred in (got["key"], got["badges"]["helper"], "", None, "ak_owner_wrong"):
+            with self.subTest(cred=cred):
+                self.assertFalse(self.reg.is_owner(cred))
+                for call in (lambda: self.reg.list_rooms(cred), lambda: self.reg.set_room_private(cred, rid, True),
+                             lambda: self.reg.cancel_room_key(cred, rid), lambda: self.reg.make_join_code(cred, "codex"),
+                             lambda: self.reg.legacy_names(cred), lambda: self.reg.clear_legacy_names(cred),
+                             lambda: self.reg.enrol(cred, "codex", "desk")):
+                    with self.assertRaises(rooms.NotOwner):
+                        call()
+        self.assertFalse(self.reg.list_rooms(self.owner)[0]["private"])
+        self.assertIsNotNone(self.reg.identify(got["key"]))
+
+    def test_one_owner_credential_per_engine(self):
+        with self.assertRaises(FileExistsError):
+            self.reg.create_owner()
+
+
+class Contract(RegistryCase):
+    def test_list_rooms_fields_order_and_last_seen(self):
+        here = self.enrol()
+        laptop = self.enrol(computer="laptop", name="Travel laptop")
+        phone = self.enrol(app="phone", computer="phone-1", kind="remote", name="Phone via tunnel")
+        listed = self.reg.list_rooms(self.owner)
+        self.assertTrue(all(set(r) == CONTRACT for r in listed))
+        self.assertEqual([r["id"] for r in listed], [here["room"]["id"], laptop["room"]["id"], phone["room"]["id"]])
+        self.assertEqual([r["this_computer"] for r in listed], [True, False, False])
+        self.assertEqual({r["engine_location"] for r in listed}, {"local"})
+        self.assertEqual(listed[2]["name"], "Phone via tunnel")
+        self.assertIsNone(listed[1]["last_seen"])          # "Not seen yet"
+        self.reg.identify(laptop["key"])
+        seen = {r["id"]: r for r in self.reg.list_rooms(self.owner)}
+        self.assertIsNotNone(seen[laptop["room"]["id"]]["last_seen"])
+
+    def test_private_switch_persists_after_a_fresh_read(self):
+        got = self.enrol()
+        self.reg.set_room_private(self.owner, got["room"]["id"], True)
+        again = rooms.Registry(str(self.path))
+        self.assertTrue(again.list_rooms(self.owner)[0]["private"])
+        self.assertTrue(again.identify(got["key"]).private)
+        with self.assertRaises(KeyError):
+            self.reg.set_room_private(self.owner, "room_missing", True)
+
+    def test_cancelling_the_last_room_leaves_the_engine_usable(self):
+        got = self.enrol()
+        self.assertEqual(self.reg.cancel_room_key(self.owner, got["room"]["id"])["rooms_left"], 0)
+        self.assertEqual(self.reg.list_rooms(self.owner), [])
+        self.assertIsNone(self.reg.identify(got["key"]))
+        with self.assertRaises(KeyError):
+            self.reg.cancel_room_key(self.owner, got["room"]["id"])
+        self.assertIsNotNone(self.reg.identify(self.enrol()["key"]))
+
+
+class JoinCodes(RegistryCase):
+    def test_code_joins_once_with_private_access_off(self):
+        made = self.reg.make_join_code(self.owner, "antigravity")
+        self.assertEqual(set(made), {"code", "command", "expires_at"})
+        self.assertEqual(made["command"], f'connect antigravity --join {made["code"]}')
+        self.assertEqual(rooms._parse(made["expires_at"]), self.clock.now + 15 * 60)
+        joined = self.reg.redeem_join_code(made["code"].lower(), "laptop", "Travel laptop", agents=["helper"])
+        self.assertEqual(joined["room"]["app"], "antigravity")
+        self.assertFalse(joined["room"]["private"])
+        self.assertFalse(joined["room"]["this_computer"])
+        self.assertEqual(self.reg.identify(joined["key"], joined["badges"]["helper"]).agent, "helper")
+        with self.assertRaises(rooms.JoinRefused):
+            self.reg.redeem_join_code(made["code"], "laptop-2", "Second laptop")
+        self.assertTrue(self.reg.is_owner(self.owner))        # joining never starts a second engine
+        self.assertEqual(json.loads(self.path.read_text())["computer_id"], "desk")
+
+    def test_code_cannot_replace_an_existing_room_or_inherit_its_grant(self):
+        here = self.enrol(agents=["helper"])
+        self.reg.set_room_private(self.owner, here["room"]["id"], True)
+        made = self.reg.make_join_code(self.owner, "claude-code")
+        with self.assertRaises(rooms.JoinRefused):
+            self.reg.redeem_join_code(made["code"], "desk", "Desk Mac", agents=["helper"])
+        caller = self.reg.identify(here["key"], here["badges"]["helper"])   # the existing key and badge still work
+        self.assertEqual((caller.room_id, caller.agent, caller.private), (here["room"]["id"], "helper", True))
+        self.assertEqual(len(self.reg.list_rooms(self.owner)), 1)
+        joined = self.reg.redeem_join_code(made["code"], "laptop", "Travel laptop")   # unused, still good elsewhere
+        self.assertNotEqual(joined["room"]["id"], here["room"]["id"])
+        self.assertFalse(joined["room"]["private"])
+        self.assertFalse(self.reg.identify(joined["key"]).private)
+
+    def test_expired_and_replaced_codes_are_refused(self):
+        old = self.reg.make_join_code(self.owner, "codex")
+        new = self.reg.make_join_code(self.owner, "codex")
+        with self.assertRaises(rooms.JoinRefused):
+            self.reg.redeem_join_code(old["code"], "laptop", "Travel laptop")
+        self.clock.now += 15 * 60
+        with self.assertRaises(rooms.JoinRefused):
+            self.reg.redeem_join_code(new["code"], "laptop", "Travel laptop")
+        with self.assertRaises(rooms.JoinRefused):
+            self.reg.redeem_join_code("NOPE-NOPE-NOPE", "laptop", "Travel laptop")
+        self.assertEqual(self.reg.list_rooms(self.owner), [])
+
+
+class LegacyNames(RegistryCase):
+    def test_read_once_reported_and_clearable(self):
+        calls = []
+
+        def read_old():
+            calls.append(1)
+            return [" desktop ", "group", ""]
+        self.assertEqual(self.reg.legacy_names(self.owner, read_old), ["desktop", "group"])
+        self.assertEqual(self.reg.legacy_names(self.owner, read_old), ["desktop", "group"])
+        self.assertEqual(len(calls), 1)
+        self.reg.clear_legacy_names(self.owner)
+        self.assertEqual(self.reg.legacy_names(self.owner, read_old), [])
+        self.assertEqual(len(calls), 1)
+
+
+class EnginePaths(unittest.TestCase):
+    """The rooms at the engine's doors: MCP tools, the recall route and the management routes."""
+
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.notebook = root / "you.json"
+        fact = lambda fid, section, text, quote, mid, private: {
+            "id": fid, "section": section, "fact": text, "quote": quote, "private": private,
+            "said_on": "2026-12-01", "source": {"site": "claude", "conversation_id": "conversation",
+                                                "title": "Weekend chat", "message_id": mid, "message_ids": [mid]}}
+        self.doc = {
+            "sections": [{"id": "home", "name": "Home", "starting_page": "Moonstone cupboard"},
+                         {"id": "hobbies", "name": "Hobbies", "starting_page": ""}],
+            "allowed_channels": ["desktop", "Claude Code · Desk Mac"],
+            "facts": [fact("fact-hobby", "hobbies", "I collect astrolabes", "Astrolabes are my favourite",
+                           "hobby-turn", False),
+                      fact("fact-home", "home", "I keep a sunstone", "My sunstone lives in the garnet drawer",
+                           "home-turn", True)],
+        }
+        self.notebook.write_text(json.dumps(self.doc), encoding="utf-8")
+        (root / "conversations.json").write_text(json.dumps([{
+            "uuid": "conversation", "name": "Weekend chat",
+            "chat_messages": [{"uuid": mid, "sender": "human", "text": text, "created_at": "2026-12-01"}
+                              for mid, text in [("hobby-turn", "Astrolabes are my favourite"),
+                                                ("home-turn", "My sunstone lives in the garnet drawer"),
+                                                ("next-turn", "The shared marmalade recipe")]],
+        }]), encoding="utf-8")
+        chatnotes = root / "chatnotes"
+        chatnotes.mkdir()
+        (chatnotes / "conversation.json").write_text(json.dumps({
+            "conversation_id": "conversation", "title": "Weekend chat",
+            "memories": [{"topic": "Rocks", "summary": "A quartz geode", "source_line_ids": ["home-turn"]}],
+        }), encoding="utf-8")
+        cfg = {"_config_dir": str(root), "index": {"dir": "indexes"},
+               "adapters": {"user_info": [{"id": "user-info", "folder": "."}],
+                            "chats": [{"id": "history", "format": "claude", "path": "conversations.json"}],
+                            "chatnotes": [{"id": "chatnotes", "folder": "chatnotes", "export": "conversations.json"}]}}
+        self.enterContext(patch.dict(recall.SHELVES, clear=True))
+        self.enterContext(patch.dict(recall.KINDS))
+        self.enterContext(patch.object(recall, "PUBLIC_SHELVES", []))
+        self.enterContext(patch.dict(mcp_http.C._d, {"adapters": cfg["adapters"], "mcp": {}, "remote": {},
+                                                     "rooms": {"path": str(root / "rooms.json")}}))
+        self.enterContext(patch.dict(os.environ, {"ANTECHAMBER_MCP_KEY": "", "ANTECHAMBER_CHANNEL": ""}))
+        self.assertEqual(adapters.check_config(cfg), [])
+        recall.load_configured(specs=[], cfg=cfg)
+        refreshed = adapters.refresh_all(recall.PUBLIC_SHELVES)
+        self.assertTrue(all("error" not in r for r in refreshed.values()), refreshed)
+        self.reg = rooms.default()
+        self.owner = self.reg.create_owner(computer_id="desk", computer_name="Desk Mac")
+        self.barred = self.reg.enrol(self.owner, "claude-code", "desk", "Desk Mac", agents=["helper"])
+        self.allowed = self.reg.enrol(self.owner, "codex", "desk", "Desk Mac", agents=["helper"])
+        self.reg.set_room_private(self.owner, self.allowed["room"]["id"], True)
+
+    def call(self, key, tool, badge=None, access=None, **arguments):
+        raw = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                          "params": {"name": tool, "arguments": arguments}}).encode()
+        headers = {"Authorization": f"Bearer {key}", "Content-Length": str(len(raw))}
+        if badge:
+            headers["X-Antechamber-Badge"] = badge
+        out = []
+        h = SimpleNamespace(remote_identity=access, rfile=io.BytesIO(raw), headers=headers,
+                            _send=lambda code, obj: out.append((code, obj)))
+        mcp_http.route_mcp(h)
+        return out[0]
+
+    def text(self, key, tool, **arguments):
+        code, response = self.call(key, tool, **arguments)
+        self.assertEqual(code, 200, response)
+        return response["result"]["content"][0]["text"]
+
+    def assert_sealed(self, text):
+        self.assertEqual(text.count(SEALED_MARKER), 1)
+        for leak in ("sunstone", "garnet", "drawer", "fact-home", "home-turn", "Home", "Weekend chat", "2026-12-01"):
+            self.assertNotIn(leak, text.replace(SEALED_MARKER, ""))
+
+    def test_marker_text_carries_nothing_but_private(self):
+        for word in ("sunstone", "garnet", "Home", "1", "facts", "records"):
+            self.assertNotIn(word, SEALED_MARKER)
+        self.assertIn("private", SEALED_MARKER)
+        self.assertIn("own words", SEALED_MARKER)
+
+    def test_barred_room_gets_one_marker_on_every_path(self):
+        key = self.barred["key"]
+        self.assertEqual(self.text(key, "recall", query="sunstone garnet drawer"), SEALED_MARKER)
+        self.assert_sealed(self.text(key, "search_store", store="user-info", query="sunstone"))
+        self.assert_sealed(self.text(key, "search_store", store="history", query="garnet drawer"))
+        self.assertEqual(self.text(key, "open_item", store="user-info", id="fact-home"), SEALED_MARKER)
+        self.assertEqual(self.text(key, "open_item", store="history", id="home-turn"), SEALED_MARKER)
+        out = recall.recall("sunstone", room=self.reg.identify(key))
+        self.assertEqual((out["winners"], out["sealed"]), ([], SEALED_MARKER))
+
+    def test_chat_note_drawn_from_a_private_line_is_sealed_on_open(self):
+        allowed = recall.recall("quartz geode", room=self.reg.identify(self.allowed["key"]),
+                                shelves=["chatnotes"], solo=True)
+        note_id = allowed["winners"][0]["id"]
+        self.assertIn("quartz geode", self.text(self.allowed["key"], "open_item", store="chatnotes", id=note_id))
+        self.assertEqual(self.text(self.barred["key"], "open_item", store="chatnotes", id=note_id), SEALED_MARKER)
+
+    def test_an_edit_not_yet_refreshed_leaves_no_stale_marker(self):
+        key = self.barred["key"]
+        self.assertEqual(self.text(key, "recall", query="garnet drawer"), SEALED_MARKER)
+        self.doc["facts"][1]["quote"] = "It moved to the oak chest"       # the index still holds the old words
+        self.notebook.write_text(json.dumps(self.doc), encoding="utf-8")
+        self.assertNotIn(SEALED_MARKER, self.text(key, "search_store", store="user-info", query="garnet drawer"))
+        # words the live private fact still holds ("I keep a sunstone") keep sealing before the refresh
+        self.assert_sealed(self.text(key, "search_store", store="user-info", query="sunstone"))
+        self.assertEqual(self.text(key, "recall", query="sunstone"), SEALED_MARKER)
+
+    def test_people_facts_are_checked_by_the_engine(self):
+        facts = {"card-name": ("Robin Vale, they/them", {"identity": True}),
+                 "card-shared": ("Robin plays the oboe", {"private": False}),
+                 "card-private": ("Robin is moving to Lisbon", {"private": True}),
+                 "card-unflagged": ("Robin's sister is Ada", {})}
+        items = {fid: {"id": fid, "kind": "note", "text": text, "title": "Robin", "metadata": meta}
+                 for fid, (text, meta) in facts.items()}
+        people = SimpleNamespace(
+            name="people", people=True, rides_with=None, seeded_by=None, index=None,
+            active=lambda: True, search=lambda q, ctx: [it for it in items.values()
+                                                       if set(q.lower().split()) & set(it["text"].lower().split())],
+            fact=lambda fid: items.get(fid), open=lambda fid: items[fid]["text"])
+        vis = lambda key: recall_service.antechamber_recall.Visibility(  # noqa: E731
+            recall.SHELVES.values(), None, self.reg.identify(key))
+        barred, allowed = vis(self.barred["key"]), vis(self.allowed["key"])
+        pool = list(items.values())
+        self.assertEqual({it["id"] for it in allowed.filter_pool(people, pool)}, set(items))
+        self.assertFalse(allowed.sealed)
+        self.assertEqual({it["id"] for it in barred.filter_pool(people, pool)}, {"card-name", "card-shared"})
+        self.assertTrue(barred.sealed)
+        shared_only = vis(self.barred["key"])
+        self.assertEqual(len(shared_only.filter_pool(people, [items["card-name"], items["card-shared"]])), 2)
+        self.assertFalse(shared_only.sealed)
+        self.assertEqual(vis(self.barred["key"]).open_item(people, "card-private"), SEALED_MARKER)
+        self.assertEqual(vis(self.barred["key"]).open_item(people, "card-unflagged"), SEALED_MARKER)
+        self.assertEqual(vis(self.barred["key"]).open_item(people, "card-name"), "Robin Vale, they/them")
+        self.assertEqual(vis(self.allowed["key"]).open_item(people, "card-private"), "Robin is moving to Lisbon")
+        legacy = recall_service.antechamber_recall.Visibility(recall.SHELVES.values(), None)   # shared key
+        self.assertEqual({it["id"] for it in legacy.filter_pool(people, pool)}, {"card-name", "card-shared"})
+        self.assertFalse(legacy.sealed)
+
+    def test_people_search_takes_the_live_flag_not_the_index(self):
+        indexed = {"card-oboe": {"id": "card-oboe", "kind": "note", "text": "Robin plays the oboe", "title": "Robin",
+                                 "metadata": {"private": False}},
+                   "card-gone": {"id": "card-gone", "kind": "note", "text": "Robin had a kite", "title": "Robin",
+                                 "metadata": {"private": False}}}
+        live = {"card-oboe": dict(indexed["card-oboe"], metadata={"private": False})}
+        people = SimpleNamespace(name="people", people=True, fact=lambda fid: live.get(fid))
+        vis = lambda: recall_service.antechamber_recall.Visibility(  # noqa: E731
+            recall.SHELVES.values(), None, self.reg.identify(self.barred["key"]))
+        pool = list(indexed.values())
+        shared = vis()
+        self.assertEqual([it["id"] for it in shared.filter_pool(people, pool)], ["card-oboe"])
+        self.assertFalse(shared.sealed)
+        live["card-oboe"] = dict(indexed["card-oboe"], metadata={"private": True})   # switched; index not refreshed
+        switched = vis()
+        self.assertEqual(switched.filter_pool(people, pool), [])
+        self.assertTrue(switched.sealed)
+        live["card-oboe"] = dict(indexed["card-oboe"], metadata={"private": False})
+        indexed["card-oboe"]["text"] = "Robin plays the oboe and is moving to Lisbon"   # old private text, indexed
+        edited = vis()           # shared after the edit; the index still holds the private wording
+        shown = edited.filter_pool(people, list(indexed.values()))
+        self.assertEqual([it["text"] for it in shown], ["Robin plays the oboe"])
+        self.assertNotIn("Lisbon", json.dumps(shown))
+        indexed["card-oboe"]["lines"] = [{"id": "m1", "text": "I'm moving to Lisbon"}]   # stale private quote
+        indexed["card-oboe"]["quote"] = "moving to Lisbon"
+        shown = vis().filter_pool(people, list(indexed.values()))
+        self.assertEqual([it["text"] for it in shown], ["Robin plays the oboe"])
+        self.assertNotIn("Lisbon", json.dumps(shown))
+        self.assertNotIn("lines", shown[0])
+        no_fact = vis()          # a People shelf that cannot give its current record shows a barred room nothing
+        self.assertEqual(no_fact.filter_pool(SimpleNamespace(name="people", people=True), pool), [])
+        self.assertTrue(no_fact.sealed)
+
+    def test_room_key_scheme_is_case_insensitive(self):
+        self.reg.cancel_room_key(self.owner, self.barred["room"]["id"])
+        for scheme in ("bearer", "BEARER", "BeArEr"):
+            with self.subTest(scheme=scheme):
+                header = f"{scheme} {self.barred['key']}"
+                self.assertEqual(mcp_http.room_auth(header), (None, True))
+                for access in (None, "verified"):
+                    raw = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                      "params": {"name": "recall", "arguments": {"query": "astrolabes"}}}).encode()
+                    out = []
+                    mcp_http.route_mcp(SimpleNamespace(
+                        remote_identity=access, rfile=io.BytesIO(raw),
+                        headers={"Authorization": header, "Content-Length": str(len(raw))},
+                        _send=lambda c, o: out.append((c, o))))
+                    self.assertEqual(out[0][0], 401)
+                out = []
+                recall_service.route_recall(SimpleNamespace(headers={"Authorization": header},
+                                                            _send=lambda c, o: out.append((c, o))), {"q": ["astrolabes"]})
+                self.assertEqual(out[0][0], 401)
+                room, refused = mcp_http.room_auth(f"{scheme} {self.allowed['key']}")
+                self.assertEqual((room.room_id, refused), (self.allowed["room"]["id"], False))
+
+    def test_no_private_match_means_no_marker_and_shared_entries_stay_readable(self):
+        key = self.barred["key"]
+        for tool, args in (("recall", {"query": "marmalade"}), ("recall", {"query": "astrolabes"}),
+                           ("search_store", {"store": "user-info", "query": "moonstone"})):
+            self.assertNotIn(SEALED_MARKER, self.text(key, tool, **args))
+        self.assertIn("I collect astrolabes", self.text(key, "recall", query="astrolabes"))
+        self.assertIn("Moonstone cupboard", self.text(key, "open_item", store="user-info", id="starting-page/home"))
+        self.assertIn("No matches", self.text(key, "recall", query="zeppelin"))
+        mixed = self.text(key, "recall", query="astrolabes sunstone")
+        self.assertIn("I collect astrolabes", mixed)
+        self.assert_sealed(mixed)
+
+    def test_allowed_room_reads_private_facts_and_gets_no_marker(self):
+        key = self.allowed["key"]
+        text = self.text(key, "recall", query="sunstone")
+        self.assertIn("I keep a sunstone", text)
+        self.assertNotIn(SEALED_MARKER, text)
+        self.assertIn("I keep a sunstone", self.text(key, "open_item", store="user-info", id="fact-home"))
+        self.assertIn("garnet drawer", self.text(key, "open_item", store="history", id="home-turn"))
+
+    def test_switch_takes_effect_on_the_next_call(self):
+        key, rid = self.barred["key"], self.barred["room"]["id"]
+        self.assertEqual(self.text(key, "recall", query="sunstone"), SEALED_MARKER)
+        self.reg.set_room_private(self.owner, rid, True)
+        self.assertIn("I keep a sunstone", self.text(key, "recall", query="sunstone"))
+        self.reg.set_room_private(self.owner, rid, False)
+        self.assertEqual(self.text(key, "recall", query="sunstone"), SEALED_MARKER)
+
+    def test_flipping_a_fact_changes_what_a_barred_room_sees(self):
+        key = self.barred["key"]
+        self.doc["facts"][1]["private"] = False
+        self.notebook.write_text(json.dumps(self.doc), encoding="utf-8")
+        self.assertIn("I keep a sunstone", self.text(key, "recall", query="sunstone"))
+        self.doc["facts"][0]["private"] = True
+        self.notebook.write_text(json.dumps(self.doc), encoding="utf-8")
+        self.assertEqual(self.text(key, "recall", query="astrolabes"), SEALED_MARKER)
+
+    def test_old_typed_names_grant_nothing(self):
+        key = self.barred["key"]          # the room's name and the typed "desktop" are both on the old list
+        self.assertEqual(self.barred["room"]["name"], "Claude Code · Desk Mac")
+        self.assertEqual(self.text(key, "recall", query="sunstone"), SEALED_MARKER)
+        names = self.reg.legacy_names(self.owner, lambda: rooms.old_allowed_names(recall.SHELVES.values()))
+        self.assertEqual(names, ["Claude Code · Desk Mac", "desktop"])
+        self.assertEqual(self.text(key, "recall", query="sunstone"), SEALED_MARKER)
+        self.reg.clear_legacy_names(self.owner)
+        self.assertEqual(self.reg.legacy_names(self.owner), [])
+
+    def route_recall(self, key=None, badge=None, q="astrolabes"):
+        headers = {"Authorization": f"Bearer {key}"} if key is not None else {}
+        if badge:
+            headers["X-Antechamber-Badge"] = badge
+        out = []
+        h = SimpleNamespace(headers=headers, _send=lambda c, o: out.append((c, o)))
+        recall_service.route_recall(h, {"q": [q]})
+        return out[0]
+
+    def test_cancelled_key_stops_at_once_and_others_keep_working(self):
+        self.reg.cancel_room_key(self.owner, self.barred["room"]["id"])
+        self.assertEqual(self.call(self.barred["key"], "recall", query="astrolabes")[0], 401)
+        self.assertEqual(self.call(self.barred["key"], "recall", access="verified", query="astrolabes")[0], 401)
+        self.assertEqual(self.route_recall(self.barred["key"])[0], 401)
+        self.assertEqual(self.route_recall(self.allowed["key"], badge=self.barred["badges"]["helper"])[0], 401)
+        self.assertIn("I keep a sunstone", self.text(self.allowed["key"], "recall", query="sunstone"))
+        self.assertEqual([r["id"] for r in self.reg.list_rooms(self.owner)], [self.allowed["room"]["id"]])
+        self.assertIn("I keep a sunstone", json.dumps(self.route_recall(self.allowed["key"], q="sunstone")[1]))
+
+    def test_legacy_credentials_still_work_beside_rooms(self):
+        # TODO(one-engine plan, "How a badge is tied to an agent"): retired by the upgrade step, not in this part.
+        self.enterContext(patch.dict(os.environ, {"ANTECHAMBER_MCP_KEY": "test-legacy", "TEST_DESKTOP": "test-desktop"}))
+        self.enterContext(patch.dict(mcp_http.C._d, {"mcp": {"channel_keys": {"TEST_DESKTOP": "desktop"}}}))
+        for key in ("test-legacy", "test-desktop"):
+            with self.subTest(key=key):
+                self.assertIn("astrolabes", self.text(key, "recall", query="astrolabes"))
+                self.assertEqual(self.route_recall(key)[0], 200)
+        self.assertEqual(self.call("wrong", "recall", query="astrolabes")[0], 401)
+        self.assertEqual(self.route_recall()[0], 200)                    # local recall with no key, as today
+        self.assertEqual(self.call("", "recall", access="verified", query="astrolabes")[0], 200)   # keyless Access
+
+    def test_badge_from_another_room_is_refused_at_the_door(self):
+        code, _ = self.call(self.barred["key"], "recall", badge=self.allowed["badges"]["helper"], query="astrolabes")
+        self.assertEqual(code, 401)
+        self.assertIn("astrolabes", self.text(self.barred["key"], "recall", badge=self.barred["badges"]["helper"],
+                                              query="astrolabes"))
+
+    def test_recall_route_uses_the_room(self):
+        for key, visible in ((self.barred["key"], False), (self.allowed["key"], True)):
+            out = []
+            h = SimpleNamespace(headers={"Authorization": f"Bearer {key}"}, _send=lambda c, o: out.append((c, o)))
+            recall_service.route_recall(h, {"q": ["sunstone"]})
+            self.assertEqual(out[0][0], 200)
+            self.assertEqual("I keep a sunstone" in json.dumps(out[0][1]), visible)
+            self.assertEqual(out[0][1].get("sealed") == SEALED_MARKER, not visible)
+
+    def manage(self, method, path, cred, body=None, access=None):
+        raw = json.dumps(body or {}).encode()
+        out = []
+        h = SimpleNamespace(remote_identity=access, rfile=io.BytesIO(raw),
+                            headers={"Authorization": f"Bearer {cred}", "Content-Length": str(len(raw))},
+                            _send=lambda c, o: out.append((c, o)))
+        fn = (recall_service.GET_ROUTES if method == "GET" else recall_service.POST_ROUTES)[path]
+        fn(h, {}) if method == "GET" else fn(h)
+        return out[0]
+
+    def test_management_routes_are_owner_only(self):
+        rid = self.barred["room"]["id"]
+        calls = [("GET", "/antechamber/rooms", {}), ("POST", "/antechamber/rooms/private", {"id": rid, "on": True}),
+                 ("POST", "/antechamber/rooms/code", {"app": "codex"}), ("GET", "/antechamber/rooms/old-names", {}),
+                 ("POST", "/antechamber/rooms/old-names/clear", {}), ("POST", "/antechamber/rooms/cancel", {"id": rid})]
+        for method, path, body in calls:
+            for cred in (self.barred["key"], self.allowed["key"], self.barred["badges"]["helper"], ""):
+                with self.subTest(path=path, cred=cred[:12]):
+                    self.assertEqual(self.manage(method, path, cred, body)[0], 403)
+            with self.subTest(path=path, remote=True):   # through the tunnel, even holding the owner credential
+                self.assertEqual(self.manage(method, path, self.owner, body, access="verified")[0], 403)
+        self.assertFalse(self.reg.identify(self.barred["key"]).private)
+        code, listed = self.manage("GET", "/antechamber/rooms", self.owner)
+        self.assertEqual(code, 200)
+        self.assertTrue(all(set(r) == CONTRACT for r in listed["rooms"]))
+        code, room = self.manage("POST", "/antechamber/rooms/private", self.owner, {"id": rid, "on": True})
+        self.assertEqual((code, room["id"], room["private"]), (200, rid, True))
+        self.assertTrue(self.reg.identify(self.barred["key"]).private)
+        code, made = self.manage("POST", "/antechamber/rooms/code", self.owner, {"app": "antigravity"})
+        self.assertEqual((code, set(made)), (200, {"code", "command", "expires_at"}))
+        self.assertEqual(self.manage("POST", "/antechamber/rooms/cancel", self.owner, {"id": rid})[0], 200)
+        self.assertEqual(self.call(self.barred["key"], "recall", query="astrolabes")[0], 401)
+
+
+if __name__ == "__main__":
+    unittest.main()

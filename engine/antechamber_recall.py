@@ -49,9 +49,10 @@ from dates import resolve_relative, day_label, _day, _NUM, _WEEKDAYS, _REL  # no
 from embed import embed
 qwen = embed            # the name tests and harnesses patch or import
 from concurrent.futures import ThreadPoolExecutor
-from adapters.user_info import Visibility
+from adapters.user_info import Visibility, SEALED_MARKER
 from shelves import Shelf, FnShelf, Ctx, KINDS, register_kind   # noqa: F401
 
+_SOURCE_FIELDS = frozenset({"date", "day", "source", "title", "thread", "metadata"})   # dropped beside a sealed marker
 EMBED_TIMEOUT = 3      # s — the caller gives the whole recall a few seconds; a hung embedder must not eat it
 N_DEFAULT = 8
 SPREAD_CAP = int(os.environ.get("ANTECHAMBER_SPREAD", "0"))   # 0 = off (test knob): at most this many winners per moment
@@ -202,7 +203,7 @@ CHRONO = os.environ.get("ANTECHAMBER_CHRONO") == "on"
 WIDE_N = int(os.environ.get("ANTECHAMBER_WIDE_N", "16"))
 
 
-def recall(q, db=None, n=N_DEFAULT, shelves=None, windows=True, links=None, solo=False, channel=None):
+def recall(q, db=None, n=N_DEFAULT, shelves=None, windows=True, links=None, solo=False, channel=None, room=None):
     """Return {"query", "winners": [...], "shelves": {name: pool_size}, "failed": [names]}.
 
     Each winner is written out by the renderer registered for its kind (register_kind); an unregistered kind
@@ -212,6 +213,8 @@ def recall(q, db=None, n=N_DEFAULT, shelves=None, windows=True, links=None, solo
     `links` (default: ANTECHAMBER_LINKS=on) runs the shelves seeded by another shelf's results.
     `solo` searches exactly the shelves named: no riding shelves, no linked shelves (the MCP search_store tool).
     `"degraded": [ids]` appears only when a public adapter answered by words only.
+    `room` (a rooms.Caller) decides private access by room id; a room without it gets `"sealed": SEALED_MARKER`
+    when a private record matched, and nothing when none did (adapters.user_info.Visibility).
     """
     db = db or C.PG_DB
     n = max(1, min(20, int(n)))
@@ -223,7 +226,7 @@ def recall(q, db=None, n=N_DEFAULT, shelves=None, windows=True, links=None, solo
     for s, a in SHELVES.items():          # shelves that ride along with one being searched
         if not solo and a.rides_with and a.rides_with in shelves and s not in shelves and a.active():
             shelves += (s,)
-    visibility = Visibility(SHELVES.values(), channel)
+    visibility = Visibility(SHELVES.values(), channel, room)
     with ThreadPoolExecutor(len(shelves) + 1) as ex:
         # One bounded embed, started alongside the shelves that don't need it. Shelves that need the
         # fingerprint wait on it; the others never do. A failed or hung embed fails those shelves once —
@@ -250,6 +253,8 @@ def recall(q, db=None, n=N_DEFAULT, shelves=None, windows=True, links=None, solo
     if failed and not any(pools.values()):
         raise AllShelvesFailed(",".join(failed))
     pools = {s: visibility.filter_pool(SHELVES[s], pool) for s, pool in pools.items()}
+    for s in pools:
+        visibility.probe_hidden(SHELVES[s], q)
     if solo:
         links = False
     elif links is None:
@@ -331,6 +336,11 @@ def recall(q, db=None, n=N_DEFAULT, shelves=None, windows=True, links=None, solo
         deg = public.degraded(ctx)
         if deg:
             out["degraded"] = deg             # adapters that answered by words only (their question embedding failed)
+    if visibility.sealed:
+        out["sealed"] = SEALED_MARKER         # one fixed marker, whatever matched and however much
+        # The shared winners beside it lose their source metadata (date, source, title, thread), all of them alike,
+        # so none of them can point at where or when the sealed record was said.
+        out["winners"] = [{k: v for k, v in w.items() if k not in _SOURCE_FIELDS} for w in winners]
     return out
 
 
