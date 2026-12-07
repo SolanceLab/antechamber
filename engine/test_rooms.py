@@ -438,6 +438,50 @@ class EnginePaths(unittest.TestCase):
                 self.assertEqual(len(self.reg._read_required()["rooms"][room_id]["sealed_probes"]), i)
             self.assertEqual(coin.call_count, 6)
 
+    def test_hidden_notebook_and_chat_words_do_not_change_coin_or_probe_cost(self):
+        key, room_id = self.barred["key"], self.barred["room"]["id"]
+        chat_path = self.notebook.with_name("conversations.json")
+        chats = json.loads(chat_path.read_text(encoding="utf-8"))
+        attempts = []
+        sealed_coin = rooms.Registry._sealed_coin
+
+        def record_coin(registry, room, words):
+            bucket = sealed_coin(registry, room, words)
+            attempts.append((room, words, bucket))
+            return bucket
+
+        def search(word, spent):
+            self.text(key, "recall", query=f"ASTROLABES, garnet and {word}!")
+            self.assertEqual(len(self.reg._read_required()["rooms"][room_id]["sealed_probes"]), spent)
+
+        with patch.object(rooms.Registry, "_sealed_coin", autospec=True, side_effect=record_coin):
+            search("notebookonly", 1)
+            search("chatonly", 2)
+            self.doc["facts"][1]["quote"] += " notebookonly"
+            self.notebook.write_text(json.dumps(self.doc), encoding="utf-8")
+            chats[0]["chat_messages"][1]["text"] += " chatonly"
+            chat_path.write_text(json.dumps(chats), encoding="utf-8")
+            self.assertNotIn("error", adapters.refresh_all(recall.PUBLIC_SHELVES)["history"])
+            search("notebookonly", 3)
+            search("chatonly", 4)
+        self.assertEqual(len(attempts), 4)
+        self.assertEqual(attempts[:2], attempts[2:])
+        for (room, words, _), word in zip(attempts[:2], ("notebookonly", "chatonly")):
+            self.assertEqual((room, words), (room_id, {"astrolabes", "garnet", word}))
+
+    def test_every_coin_bucket_runs_visible_rarity_and_private_match(self):
+        vis = Visibility(recall.SHELVES.values(), None, self.reg.identify(self.barred["key"]))
+        index = recall.SHELVES["history"].index
+        for bucket in (0, 1, 2, 3, None):
+            for query, matched in (("crystal lanterns", True), ("crystal zeppelin", False)):
+                with (self.subTest(bucket=bucket, query=query),
+                      patch.object(index, "term_frequencies", wraps=index.term_frequencies) as frequencies,
+                      patch.object(vis, "_hidden_chat_matches", wraps=vis._hidden_chat_matches) as private_match,
+                      patch.object(rooms.Registry, "_sealed_coin", return_value=bucket)):
+                    self.assertEqual(vis.sealed_marker(query), bucket == 0 or (bucket in (1, 2) and matched))
+                    frequencies.assert_called_once()
+                    private_match.assert_called_once_with(set(query.split()))
+
     def test_a_single_distinct_content_word_spends_a_probe_but_never_marks(self):
         room_id = self.barred["room"]["id"]
         with patch.object(rooms.Registry, "_sealed_coin", return_value=0) as coin:
@@ -552,12 +596,14 @@ class EnginePaths(unittest.TestCase):
             barred.people_shelves.append(people)
             self.assertTrue(barred.sealed_marker("moving Lisbon"))
             self.assertFalse(barred.sealed_marker("moving zeppelin"))
-            # The shelf has indexed IDs, while the People adapter supplies the current text for each ID.
+            # The index nominates candidates. The People adapter supplies the current text and flag.
             people.index = recall.SHELVES["history"].index
-            items["home-turn"] = {"id": "home-turn", "text": "New tourmaline necklace", "metadata": {}}
-            self.assertTrue(barred.sealed_marker("tourmaline necklace"))
-            people.index = None
             people.fact_ids = lambda: items.keys()
+            items["home-turn"] = {"id": "home-turn", "text": "Lanterns reveal a necklace", "metadata": {}}
+            with patch.object(people, "fact", wraps=people.fact) as fact:
+                self.assertTrue(barred.sealed_marker("lanterns necklace"))
+                fact.assert_called_once_with("home-turn")
+            people.index = None
             self.assertTrue(barred.sealed_marker("sister Ada"))
             self.assertFalse(barred.sealed_marker("plays oboe"))
         for item_id in ("card-private", "card-unflagged", "card-missing"):

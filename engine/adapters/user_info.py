@@ -131,7 +131,8 @@ class Visibility:
     room without private access only when it carries `private: False` (no flag reads as private). A People shelf
     provides `fact(item_id)` -> the current item (with its text and metadata) or None; search, recall and direct
     reads all take the flag and the text from it, never from the index's copy. Without it, a barred caller gets no People facts.
-    A shelf can provide `fact_ids()` to include live records that have yet to be indexed."""
+    The marker uses live keyword candidates from indexed People shelves for rarity and matching. A shelf
+    without keyword lookup can provide `fact_ids()` to enumerate live records."""
 
     def __init__(self, shelves, channel, room=None):
         self.items = {}
@@ -230,16 +231,18 @@ class Visibility:
             out.append(item)
         return out
 
-    def _live_people(self, asked=None):
-        """Enumerate live People records, or look up candidates on keyword-only shelves."""
+    def _live_people(self, asked):
+        """Read live People records for keyword candidates, or enumerate a shelf without keyword lookup."""
+        question = " ".join(sorted(asked))
         for shelf in self.people_shelves:
             index = getattr(shelf, "index", None)
-            item_ids = getattr(shelf, "fact_ids", None) or getattr(index, "item_ids", None)
+            keyword = getattr(index, "keyword", None)
+            fact_ids = getattr(shelf, "fact_ids", None)
             try:
-                if asked is None and item_ids:
-                    ids = item_ids()
-                elif asked is not None and not item_ids and index is not None:
-                    ids = [i for i, _ in index.keyword(" ".join(sorted(asked)), k=None)]
+                if callable(keyword):
+                    ids = [item_id for item_id, _ in keyword(question, k=None)]
+                elif callable(fact_ids):
+                    ids = fact_ids()
                 else:
                     continue
             except (OSError, ValueError, sqlite3.Error):
@@ -288,13 +291,6 @@ class Visibility:
         asked = ix.words(question) - QUERY_STOP
         if len(asked) < 2:
             return False
-        # Keep the coin tied to the query, independent of which words occur in any shelf.
-        coin = self.room.sealed_coin(asked)
-        if coin in (None, 3):
-            return False
-        if coin == 0:
-            return True
-
         frequency = Counter()
         total = 0
         for shelf in self.shelves:
@@ -320,7 +316,7 @@ class Visibility:
             for item in items.values():
                 frequency.update(asked & ix.words(item["text"]))
         private_people = []
-        for fact in self._live_people():
+        for fact in self._live_people(asked):
             if not self._person_visible(fact):
                 private_people.append(fact)
             else:
@@ -331,14 +327,14 @@ class Visibility:
         cutoff = ix.inverse_document_frequency(2, 1)
         rare = {word for word in asked if not frequency[word]
                 or ix.inverse_document_frequency(max(2, total), frequency[word]) >= cutoff}
-        if len(rare) < 2:
-            return False
-        return (any(len(rare & ix.words(item["text"])) >= 2
-                    for items in self.hidden.values() for item in items.values())
-                or any(len(rare & ix.words(fact.get("text"))) >= 2 for fact in private_people)
-                or any(not self._person_visible(fact) and len(rare & ix.words(fact.get("text"))) >= 2
-                       for fact in self._live_people(rare))
-                or self._hidden_chat_matches(rare))
+        matched = len(rare) >= 2 and (
+            any(len(rare & ix.words(item["text"])) >= 2
+                for items in self.hidden.values() for item in items.values())
+            or any(len(rare & ix.words(fact.get("text"))) >= 2 for fact in private_people)
+            or self._hidden_chat_matches(rare))
+        # All buckets do the same decision work. The coin uses the full query word set.
+        coin = self.room.sealed_coin(asked)
+        return coin == 0 or (coin in (1, 2) and matched)
 
     def _source_ids(self, shelf, item_id):
         """The conversation lines an indexed item (a chat note) was drawn from, as its index records them."""
