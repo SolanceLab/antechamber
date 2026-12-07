@@ -31,7 +31,7 @@ extra_seat_shelves = []        # e.g. ["vault"]: these shelves ride in extra sea
 extra_seats = 3
 
 [rooms]
-sealed_probes_per_hour = 30    # per room without private access; 0 disables sealed markers
+sealed_probes_per_hour = 10    # per room without private access; 0 disables sealed markers
 
 # ---- your stores: one table per instance. Ids: lower-case letters, digits, - or _; never change them.
 

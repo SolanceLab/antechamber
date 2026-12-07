@@ -17,6 +17,7 @@ import antechamber_recall as recall
 import mcp_http
 import recall_service
 import rooms
+from adapters import user_info
 from adapters.user_info import SEALED_MARKER, Visibility
 
 CONTRACT = {"id", "name", "app", "kind", "computer_id", "computer_name", "this_computer", "engine_location",
@@ -83,16 +84,15 @@ class Registry(RegistryCase):
 
     def test_hourly_limit_is_per_room_and_survives_registry_reload(self):
         first, second = (self.reg.identify(self.enrol(app)["key"]) for app in ("codex", "claude-code"))
-        words = {"garnet", "drawer"}
-        for _ in range(30):
-            self.assertIn(first.sealed_coin(words), range(4))
+        for _ in range(10):
+            self.assertTrue(first.spend_sealed_probe())
         reopened = rooms.Registry(str(self.path), clock=self.clock)
-        self.assertIsNone(reopened._sealed_coin(first.room_id, words))
-        self.assertIn(second.sealed_coin(words), range(4))
+        self.assertFalse(reopened._spend_sealed_probe(first.room_id))
+        self.assertTrue(second.spend_sealed_probe())
         self.clock.now += 3599
-        self.assertIsNone(first.sealed_coin(words))
+        self.assertFalse(first.spend_sealed_probe())
         self.clock.now += 1
-        self.assertIn(first.sealed_coin(words), range(4))
+        self.assertTrue(first.spend_sealed_probe())
 
     def test_file_is_owner_only_and_keeps_only_hashes(self):
         got = self.enrol(agents=["helper"])
@@ -406,7 +406,7 @@ class EnginePaths(unittest.TestCase):
     def test_identical_word_sets_agree_across_search_routes(self):
         key = self.barred["key"]
         expected = SEALED_MARKER in self.text(key, "recall", query="garnet drawer")
-        for _ in range(4):
+        for _ in range(3):
             self.assertEqual(SEALED_MARKER in self.text(key, "recall", query="garnet drawer"), expected)
             self.assertEqual(SEALED_MARKER in self.text(key, "search_store", store="user-info",
                                                      query="DRAWER, the garnet drawer!"), expected)
@@ -418,39 +418,56 @@ class EnginePaths(unittest.TestCase):
         self.enterContext(patch.object(rooms.Registry, "_seal_secret", return_value=b"s" * 32))
         self.enterContext(patch.dict(mcp_http.C._d["rooms"], sealed_probes_per_hour=1000))
         probes = [f"probe{i}" for i in range(500)]
-        self.doc["sections"].append({"id": "probes", "name": "Shared", "starting_page": " ".join(probes)})
-        self.notebook.write_text(json.dumps(self.doc), encoding="utf-8")
         vis = Visibility(recall.SHELVES.values(), None, self.reg.identify(room["key"]))
         for words, expected in (("garnet drawer", 0.75), ("garnet marmalade", 0.25)):
             with self.subTest(words=words):
-                rate = sum(vis.sealed_marker(f"{words} {probe}") for probe in probes) / len(probes)
+                rate = sum(vis.room.spend_sealed_probe() and vis.sealed_marker(f"{words} {probe}")
+                           for probe in probes) / len(probes)
                 self.assertAlmostEqual(rate, expected, delta=0.09)
 
-    def test_nonsense_fillers_keep_the_bare_probe_coin(self):
-        vis = Visibility(recall.SHELVES.values(), None, self.reg.identify(self.barred["key"]))
+    def test_coin_uses_all_normalized_query_words_with_one_probe_per_search(self):
+        people = SimpleNamespace(name="people", people=True, fact_ids=lambda: ["note"],
+                                 fact=lambda item_id: {"text": "sapphire", "metadata": {"private": True}})
+        self.enterContext(patch.dict(recall.SHELVES, people=people))
+        key, room_id = self.barred["key"], self.barred["room"]["id"]
         with patch.object(self.reg, "_sealed_coin", wraps=self.reg._sealed_coin) as coin:
-            expected = vis.sealed_marker("garnet drawer")
-            for i in range(12):
-                self.assertEqual(vis.sealed_marker(f"garnet drawer zqxmadeup{i}"), expected)
-            self.assertEqual(coin.call_count, 13)
-            for call in coin.call_args_list:
-                self.assertEqual(call.args[1], {"garnet", "drawer"})
+            for i, word in enumerate(("", "sunstone", "lanterns", "geode", "sapphire", "zqxmadeup"), 1):
+                recall.recall(f"astrolabes marmalade {word}", room=self.reg.identify(key),
+                              shelves=["user-info"], solo=True)
+                coin.assert_called_with(room_id, set(f"astrolabes marmalade {word}".split()))
+                self.assertEqual(len(self.reg._read_required()["rooms"][room_id]["sealed_probes"]), i)
+            self.assertEqual(coin.call_count, 6)
 
-    def test_a_single_distinct_content_word_never_spends_budget_or_marks(self):
+    def test_a_single_distinct_content_word_spends_a_probe_but_never_marks(self):
+        room_id = self.barred["room"]["id"]
         with patch.object(rooms.Registry, "_sealed_coin", return_value=0) as coin:
-            for query in ("sunstone", "Sunstone, SUNSTONE!", "tell me about the sunstone"):
+            for i, query in enumerate(("sunstone", "Sunstone, SUNSTONE!", "tell me about the sunstone"), 1):
                 self.assertNotIn(SEALED_MARKER, self.text(self.barred["key"], "recall", query=query))
+                self.assertEqual(len(self.reg._read_required()["rooms"][room_id]["sealed_probes"]), i)
             coin.assert_not_called()
 
     def test_search_routes_share_the_configured_probe_budget(self):
         key = self.barred["key"]
-        self.enterContext(patch.dict(mcp_http.C._d["rooms"], sealed_probes_per_hour=1))
-        self.enterContext(patch.object(rooms.hmac, "digest", return_value=bytes(32)))
-        self.assertEqual(self.text(key, "recall", query="garnet drawer"), SEALED_MARKER)
+        self.enterContext(patch.dict(mcp_http.C._d["rooms"], sealed_probes_per_hour=2))
+        with patch.object(rooms.Registry, "_sealed_coin", return_value=1):
+            self.assertNotIn(SEALED_MARKER, self.text(key, "recall", query="zqxmadeup xyzunknown"))
+            self.assertEqual(self.text(key, "recall", query="garnet drawer"), SEALED_MARKER)
         mixed = self.text(key, "search_store", store="user-info", query="garnet drawer")
         self.assertNotIn(SEALED_MARKER, mixed)
         self.assertNotIn("I keep a sunstone", mixed)
         self.assertIn("I keep a sunstone", self.text(self.allowed["key"], "recall", query="garnet drawer"))
+
+    def test_probe_is_spent_before_the_notebook_is_read(self):
+        key, room_id = self.barred["key"], self.barred["room"]["id"]
+        read_notebook = user_info.read_notebook
+
+        def read_after_probe(path):
+            self.assertEqual(len(self.reg._read_required()["rooms"][room_id]["sealed_probes"]), 1)
+            return read_notebook(path)
+
+        with patch.object(user_info, "read_notebook", side_effect=read_after_probe) as read:
+            self.text(key, "recall", query="zqxmadeup xyzunknown")
+            read.assert_called_once()
 
     def test_rare_words_must_match_the_same_fact(self):
         self.doc["facts"][0]["private"] = True
@@ -458,7 +475,8 @@ class EnginePaths(unittest.TestCase):
         with patch.object(rooms.Registry, "_sealed_coin", return_value=1) as coin:
             for query in ("garnet astrolabes", "garnet zeppelin"):
                 self.assertNotIn(SEALED_MARKER, self.text(self.barred["key"], "recall", query=query))
-            coin.assert_called_once_with(self.barred["room"]["id"], {"garnet", "astrolabes"})
+            self.assertEqual([call.args[1] for call in coin.call_args_list],
+                             [{"garnet", "astrolabes"}, {"garnet", "zeppelin"}])
 
     def test_common_words_use_shelf_frequency_and_stay_in_the_coin(self):
         path = self.notebook.with_name("conversations.json")
@@ -466,6 +484,11 @@ class EnginePaths(unittest.TestCase):
         chats[0]["chat_messages"].extend(
             {"uuid": f"common-{i}", "sender": "human", "text": "Marmalade recipe",
              "created_at": "2026-12-02"} for i in range(10))
+        hidden_ids = [f"private-{i}" for i in range(30)]
+        self.doc["facts"][1]["source"]["message_ids"].extend(hidden_ids)
+        chats[0]["chat_messages"].extend(
+            {"uuid": item_id, "sender": "human", "text": "Peppermint reading",
+             "created_at": "2026-12-02"} for item_id in hidden_ids)
         path.write_text(json.dumps(chats), encoding="utf-8")
         self.assertNotIn("error", adapters.refresh_all(recall.PUBLIC_SHELVES)["history"])
         self.doc["facts"][1]["fact"] = "Garnet marmalade"
@@ -473,9 +496,9 @@ class EnginePaths(unittest.TestCase):
         vis = Visibility(recall.SHELVES.values(), None, self.reg.identify(self.barred["key"]))
         with patch.object(rooms.Registry, "_sealed_coin", return_value=1) as coin:
             self.assertFalse(vis.sealed_marker("garnet marmalade"))
-            coin.assert_not_called()
             self.assertTrue(vis.sealed_marker("garnet drawer marmalade"))
-            coin.assert_called_once_with(self.barred["room"]["id"], {"garnet", "drawer", "marmalade"})
+            self.assertEqual([call.args[1] for call in coin.call_args_list],
+                             [{"garnet", "marmalade"}, {"garnet", "drawer", "marmalade"}])
 
     def test_a_barred_room_cannot_tell_a_private_id_from_a_missing_one(self):
         key = self.barred["key"]

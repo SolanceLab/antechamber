@@ -230,14 +230,15 @@ class Visibility:
             out.append(item)
         return out
 
-    def _live_people(self, asked):
+    def _live_people(self, asked=None):
+        """Enumerate live People records, or look up candidates on keyword-only shelves."""
         for shelf in self.people_shelves:
             index = getattr(shelf, "index", None)
             item_ids = getattr(shelf, "fact_ids", None) or getattr(index, "item_ids", None)
             try:
-                if item_ids:
+                if asked is None and item_ids:
                     ids = item_ids()
-                elif index is not None:
+                elif asked is not None and not item_ids and index is not None:
                     ids = [i for i, _ in index.keyword(" ".join(sorted(asked)), k=None)]
                 else:
                     continue
@@ -247,6 +248,19 @@ class Visibility:
                 fact = self._live_fact(shelf, {"id": item_id})
                 if fact:
                     yield fact
+
+    def _indexed_chat_visibility(self, item_id, metadata):
+        """Return None if visibility cannot be resolved from the indexed metadata."""
+        try:
+            meta = json.loads(metadata or "{}")
+        except (TypeError, ValueError):
+            return None
+        if not isinstance(meta, dict):
+            return None
+        source_ids = meta.get("source_line_ids", ())
+        if not isinstance(source_ids, (list, tuple)):
+            return None
+        return self._allows_chat_item(item_id, source_ids)
 
     def _hidden_chat_matches(self, rare):
         if self.unreadable or not self.denied_ids:
@@ -260,61 +274,71 @@ class Visibility:
                 candidates = [item_id for item_id, _ in index.keyword(question, k=None)]
                 for start in range(0, len(candidates), 400):
                     for row in index.rows(candidates[start:start + 400]):
-                        if len(rare & ix.words(row["text"])) < 2:
-                            continue
-                        meta = json.loads(row.get("metadata") or "{}")
-                        if not self._allows_chat_item(row["id"], meta.get("source_line_ids", ())):
+                        if (self._indexed_chat_visibility(row["id"], row.get("metadata")) is False
+                                and len(rare & ix.words(row["text"])) >= 2):
                             return True
             except (OSError, ValueError, sqlite3.Error):
                 continue
         return False
 
     def sealed_marker(self, question):
-        """Use the same vocabulary and match rules across search routes, regardless of ranking or scope."""
+        """Decide whether a search that already spent a probe gets a marker."""
         if self.room is None or self.room.private:
             return False
         asked = ix.words(question) - QUERY_STOP
         if len(asked) < 2:
             return False
-        frequency = Counter()
-        total = 0
-        for shelf in self.shelves:
-            term_frequencies = getattr(getattr(shelf, "index", None), "term_frequencies", None)
-            if term_frequencies is None:
-                continue
-            try:
-                count, counts = term_frequencies(asked)
-            except (OSError, ValueError, sqlite3.Error):
-                continue
-            total += count
-            frequency.update(counts)
-        known = {word for word in asked if frequency[word]}
-        hidden_hits = []
-        for private, passages in ((False, self.items), (True, self.hidden)):
-            for items in passages.values():
-                for item in items.values():
-                    hits = asked & ix.words(item["text"])
-                    known.update(hits)
-                    if private and len(hits) >= 2:
-                        hidden_hits.append(hits)
-        for fact in self._live_people(asked):
-            hits = asked & ix.words(fact.get("text"))
-            known.update(hits)
-            if len(hits) >= 2 and not self._person_visible(fact):
-                hidden_hits.append(hits)
-
-        # An unindexed live word has no shelf frequency yet. Require two rare words in one record.
-        cutoff = ix.inverse_document_frequency(2, 1)
-        rare = {word for word in known if not frequency[word]
-                or ix.inverse_document_frequency(max(2, total), frequency[word]) >= cutoff}
-        if len(rare) < 2:
-            return False
-        coin = self.room.sealed_coin(known)
+        # Keep the coin tied to the query, independent of which words occur in any shelf.
+        coin = self.room.sealed_coin(asked)
         if coin in (None, 3):
             return False
         if coin == 0:
             return True
-        return any(len(rare & hits) >= 2 for hits in hidden_hits) or self._hidden_chat_matches(rare)
+
+        frequency = Counter()
+        total = 0
+        for shelf in self.shelves:
+            if shelf.name in self.items or getattr(shelf, "people", False):
+                continue  # Use the live record below, including current visibility.
+            term_frequencies = getattr(getattr(shelf, "index", None), "term_frequencies", None)
+            if term_frequencies is None:
+                continue
+            visible = None
+            if getattr(shelf, "open_visible", None):
+                if self.unreadable:
+                    continue
+                if self.denied_ids:
+                    visible = self._indexed_chat_visibility
+            try:
+                count, counts = term_frequencies(asked, visible)
+            except (OSError, ValueError, sqlite3.Error):
+                continue
+            total += count
+            frequency.update(counts)
+        for items in self.items.values():
+            total += len(items)
+            for item in items.values():
+                frequency.update(asked & ix.words(item["text"]))
+        private_people = []
+        for fact in self._live_people():
+            if not self._person_visible(fact):
+                private_people.append(fact)
+            else:
+                total += 1
+                frequency.update(asked & ix.words(fact.get("text")))
+
+        # A word absent from visible passages is rare. Two rare words must occur in one private record.
+        cutoff = ix.inverse_document_frequency(2, 1)
+        rare = {word for word in asked if not frequency[word]
+                or ix.inverse_document_frequency(max(2, total), frequency[word]) >= cutoff}
+        if len(rare) < 2:
+            return False
+        return (any(len(rare & ix.words(item["text"])) >= 2
+                    for items in self.hidden.values() for item in items.values())
+                or any(len(rare & ix.words(fact.get("text"))) >= 2 for fact in private_people)
+                or any(not self._person_visible(fact) and len(rare & ix.words(fact.get("text"))) >= 2
+                       for fact in self._live_people(rare))
+                or self._hidden_chat_matches(rare))
 
     def _source_ids(self, shelf, item_id):
         """The conversation lines an indexed item (a chat note) was drawn from, as its index records them."""

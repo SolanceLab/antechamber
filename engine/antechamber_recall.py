@@ -216,6 +216,7 @@ def recall(q, db=None, n=N_DEFAULT, shelves=None, windows=True, links=None, solo
     `room` (a rooms.Caller) decides private access by room id. Barred rooms can receive a randomized
     `"sealed": SEALED_MARKER` (adapters.user_info.Visibility).
     """
+    probe_spent = room is not None and room.spend_sealed_probe()
     db = db or C.PG_DB
     n = max(1, min(20, int(n)))
     if WIDE and is_list_question(q):      # several moments needed → more slots
@@ -334,7 +335,7 @@ def recall(q, db=None, n=N_DEFAULT, shelves=None, windows=True, links=None, solo
         deg = public.degraded(ctx)
         if deg:
             out["degraded"] = deg             # adapters that answered by words only (their question embedding failed)
-    if visibility.sealed_marker(q_asked):
+    if probe_spent and visibility.sealed_marker(q_asked):
         out["sealed"] = SEALED_MARKER
         # The shared winners beside it lose their source metadata (date, source, title, thread), all of them alike,
         # so none of them can point at where or when the sealed record was said.

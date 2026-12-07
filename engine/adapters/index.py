@@ -365,13 +365,20 @@ class Index:
                         score[pid] = score.get(pid, 0.0) + idf
         return sorted(score.items(), key=lambda kv: (-kv[1], kv[0]))[:k]
 
-    def term_frequencies(self, terms):
-        """Return the passage count and document frequencies for these terms."""
+    def term_frequencies(self, terms, visible=None):
+        """Return passage and document frequencies, optionally filtered by id and metadata."""
         with self._db() as db:
             db.execute("BEGIN")
-            total = db.execute("SELECT COUNT(*) FROM passages").fetchone()[0]
-            frequencies = {term: db.execute("SELECT COUNT(*) FROM terms WHERE term=?", (term,)).fetchone()[0]
-                           for term in terms}
+            if visible is None:
+                total_sql = "SELECT COUNT(*) FROM passages"
+                frequency_sql = "SELECT COUNT(*) FROM terms WHERE term=?"
+            else:
+                db.create_function("passage_visible", 2, visible)
+                total_sql = "SELECT COUNT(*) FROM passages WHERE passage_visible(id, metadata)"
+                frequency_sql = ("SELECT COUNT(*) FROM terms JOIN passages ON passages.id = terms.pid "
+                                 "WHERE term=? AND passage_visible(passages.id, passages.metadata)")
+            total = db.execute(total_sql).fetchone()[0]
+            frequencies = {term: db.execute(frequency_sql, (term,)).fetchone()[0] for term in terms}
         return total, frequencies
 
     def item_ids(self):

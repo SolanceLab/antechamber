@@ -34,7 +34,7 @@ _SEAL_WARNED = set()
 SEEN_EVERY = 60            # seconds: last_seen is written at most this often per room
 _CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"   # no 0/O, 1/I/L
 CODE_MINUTES = 15
-PROBES_PER_HOUR = 30
+PROBES_PER_HOUR = 10
 log = logging.getLogger("antechamber.rooms")
 
 
@@ -79,8 +79,12 @@ class Caller:
         self.agent = agent
         self._registry = registry
 
+    def spend_sealed_probe(self):
+        return (not self.private and self._registry is not None
+                and self._registry._spend_sealed_probe(self.room_id))
+
     def sealed_coin(self, words):
-        if not self.private and self._registry is not None and len(words) >= 2:
+        if not self.private and self._registry is not None:
             return self._registry._sealed_coin(self.room_id, words)
         return None
 
@@ -199,22 +203,35 @@ class Registry:
             raise ValueError("invalid sealed marker secret")
         return secret
 
-    def _sealed_coin(self, room_id, words):
-        """Spend one probe from the rolling hourly budget and return a stable quartile."""
+    def _spend_sealed_probe(self, room_id):
+        """Reserve one probe before the search reads any shelves."""
         limit = C.get("rooms", "sealed_probes_per_hour", PROBES_PER_HOUR)
         if type(limit) is not int or limit < 0:
             limit = PROBES_PER_HOUR
         if limit == 0:
-            return None
+            return False
         with contextlib.suppress(OSError, ValueError):
             with self.locked():
                 data = self._read_required()
                 room = data["rooms"].get(room_id)
                 if room is None or room["private"] or data.get("closing"):
-                    return None
+                    return False
                 now = self.clock()
                 recent = [t for t in room.get("sealed_probes", ()) if t > now - 3600]
                 if len(recent) >= limit:
+                    return False
+                room["sealed_probes"] = [*recent, now]
+                self._write(data)
+                return True
+        return False
+
+    def _sealed_coin(self, room_id, words):
+        """Return the stable quartile for the room and its normalized query words."""
+        with contextlib.suppress(OSError, ValueError):
+            with self.locked():
+                data = self._read_required()
+                room = data["rooms"].get(room_id)
+                if room is None or room["private"] or data.get("closing"):
                     return None
                 message = json.dumps([room_id, sorted(words)], separators=(",", ":")).encode()
                 try:
@@ -225,10 +242,7 @@ class Registry:
                         _SEAL_WARNED.add(self.path)
                     return None
                 _SEAL_WARNED.discard(self.path)
-                coin = hmac.digest(secret, message, "sha256")[0] >> 6
-                room["sealed_probes"] = [*recent, now]
-                self._write(data)
-                return coin
+                return hmac.digest(secret, message, "sha256")[0] >> 6
         return None
 
     def exists(self):
