@@ -365,11 +365,9 @@ def _close_engine(rooms_path, only_if_empty):
 
 
 def remove_own_service_if_unused(home=None, run=None, system=None, sleep=time.sleep, hold=30.0):
-    """remove_own_service, but only when the engine still has no room key, checked under the lock connect takes
-    and the registry's own lock (the one a join code is redeemed under). A connect or join that registered a room
-    since the last key left keeps the service. Both locks are then held until the stop ends this process (they are
-    released at exit), so no connect or join can register during shutdown. If the process survives the hold,
-    clear closing before unlocking."""
+    """Attempt to remove the service if no rooms remain, returning False if the process survives."""
+    # Hold the connect and registry locks until the stop ends this process. If it survives the hold,
+    # clear the closing flag before unlocking.
     paths = Paths(home or os.path.expanduser("~"))
     try:
         os.makedirs(paths.config_dir, mode=0o700, exist_ok=True)

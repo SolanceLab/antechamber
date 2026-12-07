@@ -365,6 +365,20 @@ class Index:
                         score[pid] = score.get(pid, 0.0) + idf
         return sorted(score.items(), key=lambda kv: (-kv[1], kv[0]))[:k]
 
+    def term_frequencies(self, terms):
+        """Return the passage count and document frequencies for these terms."""
+        with self._db() as db:
+            db.execute("BEGIN")
+            total = db.execute("SELECT COUNT(*) FROM passages").fetchone()[0]
+            frequencies = {term: db.execute("SELECT COUNT(*) FROM terms WHERE term=?", (term,)).fetchone()[0]
+                           for term in terms}
+        return total, frequencies
+
+    def item_ids(self):
+        """Return the IDs of indexed passages."""
+        with self._db() as db:
+            return [row[0] for row in db.execute("SELECT id FROM passages")]
+
     def search(self, question, qvec, limit=20, keyword_ids=None):
         """One ranked list of passage rows: meaning and words fused by rank (k=60). qvec None -> words only."""
         lists = [self.keyword(question, allowed_ids=keyword_ids)]

@@ -16,6 +16,7 @@ import datetime
 import hashlib
 import hmac
 import json
+import logging
 import os
 import secrets
 import stat
@@ -29,10 +30,12 @@ import config as C
 ROOM_KEY_PREFIX = "ak_room_"
 APP_NAMES = {"claude-code": "Claude Code", "codex": "Codex", "antigravity": "Antigravity"}
 _LOCK = threading.Lock()
+_SEAL_WARNED = set()
 SEEN_EVERY = 60            # seconds: last_seen is written at most this often per room
 _CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"   # no 0/O, 1/I/L
 CODE_MINUTES = 15
 PROBES_PER_HOUR = 30
+log = logging.getLogger("antechamber.rooms")
 
 
 class NotOwner(PermissionError):
@@ -214,7 +217,15 @@ class Registry:
                 if len(recent) >= limit:
                     return None
                 message = json.dumps([room_id, sorted(words)], separators=(",", ":")).encode()
-                coin = hmac.digest(self._seal_secret(), message, "sha256")[0] >> 6
+                try:
+                    secret = self._seal_secret()
+                except (OSError, ValueError):
+                    if self.path not in _SEAL_WARNED:
+                        log.warning("Sealed markers are disabled: the engine could not read a valid secret.")
+                        _SEAL_WARNED.add(self.path)
+                    return None
+                _SEAL_WARNED.discard(self.path)
+                coin = hmac.digest(secret, message, "sha256")[0] >> 6
                 room["sealed_probes"] = [*recent, now]
                 self._write(data)
                 return coin

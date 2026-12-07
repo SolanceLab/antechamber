@@ -130,7 +130,8 @@ class Visibility:
     is: `identity: True` (name, nickname, pronouns, chat ids) is readable to every room; any other fact is shown to a
     room without private access only when it carries `private: False` (no flag reads as private). A People shelf
     provides `fact(item_id)` -> the current item (with its text and metadata) or None; search, recall and direct
-    reads all take the flag and the text from it, never from the index's copy. Without it, a barred caller gets no People facts."""
+    reads all take the flag and the text from it, never from the index's copy. Without it, a barred caller gets no People facts.
+    A shelf can provide `fact_ids()` to include live records that have yet to be indexed."""
 
     def __init__(self, shelves, channel, room=None):
         self.items = {}
@@ -138,9 +139,10 @@ class Visibility:
         self.denied_ids = set()
         self.unreadable = False
         self.room = room
+        self.shelves = tuple(shelves)
         self.people_shelves = []
         legacy_allowed = False
-        for shelf in shelves:
+        for shelf in self.shelves:
             if getattr(shelf, "people", False):
                 self.people_shelves.append(shelf)
             path = getattr(shelf, "notebook_path", None)
@@ -196,6 +198,9 @@ class Visibility:
         base, _, part = raw.rpartition("#")  # a long export message indexes as id, id#2, id#3, ...
         return raw not in self.denied_ids and (not part.isdecimal() or base not in self.denied_ids)
 
+    def _allows_chat_item(self, item_id, source_ids):
+        return self.allows_message(item_id) and all(self.allows_message(mid) for mid in source_ids)
+
     def filter_pool(self, shelf, pool):
         if shelf.name in self.items:
             visible = self.items[shelf.name]
@@ -218,51 +223,98 @@ class Visibility:
             return pool
         out = []
         for item in pool:
-            if not self.allows_message(item["id"]) or not all(
-                    self.allows_message(mid) for mid in item["metadata"].get("source_line_ids", ())):
+            if not self._allows_chat_item(item["id"], item["metadata"].get("source_line_ids", ())):
                 continue
             if item.get("lines"):
                 item = dict(item, lines=[line for line in item["lines"] if self.allows_message(line["id"])])
             out.append(item)
         return out
 
+    def _live_people(self, asked):
+        for shelf in self.people_shelves:
+            index = getattr(shelf, "index", None)
+            item_ids = getattr(shelf, "fact_ids", None) or getattr(index, "item_ids", None)
+            try:
+                if item_ids:
+                    ids = item_ids()
+                elif index is not None:
+                    ids = [i for i, _ in index.keyword(" ".join(sorted(asked)), k=None)]
+                else:
+                    continue
+            except (OSError, ValueError, sqlite3.Error):
+                continue
+            for item_id in ids:
+                fact = self._live_fact(shelf, {"id": item_id})
+                if fact:
+                    yield fact
+
+    def _hidden_chat_matches(self, rare):
+        if self.unreadable or not self.denied_ids:
+            return False
+        question = " ".join(sorted(rare))
+        for shelf in self.shelves:
+            index = getattr(shelf, "index", None)
+            if index is None or not getattr(shelf, "open_visible", None):
+                continue
+            try:
+                candidates = [item_id for item_id, _ in index.keyword(question, k=None)]
+                for start in range(0, len(candidates), 400):
+                    for row in index.rows(candidates[start:start + 400]):
+                        if len(rare & ix.words(row["text"])) < 2:
+                            continue
+                        meta = json.loads(row.get("metadata") or "{}")
+                        if not self._allows_chat_item(row["id"], meta.get("source_line_ids", ())):
+                            return True
+            except (OSError, ValueError, sqlite3.Error):
+                continue
+        return False
+
     def sealed_marker(self, question):
-        """Use the same facts and coin for recall and store search, independent of ranking and search scope."""
+        """Use the same vocabulary and match rules across search routes, regardless of ranking or scope."""
         if self.room is None or self.room.private:
             return False
         asked = ix.words(question) - QUERY_STOP
         if len(asked) < 2:
             return False
-        # Use only shared notebook passages to choose rare query terms. Private terms must never affect the
-        # coin's input. Keep unseen terms (decoys need them), and terms in at most half the shared passages.
-        shared = [item["text"] for items in self.items.values() for item in items.values()]
-        frequency = Counter(word for text in shared for word in asked & ix.words(text))
-        total = max(2, len(shared))
+        frequency = Counter()
+        total = 0
+        for shelf in self.shelves:
+            term_frequencies = getattr(getattr(shelf, "index", None), "term_frequencies", None)
+            if term_frequencies is None:
+                continue
+            try:
+                count, counts = term_frequencies(asked)
+            except (OSError, ValueError, sqlite3.Error):
+                continue
+            total += count
+            frequency.update(counts)
+        known = {word for word in asked if frequency[word]}
+        hidden_hits = []
+        for private, passages in ((False, self.items), (True, self.hidden)):
+            for items in passages.values():
+                for item in items.values():
+                    hits = asked & ix.words(item["text"])
+                    known.update(hits)
+                    if private and len(hits) >= 2:
+                        hidden_hits.append(hits)
+        for fact in self._live_people(asked):
+            hits = asked & ix.words(fact.get("text"))
+            known.update(hits)
+            if len(hits) >= 2 and not self._person_visible(fact):
+                hidden_hits.append(hits)
+
+        # An unindexed live word has no shelf frequency yet. Require two rare words in one record.
         cutoff = ix.inverse_document_frequency(2, 1)
-        rare = {word for word in asked if not frequency[word]
-                or ix.inverse_document_frequency(total, frequency[word]) >= cutoff}
-        coin = self.room.sealed_coin(rare)
+        rare = {word for word in known if not frequency[word]
+                or ix.inverse_document_frequency(max(2, total), frequency[word]) >= cutoff}
+        if len(rare) < 2:
+            return False
+        coin = self.room.sealed_coin(known)
         if coin in (None, 3):
             return False
         if coin == 0:
             return True
-        # An indexed quote or derived chat note cannot supply the two words. Check the live facts themselves.
-        if any(len(rare & ix.words(item["text"])) >= 2
-               for items in self.hidden.values() for item in items.values()):
-            return True
-        for shelf in self.people_shelves:
-            index = getattr(shelf, "index", None)
-            if index is None:
-                continue
-            try:
-                candidates = index.keyword(" ".join(sorted(rare)), k=None)
-            except (OSError, ValueError, sqlite3.Error):
-                continue
-            for fact_id, _ in candidates:
-                fact = self._live_fact(shelf, {"id": fact_id})
-                if fact and not self._person_visible(fact) and len(rare & ix.words(fact.get("text"))) >= 2:
-                    return True
-        return False
+        return any(len(rare & hits) >= 2 for hits in hidden_hits) or self._hidden_chat_matches(rare)
 
     def _source_ids(self, shelf, item_id):
         """The conversation lines an indexed item (a chat note) was drawn from, as its index records them."""
@@ -289,8 +341,8 @@ class Visibility:
                     raise ValueError("not found")
             return shelf.open(item_id)
         if getattr(shelf, "open_visible", None):
-            if self.room is not None and not self.room.private and (not self.allows_message(item_id) or not all(
-                    self.allows_message(mid) for mid in self._source_ids(shelf, item_id))):
+            if self.room is not None and not self.room.private and not self._allows_chat_item(
+                    item_id, self._source_ids(shelf, item_id)):
                 raise ValueError("not found")
             return shelf.open_visible(item_id, self.allows_message)
         return shelf.open(item_id)

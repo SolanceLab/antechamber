@@ -1,6 +1,7 @@
 # Antechamber — Copyright (c) 2026 House of Solance. PolyForm Noncommercial 1.0.0. Required Notice: Copyright (c) 2026 House of Solance (https://github.com/SolanceLab)
 """Room registry, badges, owner-only management, join codes, old typed names, and the sealed marker on every path."""
 
+import contextlib
 import io
 import json
 import os
@@ -56,6 +57,29 @@ class Registry(RegistryCase):
         self.assertIn(first, range(4))
         self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
         self.assertNotIn("s" * 32, self.path.read_text())
+
+    def test_invalid_sealed_secret_warns_once_and_disables_the_marker(self):
+        caller = self.reg.identify(self.enrol()["key"])
+        path = Path(self.reg.seal_secret_path)
+        words = {"garnet", "drawer"}
+        self.assertIn(caller.sealed_coin(words), range(4))
+        info = path.stat()
+        for failure in ("mode", "owner", "read"):
+            with self.subTest(failure=failure):
+                path.chmod(0o644 if failure == "mode" else 0o600)
+                with self.assertLogs("antechamber.rooms", "WARNING") as logs:
+                    with contextlib.ExitStack() as stack:
+                        if failure == "owner":
+                            stack.enter_context(patch.object(rooms.os, "fstat", return_value=SimpleNamespace(
+                                st_mode=info.st_mode, st_uid=info.st_uid + 1)))
+                        if failure == "read":
+                            stack.enter_context(patch.object(self.reg, "_seal_secret", side_effect=PermissionError))
+                        self.assertIsNone(caller.sealed_coin(words))
+                        self.assertIsNone(caller.sealed_coin(words))
+                self.assertEqual(len(logs.output), 1)
+                self.assertIn("could not read a valid secret", logs.output[0])
+                path.chmod(0o600)
+                self.assertIn(caller.sealed_coin(words), range(4))
 
     def test_hourly_limit_is_per_room_and_survives_registry_reload(self):
         first, second = (self.reg.identify(self.enrol(app)["key"]) for app in ("codex", "claude-code"))
@@ -302,7 +326,7 @@ class EnginePaths(unittest.TestCase):
             "uuid": "conversation", "name": "Weekend chat",
             "chat_messages": [{"uuid": mid, "sender": "human", "text": text, "created_at": "2026-12-01"}
                               for mid, text in [("hobby-turn", "Astrolabes are my favourite"),
-                                                ("home-turn", "My sunstone lives in the garnet drawer"),
+                                                ("home-turn", "My sunstone lives in the garnet drawer by crystal lanterns"),
                                                 ("next-turn", "The shared marmalade recipe")]],
         }]), encoding="utf-8")
         chatnotes = root / "chatnotes"
@@ -368,6 +392,17 @@ class EnginePaths(unittest.TestCase):
             out = recall.recall("garnet drawer", room=self.reg.identify(key))
         self.assertEqual((out["winners"], out["sealed"]), ([], SEALED_MARKER))
 
+    def test_hidden_chat_lines_and_notes_can_seal_on_each_search_path(self):
+        for store, query in (("history", "crystal lanterns"), ("chatnotes", "quartz geode")):
+            with self.subTest(store=store), patch.object(rooms.Registry, "_sealed_coin", return_value=2):
+                self.assertEqual(self.text(self.barred["key"], "recall", query=query), SEALED_MARKER)
+                result = self.text(self.barred["key"], "search_store", store=store, query=query)
+                self.assert_sealed(result)
+                self.assertNotIn(query, result)
+                allowed = self.text(self.allowed["key"], "search_store", store=store, query=query)
+                self.assertIn("crystal lanterns", allowed)  # search displays the cited line for both adapters
+                self.assertNotIn(SEALED_MARKER, allowed)
+
     def test_identical_word_sets_agree_across_search_routes(self):
         key = self.barred["key"]
         expected = SEALED_MARKER in self.text(key, "recall", query="garnet drawer")
@@ -378,12 +413,28 @@ class EnginePaths(unittest.TestCase):
             self.assertEqual(self.route_recall(key, q="garnet drawer")[1].get("sealed") == SEALED_MARKER, expected)
 
     def test_marker_rates_for_distinct_probes(self):
-        vis = Visibility(recall.SHELVES.values(), None, self.reg.identify(self.barred["key"]))
+        with patch.object(rooms.secrets, "token_hex", return_value="0000000000000001"):
+            room = self.reg.enrol(self.owner, "antigravity", "desk", "Desk Mac")
+        self.enterContext(patch.object(rooms.Registry, "_seal_secret", return_value=b"s" * 32))
         self.enterContext(patch.dict(mcp_http.C._d["rooms"], sealed_probes_per_hour=1000))
-        for words, expected in (("garnet drawer", 0.75), ("garnet zeppelin", 0.25)):
+        probes = [f"probe{i}" for i in range(500)]
+        self.doc["sections"].append({"id": "probes", "name": "Shared", "starting_page": " ".join(probes)})
+        self.notebook.write_text(json.dumps(self.doc), encoding="utf-8")
+        vis = Visibility(recall.SHELVES.values(), None, self.reg.identify(room["key"]))
+        for words, expected in (("garnet drawer", 0.75), ("garnet marmalade", 0.25)):
             with self.subTest(words=words):
-                rate = sum(vis.sealed_marker(f"{words} probe{i}") for i in range(500)) / 500
+                rate = sum(vis.sealed_marker(f"{words} {probe}") for probe in probes) / len(probes)
                 self.assertAlmostEqual(rate, expected, delta=0.09)
+
+    def test_nonsense_fillers_keep_the_bare_probe_coin(self):
+        vis = Visibility(recall.SHELVES.values(), None, self.reg.identify(self.barred["key"]))
+        with patch.object(self.reg, "_sealed_coin", wraps=self.reg._sealed_coin) as coin:
+            expected = vis.sealed_marker("garnet drawer")
+            for i in range(12):
+                self.assertEqual(vis.sealed_marker(f"garnet drawer zqxmadeup{i}"), expected)
+            self.assertEqual(coin.call_count, 13)
+            for call in coin.call_args_list:
+                self.assertEqual(call.args[1], {"garnet", "drawer"})
 
     def test_a_single_distinct_content_word_never_spends_budget_or_marks(self):
         with patch.object(rooms.Registry, "_sealed_coin", return_value=0) as coin:
@@ -403,13 +454,28 @@ class EnginePaths(unittest.TestCase):
 
     def test_rare_words_must_match_the_same_fact(self):
         self.doc["facts"][0]["private"] = True
-        for phrase in ("Astrolabes are a hobby", "A hobby includes a cupboard", "The cupboard is a hobby"):
-            self.doc["sections"].append({"id": phrase, "name": "Shared", "starting_page": phrase})
         self.notebook.write_text(json.dumps(self.doc), encoding="utf-8")
         with patch.object(rooms.Registry, "_sealed_coin", return_value=1) as coin:
-            for query in ("garnet astrolabes", "garnet hobby", "garnet zeppelin"):
+            for query in ("garnet astrolabes", "garnet zeppelin"):
                 self.assertNotIn(SEALED_MARKER, self.text(self.barred["key"], "recall", query=query))
-            self.assertEqual(coin.call_count, 2)  # the common word "hobby" did not make a two-word probe
+            coin.assert_called_once_with(self.barred["room"]["id"], {"garnet", "astrolabes"})
+
+    def test_common_words_use_shelf_frequency_and_stay_in_the_coin(self):
+        path = self.notebook.with_name("conversations.json")
+        chats = json.loads(path.read_text())
+        chats[0]["chat_messages"].extend(
+            {"uuid": f"common-{i}", "sender": "human", "text": "Marmalade recipe",
+             "created_at": "2026-12-02"} for i in range(10))
+        path.write_text(json.dumps(chats), encoding="utf-8")
+        self.assertNotIn("error", adapters.refresh_all(recall.PUBLIC_SHELVES)["history"])
+        self.doc["facts"][1]["fact"] = "Garnet marmalade"
+        self.notebook.write_text(json.dumps(self.doc), encoding="utf-8")
+        vis = Visibility(recall.SHELVES.values(), None, self.reg.identify(self.barred["key"]))
+        with patch.object(rooms.Registry, "_sealed_coin", return_value=1) as coin:
+            self.assertFalse(vis.sealed_marker("garnet marmalade"))
+            coin.assert_not_called()
+            self.assertTrue(vis.sealed_marker("garnet drawer marmalade"))
+            coin.assert_called_once_with(self.barred["room"]["id"], {"garnet", "drawer", "marmalade"})
 
     def test_a_barred_room_cannot_tell_a_private_id_from_a_missing_one(self):
         key = self.barred["key"]
@@ -430,10 +496,13 @@ class EnginePaths(unittest.TestCase):
     def test_an_edit_not_yet_refreshed_leaves_no_stale_marker(self):
         key = self.barred["key"]
         with patch.object(rooms.Registry, "_sealed_coin", return_value=1):
-            self.assertEqual(self.text(key, "recall", query="garnet drawer"), SEALED_MARKER)
+            self.doc["facts"][1]["quote"] = "Tucked in the sandstone cabinet"
+            self.notebook.write_text(json.dumps(self.doc), encoding="utf-8")
+            adapters.refresh_all(recall.PUBLIC_SHELVES)
+            self.assertEqual(self.text(key, "recall", query="sandstone cabinet"), SEALED_MARKER)
             self.doc["facts"][1]["quote"] = "It moved to the oak chest"   # the index still holds the old words
             self.notebook.write_text(json.dumps(self.doc), encoding="utf-8")
-            self.assertNotIn(SEALED_MARKER, self.text(key, "search_store", store="user-info", query="garnet drawer"))
+            self.assertNotIn(SEALED_MARKER, self.text(key, "search_store", store="user-info", query="sandstone cabinet"))
             self.assertEqual(self.text(key, "recall", query="oak chest"), SEALED_MARKER)
 
     def test_people_facts_are_checked_by_the_engine(self):
@@ -460,6 +529,14 @@ class EnginePaths(unittest.TestCase):
             barred.people_shelves.append(people)
             self.assertTrue(barred.sealed_marker("moving Lisbon"))
             self.assertFalse(barred.sealed_marker("moving zeppelin"))
+            # The shelf has indexed IDs, while the People adapter supplies the current text for each ID.
+            people.index = recall.SHELVES["history"].index
+            items["home-turn"] = {"id": "home-turn", "text": "New tourmaline necklace", "metadata": {}}
+            self.assertTrue(barred.sealed_marker("tourmaline necklace"))
+            people.index = None
+            people.fact_ids = lambda: items.keys()
+            self.assertTrue(barred.sealed_marker("sister Ada"))
+            self.assertFalse(barred.sealed_marker("plays oboe"))
         for item_id in ("card-private", "card-unflagged", "card-missing"):
             with self.assertRaisesRegex(ValueError, "^not found$"):
                 barred.open_item(people, item_id)
@@ -530,7 +607,7 @@ class EnginePaths(unittest.TestCase):
         self.assertIn("Moonstone cupboard", self.text(key, "open_item", store="user-info", id="starting-page/home"))
         self.assertIn("No matches", self.text(key, "recall", query="zeppelin"))
         with patch.object(rooms.Registry, "_sealed_coin", return_value=0):
-            mixed = self.text(key, "recall", query="astrolabes zeppelin")
+            mixed = self.text(key, "recall", query="astrolabes marmalade")
         self.assertIn("I collect astrolabes", mixed)
         self.assert_sealed(mixed)
 
