@@ -638,11 +638,16 @@ class Setup:
         self.say("The engine is running again.")
 
     # ---- connect
-    def connect(self, app, join=None, engine=None, agents=(), plugin=None, where=None):
+    def connect(self, app, join=None, engine=None, agents=(), plugin=None, where=None, new_agents=()):
+        """`agents`: existing agents to reuse, by id or name (a name no agent has makes a new one); `new_agents`:
+        names for new agents. Neither given: the owner picks when asked, else one agent named after the app."""
         original = app
         app, kind, room_name = parse_app(app)
         typed = cli_app(app, original.strip() if room_name else None)
-        agents = [a.strip() for a in agents if a and a.strip()] or [app.split(":")[-1]]
+        chosen = [a.strip() for a in agents if a and a.strip()] + \
+                 [{"new": a.strip()} for a in new_agents if a and a.strip()]
+        self._agents_given = bool(chosen)
+        agents = chosen or [{"default": app.split(":")[-1]}]   # never another room's agent of that name
         plugin = plugin or "antechamber"
         self.keys.check()
         with self._locked():
@@ -771,22 +776,69 @@ class Setup:
         cid, cname = self._computer(state)
         stored = self._stored(app)
         if stored and reg.identify(stored["key"]) is not None:
-            missing = [a for a in agents if a not in (stored.get("badges") or {})]
-            for agent in missing:
-                stored.setdefault("badges", {})[agent] = reg.add_badge(owner, stored["room"], agent)
+            held = stored.get("agents") or {}
+            known = set(stored.get("badges") or {}) | set(held) | set(held.values())
+            # no agents named: the room keeps the ones it has (a second plugin on the same app adds none)
+            missing = [a for a in agents if isinstance(a, dict) or a not in known] \
+                if getattr(self, "_agents_given", True) else []
             if missing:
-                self.keys.set(f"room:{app}", json.dumps(stored))
+                try:      # badges only for agents this room doesn't carry yet; the key stays
+                    got = reg.enrol(owner, app, cid, cname, kind=kind, agents=missing)
+                except ValueError as e:
+                    raise Stop(f"{e}. Nothing was changed.", 2) from None
+                if got["room"]["id"] == stored["room"] and got["badges"]:
+                    stored.setdefault("badges", {}).update(got["badges"])
+                    stored.setdefault("agents", {}).update(_agent_ids(got["agents"]))
+                    self.keys.set(f"room:{app}", json.dumps(stored))
             self._remember(state, app, stored["room"], plugin)
             self.say(f"{app_label(app)} already has its key on this computer; this plugin uses the same one.")
             return 0
-        got = reg.enrol(owner, app, cid, cname, kind=kind, name=room_name, agents=agents)
-        if got["key"] is None:       # the room is here but its key was lost from the keychain: a new key replaces it
-            got = reg.rotate_room_key(owner, got["room"]["id"], agents)
-        self.keys.set(f"room:{app}", json.dumps({"key": got["key"], "badges": got["badges"], "room": got["room"]["id"],
+        if not getattr(self, "_agents_given", True) and self.interactive:
+            agents = self._pick_agents(reg, owner, app, agents)
+        try:
+            got = reg.enrol(owner, app, cid, cname, kind=kind, name=room_name, agents=agents)
+            if got["key"] is None:   # the room is here but its key was lost from the keychain: a new key replaces it
+                got = reg.rotate_room_key(owner, got["room"]["id"], agents)
+        except ValueError as e:
+            raise Stop(f"{e}. Nothing was changed.", 2) from None
+        self.keys.set(f"room:{app}", json.dumps({"key": got["key"], "badges": got["badges"],
+                                                 "agents": _agent_ids(got["agents"]), "room": got["room"]["id"],
                                                  "engine": state.get("engine") or self.local_url(state)}))
         self._remember(state, app, got["room"]["id"], plugin)
         self.say(f"Connected {got['room']['name']}. Its key is saved in {self.keys.where}. {PRIVATE_OFF}")
         return 0
+
+    def _pick_agents(self, reg, owner, app, default):
+        """The owner picks which agents this app carries: existing ones (one journal across every app they are in)
+        or new ones. Asked only when the engine already has agents and none were named on the command line."""
+        existing = reg.list_agents(owner)
+        if not existing:
+            return default
+        lines = [f"Agents on this engine (an agent keeps one journal in every app it is in):"]
+        for n, a in enumerate(existing, 1):
+            where = f"in {len(a['rooms'])} app{'s' if len(a['rooms']) != 1 else ''}" if a["rooms"] else "in no app now"
+            lines.append(f"  {n}  {a['name']}  ({a['id']}, {where})")
+        lines.append(f"Which agents should {app_label(app)} carry? Type numbers for existing agents and names for new "
+                     f"ones, separated by commas, or press Enter for a new agent named "
+                     f"{next(iter(default[0].values())) if isinstance(default[0], dict) else default[0]}: ")
+        prompt = "\n".join(lines)
+        for _ in range(3):
+            got = [t.strip() for t in self.ask(prompt).split(",") if t.strip()]
+            if not got:
+                return default
+            picked = []
+            for t in got:
+                if t.isdigit():
+                    if not 1 <= int(t) <= len(existing):
+                        picked = None
+                        break
+                    picked.append(existing[int(t) - 1]["id"])
+                else:
+                    picked.append({"new": t})
+            if picked:
+                return picked
+            self.say(f"Pick numbers from 1 to {len(existing)}, or type a new name.")
+        raise Stop("No choice made; nothing was changed.")
 
     def _join(self, state, app, kind, room_name, code, engine, agents, plugin, typed):
         code, _, address = str(code or "").strip().partition("@")
@@ -820,7 +872,7 @@ class Setup:
         cid, cname = self._computer(state)
         status, body = self.http.post(url + "/antechamber/rooms/join", {
             "code": code, "app": app, "computer_id": cid, "computer_name": cname, "kind": kind, "name": room_name,
-            "agents": agents})
+            "agents": list(agents)})
         if status != 200 or not isinstance(body, dict) or not body.get("key"):
             reason = (body or {}).get("error") if isinstance(body, dict) else None
             if reason == rooms.SHUTTING_DOWN:
@@ -829,6 +881,7 @@ class Setup:
             raise Stop(f"The engine refused the code ({reason or 'no answer'}). Nothing was changed. Get a new code "
                        f"with antechamber engine code {typed} on the engine's computer.", 6)
         self.keys.set(f"room:{app}", json.dumps({"key": body["key"], "badges": body.get("badges") or {},
+                                                 "agents": _agent_ids(body.get("agents")),
                                                  "room": body["room"]["id"], "engine": url}))
         if state.get("role") != "host":
             state.update({"role": "joined", "engine": url})
@@ -838,7 +891,10 @@ class Setup:
         return 0
 
     # ---- engine code
-    def engine_code(self, app="claude-code"):
+    def engine_code(self, app="claude-code", agents=()):
+        """A join code for `app` on another computer. `agents` are existing agents (ids or names) the owner gives the
+        joining room; any other agent that room names becomes a new agent."""
+        agents = [a.strip() for part in agents for a in str(part).split(",") if a.strip()]
         original = app
         app, _, room_name = parse_app(app)
         typed = cli_app(app, original.strip() if room_name else None)
@@ -855,10 +911,18 @@ class Setup:
                 raise Stop(f"The engine isn't running on this computer. Run antechamber connect {typed} here first, then "
                            "ask for a code again.", 5)
             address = self._public_url()
-            got = rooms.Registry(self.paths.rooms).make_join_code(owner, app)
+            reg = rooms.Registry(self.paths.rooms)
+            try:
+                got = reg.make_join_code(owner, app, agents)
+            except ValueError as e:
+                raise Stop(f"{e}. No code was made.", 2) from None
+            carried = [a for a in reg.list_agents(owner) if a["id"] in agents or a["name"] in agents] if agents else []
         ticket = f"{got['code']}@{address}"
         self.say(f"Join code for {room_name or app_label(app)}: {ticket}")
         self.say("It works once, for 15 minutes; a new code cancels this one.")
+        if carried:
+            self.say("The new room carries " + ", ".join(f"{a['name']} ({a['id']})" for a in carried) +
+                     ". Any other agent it names starts new, with its own journal.")
         self.say(f"On the other computer, run: antechamber connect {typed} --join {ticket}")
         self.say("The new room can't see your private facts until you switch it on.")
         return 0
@@ -989,6 +1053,12 @@ class Setup:
         return 0
 
 
+def _agent_ids(agents):
+    """{id: name} for the agents a room was given, as kept beside its badges (keyed by agent id) in the keychain.
+    Keyed by id: two agents may share a display name."""
+    return {a["id"]: a["name"] for a in agents or () if isinstance(a, dict) and a.get("name") and a.get("id")}
+
+
 # ---------------------------------------------------------------- command line
 def parser():
     p = argparse.ArgumentParser(prog="antechamber", description="Set up and connect apps to your Antechamber engine.")
@@ -997,7 +1067,10 @@ def parser():
     c.add_argument("app", help="claude-code, codex, antigravity, or a name for a remote room")
     c.add_argument("--join", metavar="CODE", help="join an existing engine with a code from `antechamber engine code`")
     c.add_argument("--engine", metavar="URL", help="the engine's address, for --join")
-    c.add_argument("--agent", action="append", default=[], help="an agent on this app that gets its own badge")
+    c.add_argument("--agent", action="append", default=[], metavar="ID_OR_NAME",
+                   help="an existing agent this app carries, by id or name (a name no agent has makes a new one)")
+    c.add_argument("--new-agent", action="append", default=[], metavar="NAME",
+                   help="a new agent on this app, with its own id and journal")
     c.add_argument("--plugin", help="the plugin calling connect (default antechamber)")
     w = c.add_mutually_exclusive_group()
     w.add_argument("--local", dest="where", action="store_const", const="local", help="start the engine on this computer")
@@ -1013,6 +1086,8 @@ def parser():
     esub = e.add_subparsers(dest="ecmd", required=True)
     code = esub.add_parser("code", help="print a one-time join code for another computer")
     code.add_argument("app", nargs="?", default="claude-code")
+    code.add_argument("--agents", action="append", default=[], metavar="IDS_OR_NAMES",
+                      help="existing agents (comma-separated ids or names) the joining app carries")
     return p
 
 
@@ -1022,13 +1097,14 @@ def main(argv=None, **deps):
     try:
         s = Setup(home, key_file=getattr(args, "key_file", None), **deps)
         if args.cmd == "connect":
-            return s.connect(args.app, join=args.join, engine=args.engine, agents=args.agent, plugin=args.plugin,
+            return s.connect(args.app, join=args.join, engine=args.engine, agents=args.agent,
+                             new_agents=args.new_agent, plugin=args.plugin,
                              where=args.where)
         if args.cmd == "disconnect":
             return s.disconnect(args.app, plugin=args.plugin)
         if args.cmd == "uninstall":
             return s.uninstall(delete_notes=args.delete_notes, yes=args.yes)
-        return s.engine_code(args.app)
+        return s.engine_code(args.app, agents=args.agents)
     except Stop as e:
         (deps.get("say") or print)(str(e))
         return e.code

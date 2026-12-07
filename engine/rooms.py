@@ -2,8 +2,11 @@
 """The engine's room registry: who may call, as which agent, and who may see private facts.
 
 A room is one app on one computer (or one remote assistant). Each room has its own key; the engine keeps only a
-hash of it. A badge names one agent and hangs off one room: the writer of any write is the badge's agent, never a
-name sent in the request. Private access is a switch per room id (off when a room is created); typed channel names
+hash of it. An agent is an identity the engine issues: a random id ("agent_" + hex) with a display name. The name is
+only a label (two agents may share one); the id is the identity. A badge binds one room key to one agent id, never
+to a name: the writer of any write is the badge's agent, never a name sent in the request. One agent may hold
+badges in many rooms (one journal from every app it is in). Only the owner gives an existing agent to a room: with
+the owner credential, or through a join code whose agents the owner chose when minting it. Private access is a switch per room id (off when a room is created); typed channel names
 grant nothing here.
 
 Management (list rooms, switch a room's private access, cancel a room, make a join code, read or clear the old
@@ -69,14 +72,16 @@ def mark_closing(data, only_if_empty=False):
 
 
 class Caller:
-    """A verified room calling the engine: its room record (as stored) and the agent its badge names, if any."""
+    """A verified room calling the engine: its room record (as stored) and the agent its badge names, if any.
+    `agent_id` is the identity; `agent` is its display name (a label only)."""
 
-    def __init__(self, room, agent=None, registry=None):
+    def __init__(self, room, agent=None, registry=None, agent_id=None):
         self.room_id = room["id"]
         self.app = room["app"]
         self.name = room["name"]
         self.private = bool(room["private"])
         self.agent = agent
+        self.agent_id = agent_id
         self._registry = registry
 
     def spend_sealed_probe(self):
@@ -89,14 +94,15 @@ class Caller:
         return None
 
     def __repr__(self):
-        return f"Caller({self.room_id!r}, agent={self.agent!r})"
+        return f"Caller({self.room_id!r}, agent={self.agent_id!r} {self.agent!r})"
 
 
 def writer(caller, requested=None):
-    """The agent a write is recorded under: the caller's badge, always. `requested` (a name in the request) is ignored."""
-    if caller is None or not caller.agent:
+    """The agent a write is recorded under: the caller's badge, always. `requested` (a name in the request) is ignored.
+    Returns {"id": the engine-issued agent id (the identity), "name": its display name (a label only)}."""
+    if caller is None or not getattr(caller, "agent_id", None):
         raise PermissionError("a write needs a badge")
-    return caller.agent
+    return {"id": caller.agent_id, "name": caller.agent}
 
 
 def _hash(secret):
@@ -105,6 +111,44 @@ def _hash(secret):
 
 def _iso(t):
     return datetime.datetime.fromtimestamp(t, datetime.timezone.utc).isoformat(timespec="seconds")
+
+
+def _agent_name(name):
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("agent name required")
+    return name.strip()
+
+
+def _new_agent(data, name, now):
+    agent = {"id": "agent_" + secrets.token_hex(8), "name": _agent_name(name), "created": _iso(now)}
+    data.setdefault("agents", {})[agent["id"]] = agent
+    return agent
+
+
+def _migrate(data, now):
+    """Badges from before engine-issued agent ids name their agent by name. Each distinct name gets one agent record
+    (so the same name already bound in the owner's rooms stays one agent) and its badges are bound to that id.
+    Returns the names migrated (empty when nothing changed)."""
+    agents = data.setdefault("agents", {})
+    data.setdefault("badges", {})
+    by_name, migrated = {}, []
+    for b in data["badges"].values():
+        if b.get("agent") in agents:
+            continue
+        name = str(b.get("agent") or "").strip() or "agent"
+        if name not in by_name:
+            by_name[name] = _new_agent(data, name, now)["id"]
+            migrated.append(name)
+        b["agent"] = by_name[name]
+    if migrated:
+        log.info("Gave %d agent(s) bound by name an engine-issued id: %s",
+                 len(migrated), ", ".join(f"{n} -> {by_name[n]}" for n in migrated))
+    return migrated
+
+
+def _needs_migration(data):
+    agents = data.get("agents")
+    return not isinstance(agents, dict) or any(b.get("agent") not in agents for b in (data.get("badges") or {}).values())
 
 
 def default_path():
@@ -125,6 +169,18 @@ class Registry:
             return None
         if not isinstance(data, dict):
             raise ValueError("invalid room registry")
+        return data
+
+    def _load(self):
+        """The registry outside the lock, with any name-bound badges migrated (and saved) first, so agent ids are
+        the same on every read."""
+        data = self._read()
+        if data is not None and _needs_migration(data):
+            with self.locked():
+                data = self._read()
+                if data is not None and _needs_migration(data):
+                    _migrate(data, self.clock())
+                    self._write(data)
         return data
 
     def _write(self, data):
@@ -159,9 +215,12 @@ class Registry:
                 os.close(lock_fd)
 
     def _read_required(self):
+        """Under the lock: the registry, migrated in place (the caller writes it back)."""
         data = self._read()
         if data is None:
             raise NotOwner("no owner credential yet")
+        if _needs_migration(data):
+            _migrate(data, self.clock())
         return data
 
     @contextlib.contextmanager
@@ -256,7 +315,7 @@ class Registry:
             if self._read() is not None:
                 raise FileExistsError("this engine already has an owner credential")
             self._write({"version": 1, "owner_hash": _hash(cred), "computer_id": computer_id or uuid.uuid4().hex,
-                         "computer_name": computer_name, "rooms": {}, "badges": {}, "codes": [],
+                         "computer_name": computer_name, "rooms": {}, "badges": {}, "agents": {}, "codes": [],
                          "legacy_names": [], "legacy_read": False})
         return cred
 
@@ -273,13 +332,53 @@ class Registry:
     def _find(self, data, app, computer_id):
         return next((r for r in data["rooms"].values() if r["app"] == app and r["computer_id"] == computer_id), None)
 
-    def _register(self, data, app, computer_id, computer_name, kind, name, agents, rotate=False):
+    def _resolve(self, data, spec, owner, prefer=()):
+        """The agent record one agent spec names, creating it when it is new.
+
+        {"default": name} is an app's default agent: the room's own agent of that name (in `prefer`), else a new
+        one; it never reaches another room's agent.
+        With the owner credential (`owner` True): an existing agent id; {"new": name} for a new agent; or a name, which
+        reuses the one agent with that name (several with it: refused, pick by id) and makes a new one when none
+        has it. Without it (a join code's room): every name is a new agent, even one an agent already has; an existing
+        agent's id is refused."""
+        agents = data.setdefault("agents", {})
+        now = self.clock()
+        if isinstance(spec, dict) and "default" in spec:
+            # the app's default agent: this room's own agent of that name, never another room's; else a new one
+            name = _agent_name(spec.get("default"))
+            mine = [a for a in agents.values() if a["id"] in prefer and a["name"] == name] if owner else []
+            return mine[0] if len(mine) == 1 else _new_agent(data, name, now)
+        if isinstance(spec, dict):
+            return _new_agent(data, spec.get("new"), now)
+        name = _agent_name(spec)
+        if not owner:
+            if name in agents:
+                raise JoinRefused("only the owner can give an existing agent to a new room: ask for a code that "
+                                  "carries it")
+            return _new_agent(data, name, now)
+        if name in agents:
+            return agents[name]
+        same = [a for a in agents.values() if a["name"] == name]
+        mine = [a for a in same if a["id"] in prefer]      # the room's own agent of that name comes first
+        if len(mine) == 1:
+            return mine[0]
+        if len(same) > 1:
+            raise ValueError(f"more than one agent is named {name}: pick one by id ("
+                             + ", ".join(a["id"] for a in same) + ")")
+        return same[0] if same else _new_agent(data, name, now)
+
+    def _register(self, data, app, computer_id, computer_name, kind, name, agents, rotate=False, owner=True,
+                  bound=()):
         """One room per (app, computer). A new room gets a fresh key and badges, private access off.
 
         Reconnecting (a second plugin, a reinstall or an upgrade on the same app and computer) keeps the room id,
         its grant and its key: `key` comes back None and the plugin reuses the key it already holds; badges are made
         only for agents that have none. `rotate=True` (the owner's explicit act) mints a new key and new badges for
-        the agents named; the old key and every one of its badges stop working."""
+        the agents named; the old key and every one of its badges stop working.
+
+        `agents` are agent specs (see _resolve; `owner` says whether existing agents may be named). `bound` are
+        agent ids already chosen by the owner (a join code's agents). `badges` in the result is keyed by agent id
+        (display names need not be unique), `agents` lists {id, name} for every badge made."""
         _open(data)
         if kind not in ("local", "remote"):
             raise ValueError("kind must be local or remote")
@@ -300,24 +399,40 @@ class Registry:
         elif name:
             room["name"] = name
         key = None
+        had = {b["agent"] for b in data["badges"].values() if b["room"] == room["id"]}   # before a rotation
         if fresh or rotate:
             key = ROOM_KEY_PREFIX + secrets.token_urlsafe(32)
             room["key_hash"] = _hash(key)
             # every badge of the old key goes with it, named in `agents` or not
             data["badges"] = {h: b for h, b in data["badges"].items() if b["room"] != room["id"]}
         held = {b["agent"] for b in data["badges"].values() if b["room"] == room["id"]}
-        badges = {agent: self._badge(data, room["id"], agent) for agent in agents
-                  if fresh or rotate or not isinstance(agent, str) or agent.strip() not in held}
-        return {"room": self._public(data, room), "key": key, "badges": badges}
+        chosen = [data["agents"][i] for i in bound if i in data.get("agents", {})]
+        taken = {a["name"] for a in chosen} | {a["id"] for a in chosen}
+        for spec in agents:
+            if not owner and isinstance(spec, str) and spec.strip() in taken:
+                continue                       # the owner already chose this agent for the code ({"new": ..} is kept)
+            if not owner and isinstance(spec, dict) and "default" in spec and chosen \
+                    and _agent_name(spec.get("default")) in taken:
+                continue                       # an implicit default the code already carries: no second identity
+            chosen.append(self._resolve(data, spec, owner, prefer=had))
+        badges, made, done = {}, [], set()
+        for agent in chosen:
+            if agent["id"] in done:
+                continue
+            done.add(agent["id"])
+            if fresh or rotate or agent["id"] not in held:
+                badges[agent["id"]] = self._badge(data, room["id"], agent["id"])
+                made.append({"id": agent["id"], "name": agent["name"]})
+        return {"room": self._public(data, room), "key": key, "badges": badges, "agents": made}
 
-    def _badge(self, data, room_id, agent):
-        if not isinstance(agent, str) or not agent.strip():
-            raise ValueError("agent name required")
+    def _badge(self, data, room_id, agent_id):
+        if agent_id not in data.get("agents", {}):
+            raise ValueError("no such agent")
         for h, b in list(data["badges"].items()):        # one badge per (room, agent): a new one replaces the old
-            if b["room"] == room_id and b["agent"] == agent.strip():
+            if b["room"] == room_id and b["agent"] == agent_id:
                 del data["badges"][h]
         badge = "ak_badge_" + secrets.token_urlsafe(24)
-        data["badges"][_hash(badge)] = {"room": room_id, "agent": agent.strip()}
+        data["badges"][_hash(badge)] = {"room": room_id, "agent": agent_id}
         return badge
 
     def enrol(self, cred, app, computer_id, computer_name="", kind="local", name=None, agents=()):
@@ -340,34 +455,48 @@ class Registry:
                                   None, agents, rotate=True)
 
     def add_badge(self, cred, room_id, agent):
+        """The owner gives one agent (an id, a name, or {"new": name}; see _resolve) a badge in a room."""
         with self._edit() as data:
             self._owner(data, cred)
             _open(data)
             if room_id not in data["rooms"]:
                 raise KeyError("no such room")
-            return self._badge(data, room_id, agent)
+            held = {b["agent"] for b in data["badges"].values() if b["room"] == room_id}
+            return self._badge(data, room_id, self._resolve(data, agent, owner=True, prefer=held)["id"])
+
+    def list_agents(self, cred):
+        """Every agent this engine has issued: [{id, name, created, rooms: [room ids]}], oldest first. Owner only."""
+        data = self._load()
+        if not data:
+            raise NotOwner("no owner credential yet")
+        self._owner(data, cred)
+        out = []
+        for a in sorted(data.get("agents", {}).values(), key=lambda a: (a["created"], a["id"])):
+            held = sorted({b["room"] for b in data["badges"].values() if b["agent"] == a["id"]})
+            out.append({"id": a["id"], "name": a["name"], "created": a["created"], "rooms": held})
+        return out
 
     def identify(self, room_key, badge=None):
         """The Caller for a room key (and its badge), or None. A badge from another room refuses the call."""
         if not isinstance(room_key, str) or not room_key:
             return None
-        data = self._read()
+        data = self._load()
         if not data:
             return None
         h = _hash(room_key)
         room = next((r for r in data["rooms"].values() if secrets.compare_digest(r.get("key_hash", ""), h)), None)
         if room is None:
             return None
-        agent = None
+        agent = agent_id = None
         if badge:
             b = data["badges"].get(_hash(badge))
-            if b is None or b["room"] != room["id"]:
+            if b is None or b["room"] != room["id"] or b["agent"] not in data["agents"]:
                 return None
-            agent = b["agent"]
+            agent_id, agent = b["agent"], data["agents"][b["agent"]]["name"]
         now = self.clock()
         if room["last_seen"] is None or now - _parse(room["last_seen"]) >= SEEN_EVERY:
             self._seen(room["id"], now)
-        return Caller(room, agent, self)
+        return Caller(room, agent, self, agent_id)
 
     def leave(self, room_key):
         """A room cancels its own key (its app was removed from that computer): the room, key and badges go, as with
@@ -388,9 +517,12 @@ class Registry:
     def reopen(self, cred):
         """The owner sets this engine up again on its own computer (connect after a shutdown): "closing" is cleared."""
         with self.locked():
-            data = self._read_required()
+            data = self._read()
+            if data is None:
+                raise NotOwner("no owner credential yet")
             self._owner(data, cred)
-            if data.pop("closing", None):
+            migrated = _needs_migration(data) and _migrate(data, self.clock())
+            if data.pop("closing", None) or migrated:
                 self._write(data)
 
     def _seen(self, room_id, now):
@@ -407,13 +539,19 @@ class Registry:
                 "engine_location": "local", "tunnel": bool(C.get("remote", "host", "")),
                 "created": room["created"], "last_seen": room["last_seen"], "private": bool(room["private"])}
 
+    def _room_agents(self, data, room_id):
+        ids = {b["agent"] for b in data["badges"].values() if b["room"] == room_id}
+        return sorted(({"id": i, "name": data["agents"][i]["name"]} for i in ids if i in data["agents"]),
+                      key=lambda a: (a["name"].lower(), a["id"]))
+
     def list_rooms(self, cred):
-        """listRooms(): this computer first, then other computers, then remote rooms; most recently seen first."""
-        data = self._read()
+        """listRooms(): this computer first, then other computers, then remote rooms; most recently seen first. Each
+        room lists its agents by name and id, so two agents with one name are told apart."""
+        data = self._load()
         if not data:
             raise NotOwner("no owner credential yet")
         self._owner(data, cred)
-        rooms = [self._public(data, r) for r in data["rooms"].values()]
+        rooms = [dict(self._public(data, r), agents=self._room_agents(data, r["id"])) for r in data["rooms"].values()]
         group = lambda r: 0 if r["this_computer"] else 1 if r["kind"] == "local" else 2
         rooms.sort(key=lambda r: (r["last_seen"] or "", r["created"]), reverse=True)
         return sorted(rooms, key=group)
@@ -437,20 +575,39 @@ class Registry:
             return {"cancelled": room_id, "rooms_left": len(data["rooms"])}
 
     # ---- join codes: 15 minutes, single use, a new code voids any unused older one
-    def make_join_code(self, cred, app):
-        """makeJoinCode(app) -> {code, command, expires_at}."""
+    def make_join_code(self, cred, app, agents=()):
+        """makeJoinCode(app, agents) -> {code, command, expires_at}. `agents` are existing agents (ids, or names
+        that name exactly one agent) the owner gives the joining room; redemption binds exactly those."""
         if not isinstance(app, str) or not app.strip():
             raise ValueError("app required")
+        if isinstance(agents, str) or not all(isinstance(a, str) for a in agents):
+            raise ValueError("agents must be a list of agent ids or names")
         code = "-".join("".join(secrets.choice(_CODE_ALPHABET) for _ in range(4)) for _ in range(3))
         with self._edit() as data:
             self._owner(data, cred)
+            ids = []
+            for spec in agents:
+                name = _agent_name(spec)
+                if name in data["agents"]:
+                    found = [data["agents"][name]]
+                else:
+                    found = [a for a in data["agents"].values() if a["name"] == name]
+                if not found:
+                    raise ValueError(f"no agent is named {name}")
+                if len(found) > 1:
+                    raise ValueError(f"more than one agent is named {name}: pick one by id ("
+                                     + ", ".join(a["id"] for a in found) + ")")
+                if found[0]["id"] not in ids:
+                    ids.append(found[0]["id"])
             expires = self.clock() + CODE_MINUTES * 60
-            data["codes"] = [{"hash": _hash(code), "app": app.strip(), "expires": expires}]
+            data["codes"] = [{"hash": _hash(code), "app": app.strip(), "expires": expires, "agents": ids}]
         return {"code": code, "command": f"connect {app.strip()} --join {code}", "expires_at": _iso(expires)}
 
     def redeem_join_code(self, code, computer_id, computer_name="", kind="local", name=None, agents=(), app=None):
         """One new room for the code's app, private access off. A code never touches an existing room: if this app
         on this computer is already connected, the join is refused (its key, badges and grant stay as they are).
+        The room gets badges for exactly the agents the owner put in the code; every other name in `agents` becomes
+        a NEW agent with its own id (a name never reaches an existing agent without the owner).
         `app`, when given, must be the code's app; a mismatch is refused and the code stays usable."""
         norm = str(code or "").strip().upper()
         with self._edit() as data:
@@ -464,7 +621,8 @@ class Registry:
             if self._find(data, entry["app"], computer_id) is not None:
                 raise JoinRefused("this app on this computer is already connected; use the key it already has")
             data["codes"].remove(entry)
-            return self._register(data, entry["app"], computer_id, computer_name, kind, name, agents)
+            return self._register(data, entry["app"], computer_id, computer_name, kind, name, agents, owner=False,
+                                  bound=entry.get("agents") or ())
 
     # ---- old typed names (allowed_channels): shown once, grant nothing, clearable
     def legacy_names(self, cred, read_old=None):
@@ -564,7 +722,9 @@ ROUTES = {
     ("GET", "/antechamber/rooms"): lambda reg, cred, body: {"rooms": reg.list_rooms(cred)},
     ("POST", "/antechamber/rooms/private"): lambda reg, cred, body: reg.set_room_private(cred, body.get("id"), body.get("on") is True),
     ("POST", "/antechamber/rooms/cancel"): lambda reg, cred, body: reg.cancel_room_key(cred, body.get("id")),
-    ("POST", "/antechamber/rooms/code"): lambda reg, cred, body: reg.make_join_code(cred, body.get("app")),
+    ("POST", "/antechamber/rooms/code"): lambda reg, cred, body: reg.make_join_code(cred, body.get("app"),
+                                                                                    body.get("agents") or ()),
+    ("GET", "/antechamber/rooms/agents"): lambda reg, cred, body: {"agents": reg.list_agents(cred)},
     ("GET", "/antechamber/rooms/old-names"): _legacy,
     ("POST", "/antechamber/rooms/old-names/clear"): _clear_legacy,
 }
@@ -579,8 +739,10 @@ def _join(h):
     if body is None:
         return h._send(400, {"error": "bad request"})
     agents = body.get("agents") or []
-    if not isinstance(agents, list) or not all(isinstance(a, str) for a in agents) or len(agents) > 20:
-        return h._send(400, {"error": "agents must be a list of names"})
+    if not isinstance(agents, list) or len(agents) > 20 or not all(
+            isinstance(a, str) or (isinstance(a, dict) and len(a) == 1
+                                   and isinstance(a.get("new", a.get("default")), str)) for a in agents):
+        return h._send(400, {"error": "agents must be a list of names, {\"new\": name} or {\"default\": name}"})
     try:
         got = default().redeem_join_code(body.get("code"), str(body.get("computer_id") or ""),
                                          str(body.get("computer_name") or ""), str(body.get("kind") or "local"),

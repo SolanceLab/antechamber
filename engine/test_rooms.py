@@ -22,6 +22,23 @@ from adapters.user_info import SEALED_MARKER, Visibility
 
 CONTRACT = {"id", "name", "app", "kind", "computer_id", "computer_name", "this_computer", "engine_location",
             "tunnel", "created", "last_seen", "private"}
+LISTED = CONTRACT | {"agents"}        # listRooms also shows each room's agents by name and id
+
+
+def badge(got, name):
+    """The badge of the one agent named `name` in an enrol/join result or a keychain entry (badges keyed by id)."""
+    agents = got["agents"]
+    ids = [a["id"] for a in agents if a["name"] == name] if isinstance(agents, list) else \
+        [i for i, n in agents.items() if n == name]
+    assert len(ids) == 1, (name, agents)
+    return got["badges"][ids[0]]
+
+
+def aid(got, name):
+    """The id of the one agent named `name` in a keychain entry ({id: name})."""
+    ids = [i for i, n in got["agents"].items() if n == name]
+    assert len(ids) == 1, (name, got["agents"])
+    return ids[0]
 
 
 class Clock:
@@ -98,7 +115,7 @@ class Registry(RegistryCase):
         got = self.enrol(agents=["helper"])
         self.assertEqual(stat.S_IMODE(os.stat(self.path).st_mode), 0o600)
         raw = self.path.read_text()
-        for secret in (self.owner, got["key"], got["badges"]["helper"]):
+        for secret in (self.owner, got["key"], badge(got, "helper")):
             self.assertNotIn(secret, raw)
 
     def test_a_new_room_starts_without_private_access(self):
@@ -126,9 +143,9 @@ class Registry(RegistryCase):
         first = self.enrol(agents=["helper"])
         second = self.enrol(agents=["helper", "scribe"])      # the second plugin reuses the key it finds
         self.assertIsNone(second["key"])
-        self.assertEqual(set(second["badges"]), {"scribe"})   # only the agent with no badge yet gets one
-        self.assertEqual(self.reg.identify(first["key"], first["badges"]["helper"]).agent, "helper")
-        self.assertEqual(self.reg.identify(first["key"], second["badges"]["scribe"]).agent, "scribe")
+        self.assertEqual([a["name"] for a in second["agents"]], ["scribe"])   # only the agent with no badge yet gets one
+        self.assertEqual(self.reg.identify(first["key"], badge(first, "helper")).agent, "helper")
+        self.assertEqual(self.reg.identify(first["key"], badge(second, "scribe")).agent, "scribe")
 
     def test_explicit_rotation_replaces_the_key(self):
         first = self.enrol(agents=["helper"])
@@ -139,8 +156,8 @@ class Registry(RegistryCase):
         self.assertEqual(rotated["room"]["id"], first["room"]["id"])
         self.assertTrue(rotated["room"]["private"])
         self.assertIsNone(self.reg.identify(first["key"]))
-        self.assertIsNone(self.reg.identify(rotated["key"], first["badges"]["helper"]))
-        self.assertEqual(self.reg.identify(rotated["key"], rotated["badges"]["helper"]).agent, "helper")
+        self.assertIsNone(self.reg.identify(rotated["key"], badge(first, "helper")))
+        self.assertEqual(self.reg.identify(rotated["key"], badge(rotated, "helper")).agent, "helper")
 
     def test_rotation_voids_badges_of_agents_left_out(self):
         first = self.enrol(agents=["helper", "scribe"])
@@ -148,8 +165,8 @@ class Registry(RegistryCase):
             with self.subTest(agents=agents):
                 old = first if agents else self.reg.rotate_room_key(self.owner, first["room"]["id"], ["scribe"])
                 rotated = self.reg.rotate_room_key(self.owner, first["room"]["id"], agents=agents)
-                for badge in old["badges"].values():
-                    self.assertIsNone(self.reg.identify(rotated["key"], badge))
+                for old_badge in old["badges"].values():
+                    self.assertIsNone(self.reg.identify(rotated["key"], old_badge))
                 self.assertIsNotNone(self.reg.identify(rotated["key"]))
 
     def test_cancel_is_for_good_and_leaves_other_rooms(self):
@@ -157,32 +174,36 @@ class Registry(RegistryCase):
         self.reg.set_room_private(self.owner, a["room"]["id"], True)
         self.reg.cancel_room_key(self.owner, a["room"]["id"])
         self.assertIsNone(self.reg.identify(a["key"]))
-        self.assertIsNone(self.reg.identify(a["key"], a["badges"]["helper"]))
-        self.assertEqual(self.reg.identify(b["key"], b["badges"]["helper"]).agent, "helper")
+        self.assertIsNone(self.reg.identify(a["key"], badge(a, "helper")))
+        self.assertEqual(self.reg.identify(b["key"], badge(b, "helper")).agent, "helper")
         back = self.enrol(agents=["helper"])
         self.assertNotEqual(back["room"]["id"], a["room"]["id"])
         self.assertFalse(back["room"]["private"])     # enrolling again inherits nothing
-        self.assertIsNone(self.reg.identify(back["key"], a["badges"]["helper"]))
+        self.assertIsNone(self.reg.identify(back["key"], badge(a, "helper")))
 
 
 class Badges(RegistryCase):
     def test_writer_comes_from_the_badge_never_the_request(self):
         got = self.enrol(agents=["helper", "scribe"])
-        caller = self.reg.identify(got["key"], got["badges"]["scribe"])
-        self.assertEqual(rooms.writer(caller, requested="helper"), "scribe")
-        self.assertEqual(rooms.writer(caller, requested=None), "scribe")
+        caller = self.reg.identify(got["key"], badge(got, "scribe"))
+        scribe = {"id": caller.agent_id, "name": "scribe"}
+        self.assertTrue(caller.agent_id.startswith("agent_"))
+        self.assertEqual(rooms.writer(caller, requested="helper"), scribe)
+        self.assertEqual(rooms.writer(caller, requested=None), scribe)
+        self.assertEqual({a["id"] for a in got["agents"]}, {caller.agent_id,
+                         self.reg.identify(got["key"], badge(got, "helper")).agent_id})
         with self.assertRaises(PermissionError):
             rooms.writer(self.reg.identify(got["key"]), requested="helper")   # no badge: no write
 
     def test_badge_from_another_room_is_refused(self):
         a, b = self.enrol(agents=["helper"]), self.enrol(app="codex", agents=["helper"])
-        self.assertIsNone(self.reg.identify(a["key"], b["badges"]["helper"]))
+        self.assertIsNone(self.reg.identify(a["key"], badge(b, "helper")))
         self.assertIsNone(self.reg.identify(a["key"], "ak_badge_made_up"))
 
     def test_owner_adds_a_badge_and_a_new_one_replaces_the_old(self):
         got = self.enrol(agents=["helper"])
         fresh = self.reg.add_badge(self.owner, got["room"]["id"], "helper")
-        self.assertIsNone(self.reg.identify(got["key"], got["badges"]["helper"]))
+        self.assertIsNone(self.reg.identify(got["key"], badge(got, "helper")))
         self.assertEqual(self.reg.identify(got["key"], fresh).agent, "helper")
         with self.assertRaises(rooms.NotOwner):
             self.reg.add_badge(got["key"], got["room"]["id"], "intruder")
@@ -192,7 +213,7 @@ class OwnerOnly(RegistryCase):
     def test_room_keys_badges_and_strangers_cannot_manage(self):
         got = self.enrol(agents=["helper"])
         rid = got["room"]["id"]
-        for cred in (got["key"], got["badges"]["helper"], "", None, "ak_owner_wrong"):
+        for cred in (got["key"], badge(got, "helper"), "", None, "ak_owner_wrong"):
             with self.subTest(cred=cred):
                 self.assertFalse(self.reg.is_owner(cred))
                 for call in (lambda: self.reg.list_rooms(cred), lambda: self.reg.set_room_private(cred, rid, True),
@@ -215,7 +236,7 @@ class Contract(RegistryCase):
         laptop = self.enrol(computer="laptop", name="Travel laptop")
         phone = self.enrol(app="phone", computer="phone-1", kind="remote", name="Phone via tunnel")
         listed = self.reg.list_rooms(self.owner)
-        self.assertTrue(all(set(r) == CONTRACT for r in listed))
+        self.assertTrue(all(set(r) == LISTED for r in listed))
         self.assertEqual([r["id"] for r in listed], [here["room"]["id"], laptop["room"]["id"], phone["room"]["id"]])
         self.assertEqual([r["this_computer"] for r in listed], [True, False, False])
         self.assertEqual({r["engine_location"] for r in listed}, {"local"})
@@ -254,7 +275,7 @@ class JoinCodes(RegistryCase):
         self.assertEqual(joined["room"]["app"], "antigravity")
         self.assertFalse(joined["room"]["private"])
         self.assertFalse(joined["room"]["this_computer"])
-        self.assertEqual(self.reg.identify(joined["key"], joined["badges"]["helper"]).agent, "helper")
+        self.assertEqual(self.reg.identify(joined["key"], badge(joined, "helper")).agent, "helper")
         with self.assertRaises(rooms.JoinRefused):
             self.reg.redeem_join_code(made["code"], "laptop-2", "Second laptop")
         self.assertTrue(self.reg.is_owner(self.owner))        # joining never starts a second engine
@@ -266,7 +287,7 @@ class JoinCodes(RegistryCase):
         made = self.reg.make_join_code(self.owner, "claude-code")
         with self.assertRaises(rooms.JoinRefused):
             self.reg.redeem_join_code(made["code"], "desk", "Desk Mac", agents=["helper"])
-        caller = self.reg.identify(here["key"], here["badges"]["helper"])   # the existing key and badge still work
+        caller = self.reg.identify(here["key"], badge(here, "helper"))   # the existing key and badge still work
         self.assertEqual((caller.room_id, caller.agent, caller.private), (here["room"]["id"], "helper", True))
         self.assertEqual(len(self.reg.list_rooms(self.owner)), 1)
         joined = self.reg.redeem_join_code(made["code"], "laptop", "Travel laptop")   # unused, still good elsewhere
@@ -732,7 +753,7 @@ class EnginePaths(unittest.TestCase):
         self.assertEqual(self.call(self.barred["key"], "recall", query="astrolabes")[0], 401)
         self.assertEqual(self.call(self.barred["key"], "recall", access="verified", query="astrolabes")[0], 401)
         self.assertEqual(self.route_recall(self.barred["key"])[0], 401)
-        self.assertEqual(self.route_recall(self.allowed["key"], badge=self.barred["badges"]["helper"])[0], 401)
+        self.assertEqual(self.route_recall(self.allowed["key"], badge=badge(self.barred, "helper"))[0], 401)
         self.assertIn("I keep a sunstone", self.text(self.allowed["key"], "recall", query="sunstone"))
         self.assertEqual([r["id"] for r in self.reg.list_rooms(self.owner)], [self.allowed["room"]["id"]])
         self.assertIn("I keep a sunstone", json.dumps(self.route_recall(self.allowed["key"], q="sunstone")[1]))
@@ -750,9 +771,9 @@ class EnginePaths(unittest.TestCase):
         self.assertEqual(self.call("", "recall", access="verified", query="astrolabes")[0], 200)   # keyless Access
 
     def test_badge_from_another_room_is_refused_at_the_door(self):
-        code, _ = self.call(self.barred["key"], "recall", badge=self.allowed["badges"]["helper"], query="astrolabes")
+        code, _ = self.call(self.barred["key"], "recall", badge=badge(self.allowed, "helper"), query="astrolabes")
         self.assertEqual(code, 401)
-        self.assertIn("astrolabes", self.text(self.barred["key"], "recall", badge=self.barred["badges"]["helper"],
+        self.assertIn("astrolabes", self.text(self.barred["key"], "recall", badge=badge(self.barred, "helper"),
                                               query="astrolabes"))
 
     def test_recall_route_uses_the_room(self):
@@ -781,7 +802,7 @@ class EnginePaths(unittest.TestCase):
                  ("POST", "/antechamber/rooms/code", {"app": "codex"}), ("GET", "/antechamber/rooms/old-names", {}),
                  ("POST", "/antechamber/rooms/old-names/clear", {}), ("POST", "/antechamber/rooms/cancel", {"id": rid})]
         for method, path, body in calls:
-            for cred in (self.barred["key"], self.allowed["key"], self.barred["badges"]["helper"], ""):
+            for cred in (self.barred["key"], self.allowed["key"], badge(self.barred, "helper"), ""):
                 with self.subTest(path=path, cred=cred[:12]):
                     self.assertEqual(self.manage(method, path, cred, body)[0], 403)
             with self.subTest(path=path, remote=True):   # through the tunnel, even holding the owner credential
@@ -789,7 +810,7 @@ class EnginePaths(unittest.TestCase):
         self.assertFalse(self.reg.identify(self.barred["key"]).private)
         code, listed = self.manage("GET", "/antechamber/rooms", self.owner)
         self.assertEqual(code, 200)
-        self.assertTrue(all(set(r) == CONTRACT for r in listed["rooms"]))
+        self.assertTrue(all(set(r) == LISTED for r in listed["rooms"]))
         code, room = self.manage("POST", "/antechamber/rooms/private", self.owner, {"id": rid, "on": True})
         self.assertEqual((code, room["id"], room["private"]), (200, rid, True))
         self.assertTrue(self.reg.identify(self.barred["key"]).private)
@@ -797,6 +818,135 @@ class EnginePaths(unittest.TestCase):
         self.assertEqual((code, set(made)), (200, {"code", "command", "expires_at"}))
         self.assertEqual(self.manage("POST", "/antechamber/rooms/cancel", self.owner, {"id": rid})[0], 200)
         self.assertEqual(self.call(self.barred["key"], "recall", query="astrolabes")[0], 401)
+
+
+class Agents(RegistryCase):
+    """An agent is an engine-issued id; the name is only a label. Only the owner gives an existing agent to a room."""
+
+    def agent_id(self, got, name):
+        return self.reg.identify(got["key"], badge(got, name)).agent_id
+
+    def test_one_agent_across_two_rooms_is_one_id(self):
+        cc = self.enrol(agents=["Luca"])
+        codex = self.enrol(app="codex", agents=["Luca"])          # the owner names Luca again: the same Luca
+        self.assertEqual(self.agent_id(cc, "Luca"), self.agent_id(codex, "Luca"))
+        listed = self.reg.list_agents(self.owner)
+        self.assertEqual([a["name"] for a in listed], ["Luca"])
+        self.assertEqual(set(listed[0]["rooms"]), {cc["room"]["id"], codex["room"]["id"]})
+        by_id = self.enrol(app="antigravity", agents=[self.agent_id(cc, "Luca")])
+        self.assertEqual(self.agent_id(by_id, "Luca"), self.agent_id(cc, "Luca"))
+
+    def test_owner_can_make_a_second_agent_with_the_same_name(self):
+        cc = self.enrol(agents=["Luca"])
+        other = self.enrol(app="codex", agents=[{"new": "Luca"}])
+        self.assertNotEqual(self.agent_id(cc, "Luca"), self.agent_id(other, "Luca"))
+        with self.assertRaises(ValueError):                         # two Lucas now: a name alone is ambiguous
+            self.enrol(app="antigravity", agents=["Luca"])
+        self.assertEqual(self.agent_id(self.enrol(agents=["Luca"]) | {"key": cc["key"], "badges": cc["badges"], "agents": cc["agents"]},
+                                       "Luca"), self.agent_id(cc, "Luca"))   # reconnecting its own room still works
+
+    def test_joining_room_naming_luca_without_the_owner_choosing_gets_a_new_id(self):
+        luca = self.agent_id(self.enrol(agents=["Luca"]), "Luca")
+        made = self.reg.make_join_code(self.owner, "codex")
+        with self.assertRaises(rooms.JoinRefused):                  # naming the real Luca's id is not enough
+            self.reg.redeem_join_code(made["code"], "laptop", "Laptop", agents=[luca])
+        joined = self.reg.redeem_join_code(made["code"], "laptop", "Laptop", agents=["Luca"])   # the code stayed good
+        self.assertNotEqual(self.agent_id(joined, "Luca"), luca)
+        self.assertEqual(self.reg.identify(joined["key"], badge(joined, "Luca")).agent, "Luca")
+        self.assertNotIn(luca, {a["id"] for a in joined["agents"]})
+        names = [a["name"] for a in self.reg.list_agents(self.owner)]
+        self.assertEqual(names.count("Luca"), 2)                     # the label repeats; the ids differ
+
+    def test_code_with_two_lucas_binds_both_by_id(self):
+        cc = self.enrol(agents=["Luca"])
+        other = self.enrol(app="codex", agents=[{"new": "Luca"}])
+        a, b = self.agent_id(cc, "Luca"), self.agent_id(other, "Luca")
+        made = self.reg.make_join_code(self.owner, "antigravity", agents=[a, b])
+        joined = self.reg.redeem_join_code(made["code"], "laptop", "Laptop")
+        self.assertEqual(set(joined["badges"]), {a, b})
+        self.assertEqual({self.reg.identify(joined["key"], joined["badges"][i]).agent_id for i in (a, b)}, {a, b})
+
+    def test_new_agent_in_a_join_is_kept_beside_the_codes_luca(self):
+        luca = self.agent_id(self.enrol(agents=["Luca"]), "Luca")
+        made = self.reg.make_join_code(self.owner, "codex", agents=["Luca"])
+        joined = self.reg.redeem_join_code(made["code"], "laptop", "Laptop", agents=[{"new": "Luca"}])
+        ids = {a["id"] for a in joined["agents"]}
+        self.assertEqual(len(ids), 2)
+        self.assertIn(luca, ids)
+        self.assertEqual({a["name"] for a in joined["agents"]}, {"Luca"})
+
+    def test_bare_join_with_a_code_carrying_the_default_agent_makes_no_second_one(self):
+        codex = self.agent_id(self.enrol(agents=["codex"]), "codex")
+        made = self.reg.make_join_code(self.owner, "codex", agents=["codex"])
+        joined = self.reg.redeem_join_code(made["code"], "laptop", "Laptop", agents=[{"default": "codex"}])
+        self.assertEqual(joined["agents"], [{"id": codex, "name": "codex"}])
+        made = self.reg.make_join_code(self.owner, "antigravity", agents=["codex"])   # explicit --new-agent stays
+        joined = self.reg.redeem_join_code(made["code"], "phone", "Phone", agents=[{"new": "codex"}])
+        self.assertEqual(len({a["id"] for a in joined["agents"]}), 2)
+
+    def test_default_agent_never_reaches_another_rooms_agent(self):
+        cc = self.enrol(agents=["codex"])
+        joined = self.enrol(app="codex", agents=[{"default": "codex"}])
+        self.assertNotEqual(self.agent_id(joined, "codex"), self.agent_id(cc, "codex"))
+        again = self.enrol(app="codex", agents=[{"default": "codex"}])      # reconnect: the room keeps its own
+        self.assertEqual(again["agents"], [])
+
+    def test_code_minted_with_luca_binds_the_real_luca(self):
+        here = self.enrol(agents=["Luca", "Emilia"])
+        luca, emilia = self.agent_id(here, "Luca"), self.agent_id(here, "Emilia")
+        made = self.reg.make_join_code(self.owner, "codex", agents=["Luca"])
+        joined = self.reg.redeem_join_code(made["code"], "laptop", "Laptop", agents=["Luca", "Emilia", "scout"])
+        self.assertEqual(self.agent_id(joined, "Luca"), luca)
+        self.assertEqual(rooms.writer(self.reg.identify(joined["key"], badge(joined, "Luca"))),
+                         {"id": luca, "name": "Luca"})
+        self.assertEqual([a["name"] for a in self.reg.list_agents(self.owner)].count("Emilia"), 2)
+        self.assertNotEqual(self.agent_id(joined, "Emilia"), emilia)  # Emilia was not chosen: the room's is new
+        with self.assertRaises(ValueError):
+            self.reg.make_join_code(self.owner, "codex", agents=["Nobody"])
+        by_id = self.reg.make_join_code(self.owner, "antigravity", agents=[luca])
+        self.assertEqual(self.agent_id(self.reg.redeem_join_code(by_id["code"], "phone", "Phone"), "Luca"), luca)
+
+    def test_binding_an_existing_agent_needs_the_owner(self):
+        got = self.enrol(agents=["Luca"])
+        luca = self.agent_id(got, "Luca")
+        for cred in (got["key"], badge(got, "Luca"), "", None, "ak_owner_wrong"):
+            with self.subTest(cred=cred):
+                with self.assertRaises(rooms.NotOwner):
+                    self.reg.enrol(cred, "codex", "desk", agents=[luca])
+                with self.assertRaises(rooms.NotOwner):
+                    self.reg.add_badge(cred, got["room"]["id"], luca)
+                with self.assertRaises(rooms.NotOwner):
+                    self.reg.make_join_code(cred, "codex", agents=[luca])
+                with self.assertRaises(rooms.NotOwner):
+                    self.reg.list_agents(cred)
+        self.assertEqual([a["id"] for a in self.reg.list_agents(self.owner)], [luca])
+
+    def test_list_rooms_shows_agents_by_name_and_id(self):
+        cc = self.enrol(agents=["Luca"])
+        joined = self.reg.redeem_join_code(self.reg.make_join_code(self.owner, "codex")["code"], "laptop",
+                                           agents=["Luca"])
+        listed = {r["id"]: r["agents"] for r in self.reg.list_rooms(self.owner)}
+        self.assertEqual(listed[cc["room"]["id"]], [{"id": self.agent_id(cc, "Luca"), "name": "Luca"}])
+        self.assertEqual(listed[joined["room"]["id"]], [{"id": self.agent_id(joined, "Luca"), "name": "Luca"}])
+
+    def test_badges_bound_by_name_are_migrated_once_keeping_same_names_one_agent(self):
+        a, b = self.enrol(agents=["Luca", "scribe"]), self.enrol(app="codex", agents=["Luca"])
+        data = json.loads(self.path.read_text())
+        for old in data["badges"].values():                          # what an older engine wrote: names, no ids
+            old["agent"] = data["agents"][old["agent"]]["name"]
+        del data["agents"]
+        self.path.write_text(json.dumps(data))
+        with self.assertLogs("antechamber.rooms", "INFO") as logs:
+            fresh = rooms.Registry(str(self.path), clock=self.clock)
+            luca_a, luca_b = self.agent_id(a, "Luca"), self.agent_id(b, "Luca")
+        self.assertIn("Luca", "\n".join(logs.output))
+        self.assertTrue(luca_a.startswith("agent_"))
+        self.assertEqual(luca_a, luca_b)                              # one Luca, as before
+        self.assertNotEqual(self.agent_id(a, "scribe"), luca_a)
+        self.assertEqual(fresh.identify(b["key"], badge(b, "Luca")).agent_id, luca_a)   # saved: stable ids
+        self.assertEqual(sorted(x["name"] for x in fresh.list_agents(self.owner)), ["Luca", "scribe"])
+        saved = json.loads(self.path.read_text())
+        self.assertTrue(all(x["agent"] in saved["agents"] for x in saved["badges"].values()))
 
 
 if __name__ == "__main__":

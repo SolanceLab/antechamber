@@ -33,6 +33,22 @@ def _write(path, text):
         f.write(text)
 
 
+def badge(got, name):
+    """The badge of the one agent named `name` in an enrol/join result or a keychain entry (badges keyed by id)."""
+    agents = got["agents"]
+    ids = [a["id"] for a in agents if a["name"] == name] if isinstance(agents, list) else \
+        [i for i, n in agents.items() if n == name]
+    assert len(ids) == 1, (name, agents)
+    return got["badges"][ids[0]]
+
+
+def aid(got, name):
+    """The id of the one agent named `name` in a keychain entry ({id: name})."""
+    ids = [i for i, n in got["agents"].items() if n == name]
+    assert len(ids) == 1, (name, got["agents"])
+    return ids[0]
+
+
 class World:
     """One computer's service manager and the engine it runs: started by bootstrap/kickstart/enable/restart."""
 
@@ -218,7 +234,7 @@ class FirstInstall(Case):
         owner = self.kc.get("owner")
         self.assertTrue(self.reg().is_owner(owner))
         got = self.stored("claude-code")
-        caller = self.reg().identify(got["key"], got["badges"]["claude-code"])
+        caller = self.reg().identify(got["key"], badge(got, "claude-code"))
         self.assertEqual((caller.app, caller.agent, caller.private), ("claude-code", "claude-code", False))
         self.assertIn("Started a new engine", self.text())
         self.assertIn("can't see your private facts until you switch it on", self.text())
@@ -361,6 +377,45 @@ class SameEngine(Case):
         self.assertEqual((room["kind"], room["name"], room["private"]), ("remote", "Phone via tunnel", False))
 
 
+    def test_owner_reuses_an_agent_by_flag_and_its_id_is_one_across_apps(self):
+        self.cli(["connect", "claude-code", "--agent", "Luca"])
+        luca = aid(self.stored("claude-code"), "Luca")
+        self.assertEqual(self.cli(["connect", "codex", "--agent", "Luca", "--new-agent", "scout"]), 0)
+        got = self.stored("codex")
+        self.assertEqual(self.reg().identify(got["key"], badge(got, "Luca")).agent_id, luca)
+        self.assertNotEqual(aid(got, "scout"), luca)
+        self.assertEqual(self.cli(["connect", "antigravity", "--new-agent", "Luca"]), 0)   # a second Luca, by choice
+        self.assertNotEqual(aid(self.stored("antigravity"), "Luca"), luca)
+        listed = {r["app"]: r["agents"] for r in self.reg().list_rooms(self.kc.get("owner"))}
+        self.assertIn({"id": luca, "name": "Luca"}, listed["codex"])
+        self.assertEqual(self.cli(["connect", "claude-code", "--plugin", "scriptorium", "--agent", "scout"]), 0)
+        self.assertEqual(aid(self.stored("claude-code"), "scout"), aid(got, "scout"))  # badge added, key kept
+
+    def test_bare_connect_never_shares_an_existing_agent_of_the_apps_name(self):
+        self.cli(["connect", "claude-code", "--agent", "codex", "--new-agent", "antigravity"])
+        theirs = aid(self.stored("claude-code"), "codex")
+        self.assertEqual(self.cli(["connect", "codex"]), 0)                       # bare: a new agent, not theirs
+        self.assertNotEqual(aid(self.stored("codex"), "codex"), theirs)
+        self.assertEqual(self.setup(answers=[""]).connect("antigravity"), 0)      # Enter at the picker: new too
+        self.assertNotEqual(aid(self.stored("antigravity"), "antigravity"), aid(self.stored("claude-code"),
+                                                                                  "antigravity"))
+        before = dict(self.stored("codex")["agents"])
+        self.assertEqual(self.cli(["connect", "codex", "--plugin", "scriptorium"]), 0)   # second plugin: no new agent
+        self.assertEqual(self.stored("codex")["agents"], before)
+
+    def test_owner_picks_existing_or_new_agents_when_asked(self):
+        self.cli(["connect", "claude-code", "--agent", "Luca"])
+        luca = aid(self.stored("claude-code"), "Luca")
+        s = self.setup(answers=["1, scout"])
+        self.assertEqual(s.connect("codex"), 0)
+        self.assertIn(f"Luca  ({luca}, in 1 app)", self.text())
+        got = self.stored("codex")
+        self.assertEqual(aid(got, "Luca"), luca)
+        self.assertNotEqual(aid(got, "scout"), luca)
+        self.assertEqual(self.setup(answers=[""]).connect("antigravity"), 0)   # Enter: one agent named after the app
+        self.assertEqual(set(self.stored("antigravity")["agents"].values()), {"antigravity"})
+
+
 class Keychain(Case):
     def test_keychain_unavailable_stops_with_reason_and_changes_nothing(self):
         kc = FakeKeychain(unavailable=True)
@@ -484,7 +539,7 @@ class Join(Case):
         self.assertEqual(world.cmds, [])
         self.assertFalse(os.path.exists(connect.Paths(home).settings))
         got = self.stored("codex", kc)
-        caller = self.reg().identify(got["key"], got["badges"]["codex"])
+        caller = self.reg().identify(got["key"], badge(got, "codex"))
         self.assertEqual((caller.app, caller.private), ("codex", False))
         self.assertEqual(json.loads(_read(connect.Paths(home).state))["role"], "joined")
         self.assertEqual(got["engine"], DESK)
@@ -492,6 +547,57 @@ class Join(Case):
         self.assertEqual(len(self.reg().list_rooms(self.kc.get("owner"))), 2)
         self.assertEqual(http.get(DESK + "/antechamber/rooms/me", headers={"Authorization": f"Bearer {got['key']}"})[0],
                          200)                                              # its key works from the laptop
+
+    def test_code_with_agents_gives_the_joining_app_the_owners_agent(self):
+        self.cli(["connect", "claude-code", "--agent", "Luca"])
+        here = self.stored("claude-code")
+        luca = self.reg().identify(here["key"], badge(here, "Luca")).agent_id
+        if "public_url" not in _read(self.paths.settings):
+            self.give_https_address()
+        self.out.clear()
+        self.assertEqual(self.cli(["engine", "code", "codex", "--agents", "Luca"]), 0)
+        self.assertIn(f"Luca ({luca})", self.text())
+        code = re.search(r"Join code for .*: (\S+)", self.text()).group(1)
+        home, world, http, kc = self.other_computer()
+        self.assertEqual(self.cli(["connect", "codex", "--join", code, "--agent", "Luca", "--new-agent", "scout"],
+                                  home=home, world=world, http=http, kc=kc), 0)
+        got = self.stored("codex", kc)
+        self.assertEqual(self.reg().identify(got["key"], badge(got, "Luca")).agent_id, luca)
+        self.assertEqual(aid(got, "Luca"), luca)
+        self.assertNotEqual(aid(got, "scout"), luca)
+        self.assertEqual(self.cli(["engine", "code", "codex", "--agents", "Nobody"]), 2)
+        self.assertIn("no agent is named Nobody", self.text())
+
+    def test_join_with_new_agent_keeps_both_lucas(self):
+        self.cli(["connect", "claude-code", "--agent", "Luca"])
+        luca = aid(self.stored("claude-code"), "Luca")
+        if "public_url" not in _read(self.paths.settings):
+            self.give_https_address()
+        self.out.clear()
+        self.assertEqual(self.cli(["engine", "code", "codex", "--agents", "Luca"]), 0)
+        code = re.search(r"Join code for .*: (\S+)", self.text()).group(1)
+        home, world, http, kc = self.other_computer()
+        self.assertEqual(self.cli(["connect", "codex", "--join", code, "--new-agent", "Luca"],
+                                  home=home, world=world, http=http, kc=kc), 0)
+        got = self.stored("codex", kc)
+        lucas = [i for i, n in got["agents"].items() if n == "Luca"]
+        self.assertEqual(len(lucas), 2)
+        self.assertIn(luca, lucas)
+        self.assertEqual(set(got["badges"]) >= set(lucas), True)
+
+    def test_join_without_the_owner_choosing_luca_makes_a_new_luca(self):
+        self.cli(["connect", "claude-code", "--agent", "Luca"])
+        here = self.stored("claude-code")
+        luca = self.reg().identify(here["key"], badge(here, "Luca")).agent_id
+        code = self.code("codex")
+        home, world, http, kc = self.other_computer()
+        self.assertEqual(self.cli(["connect", "codex", "--join", code, "--agent", luca],
+                                  home=home, world=world, http=http, kc=kc), 6)     # an id alone is refused
+        self.assertEqual(self.cli(["connect", "codex", "--join", code, "--agent", "Luca"],
+                                  home=home, world=world, http=http, kc=kc), 0)
+        got = self.stored("codex", kc)
+        self.assertNotIn(luca, got["agents"])
+        self.assertNotEqual(self.reg().identify(got["key"], badge(got, "Luca")).agent_id, luca)
 
     def test_engine_refuses_hosts_it_does_not_know(self):
         self.cli(["connect", "claude-code"])
