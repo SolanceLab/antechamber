@@ -27,10 +27,13 @@ _d = _read()
 
 
 def reload():
-    """Read the settings file again after setup_stores writes it."""
-    global _d, LOADED
+    """Read the settings file again after engine.toml changes."""
+    global _d, LOADED, DIR, INDEX_REFRESH_MINUTES, SHELF_ADAPTERS
     _d = _read()
     LOADED = bool(_d)
+    DIR = os.path.dirname(os.path.abspath(PATH))
+    INDEX_REFRESH_MINUTES = float(_get("index", "refresh_minutes", 15))
+    SHELF_ADAPTERS = [] if STDIO else list(_get("shelves", "adapters", []))
 
 
 def get(section, key, default=None):

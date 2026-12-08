@@ -2,13 +2,31 @@
 
 [← back to the README](../README.md)
 
-The service reads one settings file: `~/.config/antechamber/config.toml` (the plugin uses `plugin.toml` beside it), or wherever `$ANTECHAMBER_CONFIG` points. Start from [antechamber.example.toml](../antechamber.example.toml). To run the `antechamber` commands below on a clean machine, install the command once with `uv tool install git+https://github.com/SolanceLab/antechamber@v1.5.0` (or run them with `uvx --from git+https://github.com/SolanceLab/antechamber@v1.5.0 antechamber …`).
+The engine started by `connect` reads `~/.config/antechamber/engine.toml` (or wherever `$ANTECHAMBER_CONFIG` points; if you run the HTTP service by hand without `connect`, its default file is `~/.config/antechamber/config.toml`). Start from [antechamber.example.toml](../antechamber.example.toml) if you write one yourself. To run the `antechamber` commands below on a clean machine, install the command once with `uv tool install git+https://github.com/SolanceLab/antechamber@v1.5.0` (or prefix each command with `uvx --from git+https://github.com/SolanceLab/antechamber@v1.5.0`).
+
+## Managing stores in `engine.toml`
+
+Add, inspect, list, and remove searchable folders with owner commands (local computer only; your owner credential is checked against `rooms.json`). `store add` and `store remove` update `~/.config/antechamber/engine.toml` and reload the running engine right away:
+
+```
+uvx --from git+https://github.com/SolanceLab/antechamber@v1.5.0 antechamber store look ~/notes
+uvx --from git+https://github.com/SolanceLab/antechamber@v1.5.0 antechamber store add notes ~/notes --name "My notes"
+uvx --from git+https://github.com/SolanceLab/antechamber@v1.5.0 antechamber store add chats ~/exports/claude --format claude
+uvx --from git+https://github.com/SolanceLab/antechamber@v1.5.0 antechamber store list
+uvx --from git+https://github.com/SolanceLab/antechamber@v1.5.0 antechamber store remove <id>
+uvx --from git+https://github.com/SolanceLab/antechamber@v1.5.0 antechamber engine status
+```
+
+`store add` accepts `notes`, `chats` (`--format claude` or `chatgpt`), `chatnotes` (alias `memories`), and `vault` (Obsidian vault containing `.obsidian`). Only folders inside your home folder are accepted — never the home folder itself or private folders such as `.ssh`, `.config`, or `Library/Keychains`. Hand edits to `engine.toml` are kept until you run `uvx --from git+https://github.com/SolanceLab/antechamber@v1.5.0 antechamber uninstall`.
+
+## Sections in `engine.toml`
 
 | Section | What it sets |
 |---|---|
 | `[service]` | `port` (default 8790, local-only — do not point a tunnel at it; tunnels come in a later version on their own port); `extensions = ["mcp_http:register"]` mounts the MCP endpoint; `require_room_key` (default `true`) requires a room key on `GET /antechamber/recall` too |
-| `[mcp]` | retired: the shared `key` (and `ANTECHAMBER_MCP_KEY`) is refused; every caller uses a room key from `antechamber connect` |
-| `[mcp.channel_keys]` | retired: channel keys are refused; `antechamber connect` turns each channel into a room (see [Updating](updating.md)) |
+| `[rooms]` | `path` for `rooms.json`; `sealed_probes_per_hour` (default 10) limits sealed markers per barred room in a rolling hour |
+| `[mcp]` | retired: the shared `key` (and `ANTECHAMBER_MCP_KEY`) is refused; every caller uses a room key from `antechamber connect claude-code` (or `codex`, `antigravity`) |
+| `[mcp.channel_keys]` | retired: channel keys are refused; `antechamber connect claude-code` turns each channel into a room on upgrade (see [Updating](updating.md)) |
 | `[embedder]` | `backend` (`ollama` or `openai`), `url`, `model`, `dims`; `api_key_env` names an environment variable, never the key |
 | `[index]` | `dir` for the local search indexes; `refresh_minutes` (default 15) |
 | `[recall]` | `extra_seat_shelves`, `extra_seats` (default 3): reserved seats, below |
@@ -43,7 +61,7 @@ folder = "~/chatnotes"
 
 Recall ranks each fact and each non-empty starting-page section alongside the other shelves. Facts include the original quote, date, and source. The shelf uses a local word index, refreshed on the usual schedule. The notebook supplies current visibility on every request, including when it changes between refreshes.
 
-Each fact carries its own `private` flag (private by default until switched to Public). Only a room whose private switch is on sees private facts (`antechamber room private <room> on`). The typed names in Scriptorium's **Allowed rooms** list (`allowed_channels`) grant nothing any more: when you upgrade from 1.5.0, `antechamber connect` switches on only the rooms made from channels that list named, and shows the other names once as "from your old list, not connected". The shared key, channel keys, `ANTECHAMBER_CHANNEL` and a Cloudflare sign-in on its own are refused. Private facts' cited message IDs, including recorded aliases, are also hidden from the built-in chat and chat-notes adapters for rooms without private access. The filter covers chat windows and whole-conversation opens. A missing or unreadable configured notebook temporarily hides results from those adapters because their private citations cannot be checked. The same information can still appear in an uncited message or another store.
+Each fact carries its own `private` flag (private by default until switched to Public). Only a room whose private switch is on sees private facts (`antechamber room private <room> on`). The typed names in Scriptorium's **Allowed rooms** list (`allowed_channels`) grant nothing any more: when you upgrade from 1.5.0, running `antechamber connect claude-code` (or `codex`, `antigravity`) switches on only the rooms made from channels that list named, and shows the other names once as "from your old list, not connected". The shared key, channel keys, `ANTECHAMBER_CHANNEL` and a Cloudflare sign-in on its own are refused. Private facts' cited message IDs, including recorded aliases, are also hidden from the built-in chat and chat-notes adapters for rooms without private access. The filter covers chat windows and whole-conversation opens. A missing or unreadable configured notebook temporarily hides results from those adapters because their private citations cannot be checked. The same information can still appear in an uncited message or another store.
 
 For rooms registered with the engine, **Allowed rooms** controls access to private facts and their cited chat records. In rooms without private access, a search or recall may show a sealed marker. While the indexed and live content stays the same, identical asks agree until the room reaches its hourly limit. Every search or recall counts, including repeats and searches with no matches. The default is 10 per room in a rolling hour. Set `sealed_probes_per_hour` under `[rooms]` to change it. Past the limit, no marker appears. Every word of the question, including words that match nothing, changes which way the marker leans, so a fixed question cannot be reused to test one private guess after another; someone who rewords a question many times can still estimate an answer, which is what the hourly limit slows down.
 

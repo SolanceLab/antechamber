@@ -97,6 +97,8 @@ def route_recall(h, qs):
         code, obj = HOOKS["on_error"][0](q, e) if HOOKS["on_error"] else (500, {"error": str(e)[:200]})
         return h._send(code, obj)
 
+_SERVING=False
+_STOP_REFRESHER=[None]
 REFRESH_ERRORS=set()   # names of public shelves whose latest refresh errored
 REFRESHED=set()   # names of public shelves whose index has refreshed without error at least once
 
@@ -137,8 +139,27 @@ def route_health(h, qs):
         d.update(hook())
     return h._send(200,d)
 
+def route_reload_stores(h):
+    """POST /antechamber/stores/reload: local owner-only reload of engine.toml and public store indexes."""
+    if remote_access.is_remote_request(h):
+        return h._send(404, {"error": "not found"})
+    cred = rooms._bearer(h)
+    try:
+        ok = isinstance(cred, str) and bool(cred) and rooms.default().is_owner(cred)
+    except (OSError, ValueError):
+        ok = False
+    if not ok:
+        return h._send(403, {"error": "owner credential required"})
+    try:
+        shelves = reload_stores()
+    except Exception as e:
+        return h._send(500, {"error": str(e)[:200]})
+    return h._send(200, {"ok": True, "shelves": shelves})
+
+
 add_get("/antechamber/recall", route_recall)
 add_get("/health", route_health)
+add_post("/antechamber/stores/reload", route_reload_stores)
 rooms.register(sys.modules[__name__])   # owner-only room management (local requests only)
 
 # "Local" is decided by the socket's peer address AND the absence of any forwarding or tunnel header: a request from
@@ -307,11 +328,36 @@ load_extensions()
 def start_refresher(minutes=None):
     """Refresh the public adapters' local indexes now and every [index] refresh_minutes (default 15) in a
     background thread, never inside a recall. /health reports ok only after each public index has refreshed once. Returns stop(), or None when no public adapter is installed."""
+    if callable(_STOP_REFRESHER[0]):
+        _STOP_REFRESHER[0]()
+    _STOP_REFRESHER[0] = None
     shelves = list(antechamber_recall.PUBLIC_SHELVES)
     if not shelves:
         return None
     import adapters
-    return adapters.start_refresher(shelves, C.INDEX_REFRESH_MINUTES if minutes is None else minutes, on_round=_note_round)
+    _STOP_REFRESHER[0] = adapters.start_refresher(shelves, C.INDEX_REFRESH_MINUTES if minutes is None else minutes, on_round=_note_round)
+    return _STOP_REFRESHER[0]
+
+
+def reload_stores(refresh=True):
+    """Reload settings from config.PATH, swap in the configured public shelves, refresh their indexes once,
+    and restart the background refresher when serving."""
+    was_running = callable(_STOP_REFRESHER[0])
+    if was_running:
+        _STOP_REFRESHER[0]()
+    _STOP_REFRESHER[0] = None
+    try:
+        C.reload()
+        antechamber_recall.load_configured()
+        REFRESHED.clear()
+        REFRESH_ERRORS.clear()
+        if refresh and antechamber_recall.PUBLIC_SHELVES:
+            import adapters
+            _note_round(adapters.refresh_all(antechamber_recall.PUBLIC_SHELVES))
+    finally:
+        if was_running or _SERVING:
+            start_refresher()
+    return sorted(antechamber_recall.SHELVES)
 
 
 def make_server(port=None):
@@ -319,6 +365,7 @@ def make_server(port=None):
 
 
 if __name__=="__main__":
+    _SERVING = True
     print(f"local recall service on 127.0.0.1:{C.SERVICE_PORT} (config {C.PATH if C.LOADED else 'MISSING'})",flush=True)
     start_refresher()
     make_server().serve_forever()

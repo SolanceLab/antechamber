@@ -6,8 +6,13 @@
     antechamber disconnect <app> [--plugin NAME]
     antechamber uninstall [--delete-notes [--yes]]
     antechamber engine code [app]
+    antechamber engine status
     antechamber room private <room> on|off
     antechamber rooms
+    antechamber store look <path>...
+    antechamber store add <kind> <path> [--name N] [--format F]
+    antechamber store list
+    antechamber store remove <id>
 
 A setup is one app config folder: CLAUDE_CONFIG_DIR for Claude Code, CODEX_HOME for Codex, or the app's default
 folder when the variable is unset. connect reads it from the environment; each setup is its own room with its own key,
@@ -1584,6 +1589,219 @@ class Setup:
         self.say("The new room can't see your private facts until you switch it on.")
         return 0
 
+    def engine_status(self):
+        """Show whether the engine is running, its port and its indexing state."""
+        state = self._state()
+        if state.get("role") == "joined":
+            url = (state.get("engine") or "").rstrip("/")
+            health = self.answers(url) if url else None
+            if health is None:
+                self.say(f"Joined engine at {url or '(unknown)'} is not answering (indexing: unknown).")
+                return 1
+            if health.get("ok") is True:
+                self.say(f"Joined engine at {url} is running (ready, indexing: done).")
+                return 0
+            if health.get("indexing") is True:
+                self.say(f"Joined engine at {url} is running (indexing: in progress).")
+                return 0
+            self.say(f"Joined engine at {url} is running (not ready, indexing: idle).")
+            return 1
+        port = int(state.get("port") or DEFAULT_PORT)
+        url = self.local_url(state)
+        installed = bool(self.service and self.service.installed())
+        health = self.answers(url)
+        if health is None:
+            if not self._engine_here(state):
+                self.say(f"Engine is not set up on this computer (default port {port}, indexing: not started). "
+                         f"Run {run_command(['connect', 'claude-code'])} (or codex, antigravity) to start it.")
+            else:
+                svc_note = f"{self.service.name} installed" if installed else "no background service installed"
+                self.say(f"Engine is not running on port {port} ({svc_note}, indexing: stopped). "
+                         f"Run {run_command(['connect', 'claude-code'])} (or codex, antigravity) to restart it.")
+            return 1
+        if health.get("ok") is True:
+            self.say(f"Engine is running on port {port} (ready, indexing: done).")
+            ok = True
+        elif health.get("indexing") is True:
+            self.say(f"Engine is running on port {port} (indexing: in progress).")
+            ok = True
+        else:
+            self.say(f"Engine is running on port {port} (not ready, indexing: idle).")
+            ok = False
+        if health.get("config"):
+            self.say(f"Settings: {health['config']}")
+        return 0 if ok else 1
+
+    # ---- owner store commands
+    def _need_owner(self):
+        """Verify this computer holds the valid local owner credential matching rooms.json."""
+        owner = self.keys.get("owner")
+        if not owner or not os.path.exists(self.paths.rooms):
+            raise Stop("This computer doesn't hold the engine's owner credential. Run this on the computer where "
+                       "the engine was first set up.", 4)
+        reg = rooms.Registry(self.paths.rooms)
+        try:
+            ok = reg.is_owner(owner)
+        except (OSError, ValueError) as e:
+            raise Stop(f"Could not read the engine's room registry: {e}. Nothing was changed.", 5) from None
+        if not ok:
+            raise Stop("The engine refused this computer's owner credential.", 4)
+        return owner
+
+    def _read_settings_text(self):
+        if not os.path.exists(self.paths.settings):
+            raise Stop(f"The engine's settings file is missing ({self.paths.settings}). "
+                       f"Run {run_command(['connect', 'claude-code'])} first.", 4)
+        try:
+            with open(self.paths.settings, encoding="utf-8") as f:
+                text = f.read()
+            tomllib.loads(text)
+        except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as e:
+            raise Stop(f"Could not read {self.paths.settings} ({e}). Fix it first; nothing was changed.", 2) from None
+        return text
+
+    def _write_settings_text(self, text):
+        try:
+            mode = stat.S_IMODE(os.stat(self.paths.settings).st_mode)
+        except OSError:
+            mode = 0o600
+        tmp = f"{self.paths.settings}.{os.getpid()}.tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(text)
+            os.chmod(tmp, mode)
+            os.replace(tmp, self.paths.settings)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+            raise
+
+    def _reload_or_restart(self, owner, state, has_stores=True):
+        """Reload the running local engine after editing engine.toml, or restart the installed service if reload
+        is unavailable or the engine isn't answering."""
+        url = self.local_url(state)
+        status, body = self.http.post(url + "/antechamber/stores/reload", {}, timeout=120,
+                                      headers={"Authorization": f"Bearer {owner}"})
+        if status == 200 and isinstance(body, dict) and body.get("ok"):
+            return "reloaded"
+        if status == 403:
+            raise Stop("The engine refused this computer's owner credential.", 4)
+        if status == 500:
+            why = (body or {}).get("error") if isinstance(body, dict) else "reload failed"
+            raise Stop(f"Settings were updated in {self.paths.settings}, but the engine could not load them: {why}", 5)
+        if self.service and self.service.installed():
+            if self._service_stale():
+                self.service.install(*self._program())
+            else:
+                self.service.restart()
+            if has_stores:
+                self.wait_for_health(url)
+            return "restarted"
+        return "saved"
+
+    def store_look(self, paths):
+        """As the owner (read-only): inspect folders or files to see what store kind each looks like."""
+        import setup_stores
+        import stores as stores_mod
+
+        self._need_owner()
+        if not paths:
+            raise Stop("Give at least one folder or file path to inspect.", 2)
+        if len(paths) > setup_stores.MAX_PATHS:
+            raise Stop(f"Too many paths ({len(paths)}); give at most {setup_stores.MAX_PATHS} at once.", 2)
+        for raw in paths:
+            expanded = stores_mod.expand_path(raw, self.paths.home)
+            info = setup_stores._look(expanded or raw, home=self.paths.home)
+            for line in stores_mod.format_look(info):
+                self.say(line)
+        return 0
+
+    def store_add(self, kind, path, name=None, fmt=None):
+        """As the owner: validate a store through setup_stores' path policy, write it into engine.toml, and reload
+        or restart the engine so it is searchable right away."""
+        import setup_stores
+        import stores as stores_mod
+
+        owner = self._need_owner()
+        if fmt and kind != "chats":
+            raise Stop("--format is only used with kind chats. Nothing was changed.", 2)
+        with self._locked():
+            raw_text = self._read_settings_text()
+            expanded = stores_mod.expand_path(path, self.paths.home)
+            checked, err = setup_stores._check(
+                [{"kind": kind, "path": expanded, "name": (name or "").strip(), "format": fmt or "claude"}],
+                home=self.paths.home,
+            )
+            if err:
+                clean_err = err[len("store 1: "):] if err.startswith("store 1: ") else err
+                raise Stop(f"{clean_err}. Nothing was changed.", 2)
+            store = checked[0]
+            vault_note = ""
+            if store["kind"] == "vault":
+                resolved, vault_note = setup_stores._vaults_or_notes([store], config_dir=self.paths.config_dir)
+                store = resolved[0]
+            store["name"] = (name or "").strip()
+            try:
+                new_text, added, dup = stores_mod.add_store_to_toml(raw_text, self.paths.config_dir, store)
+            except ValueError as e:
+                raise Stop(f"Could not add that store: {e}. Nothing was changed.", 2) from None
+            if dup is not None:
+                self.say(f"Already configured as {dup['id']} ({dup['kind']} at {dup['location']}).")
+                return 0
+            self._write_settings_text(new_text)
+            outcome = self._reload_or_restart(owner, self._state(), has_stores=True)
+        self.say(f"Added {added['id']} ({added['kind']} at {added['path']}).")
+        if vault_note:
+            self.say(vault_note.strip())
+        if outcome == "reloaded":
+            self.say("Reloaded the engine; this store is searchable now.")
+        elif outcome == "restarted":
+            self.say("Restarted the engine; this store is searchable now.")
+        else:
+            self.say(f"Saved to {self.paths.settings}. Start the engine with "
+                     f"{run_command(['connect', 'claude-code'])} to search it.")
+        return 0
+
+    def store_list(self):
+        """As the owner: list every store configured in engine.toml."""
+        import stores as stores_mod
+
+        self._need_owner()
+        raw_text = self._read_settings_text()
+        items = stores_mod.list_stores(tomllib.loads(raw_text), self.paths.config_dir)
+        if not items:
+            self.say("No stores are configured.")
+            self.say(f"Look at a folder first: {run_command('store look <path>')}")
+            return 0
+        for line in stores_mod.format_list(items):
+            self.say(line)
+        return 0
+
+    def store_remove(self, store_id):
+        """As the owner: remove a store from engine.toml by id and reload or restart the engine."""
+        import stores as stores_mod
+
+        owner = self._need_owner()
+        with self._locked():
+            raw_text = self._read_settings_text()
+            new_text, status = stores_mod.remove_store_from_toml(raw_text, self.paths.config_dir, store_id)
+            if status == "missing":
+                raise Stop(f"No store has id {store_id!r}. Run {run_command(['store', 'list'])} to see your stores. "
+                           "Nothing was changed.", 2)
+            if status == "custom":
+                raise Stop(f"Store {store_id!r} is written in a custom format in {self.paths.settings}; remove it by "
+                           "hand. Nothing was changed.", 2)
+            self._write_settings_text(new_text)
+            has_stores = bool(stores_mod.list_stores(tomllib.loads(new_text), self.paths.config_dir))
+            outcome = self._reload_or_restart(owner, self._state(), has_stores=has_stores)
+        self.say(f"Removed store {store_id} from {self.paths.settings}. Your files on disk were not touched.")
+        if outcome == "reloaded":
+            self.say("Reloaded the engine.")
+        elif outcome == "restarted":
+            self.say("Restarted the engine.")
+        return 0
+
     def room_private(self, ref, on):
         """As the owner: switch one room's private access (by its id or its exact name)."""
         owner = self.keys.get("owner")
@@ -1925,12 +2143,32 @@ def parser():
     jb.add_argument("folder", help="path to the journal folder inside pen/ (for example ~/notes/pen/wren)")
     jb.add_argument("agent", help="the agent's id or owner-origin name")
     jb.add_argument("--key-file", metavar="PATH", help="the key file, when keys are kept in a file")
+    st = sub.add_parser("store", help="owner tasks for your searchable stores")
+    ssub = st.add_subparsers(dest="scmd", required=True)
+    sl = ssub.add_parser("look", help="inspect folders or files (read-only) to see what store kind they are")
+    sl.add_argument("paths", nargs="+", metavar="PATH", help="folder or file paths to inspect")
+    sl.add_argument("--key-file", metavar="PATH", help="the key file, when keys are kept in a file")
+    sa = ssub.add_parser("add", help="add a store to engine.toml and reload the engine")
+    sa.add_argument("kind", choices=("notes", "chats", "chatnotes", "memories", "vault"),
+                    help="store kind: notes, chats, chatnotes (alias memories), or vault")
+    sa.add_argument("path", help="path to the folder (or chat export file)")
+    sa.add_argument("--name", help="short display name shown in search results")
+    sa.add_argument("--format", choices=("claude", "chatgpt"),
+                    help="chat export format (for kind chats; default claude)")
+    sa.add_argument("--key-file", metavar="PATH", help="the key file, when keys are kept in a file")
+    sli = ssub.add_parser("list", help="list the stores configured in engine.toml")
+    sli.add_argument("--key-file", metavar="PATH", help="the key file, when keys are kept in a file")
+    sr = ssub.add_parser("remove", help="remove a store from engine.toml by id and reload the engine")
+    sr.add_argument("id", help="the store id (see `antechamber store list`)")
+    sr.add_argument("--key-file", metavar="PATH", help="the key file, when keys are kept in a file")
     e = sub.add_parser("engine", help="engine tasks")
     esub = e.add_subparsers(dest="ecmd", required=True)
     code = esub.add_parser("code", help="print a one-time join code for another computer")
     code.add_argument("app", nargs="?", default="claude-code")
     code.add_argument("--agents", action="append", default=[], metavar="IDS_OR_NAMES",
                       help="existing agents (comma-separated ids or names) the joining app carries")
+    est = esub.add_parser("status", help="show whether the engine is running, its port and indexing state")
+    est.add_argument("--key-file", metavar="PATH", help="the key file, when keys are kept in a file")
     return p
 
 
@@ -1955,6 +2193,16 @@ def main(argv=None, **deps):
             return s.open_rooms()
         if args.cmd == "journal":
             return s.bind_journal(args.folder, args.agent)
+        if args.cmd == "store":
+            if args.scmd == "look":
+                return s.store_look(args.paths)
+            if args.scmd == "add":
+                return s.store_add(args.kind, args.path, name=args.name, fmt=args.format)
+            if args.scmd == "list":
+                return s.store_list()
+            return s.store_remove(args.id)
+        if args.ecmd == "status":
+            return s.engine_status()
         return s.engine_code(args.app, agents=args.agents)
     except Stop as e:
         (deps.get("say") or print)(str(e))

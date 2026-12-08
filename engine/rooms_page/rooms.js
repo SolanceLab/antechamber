@@ -89,6 +89,16 @@
     return el ? (el.getAttribute("content") || "").trim() : "";
   }
 
+  function getConnectCommand() {
+    const el = document.querySelector('meta[name="antechamber-connect-command"]');
+    return el ? (el.getAttribute("content") || "").trim() : "";
+  }
+
+  function getStatusCommand() {
+    const el = document.querySelector('meta[name="antechamber-status-command"]');
+    return el ? (el.getAttribute("content") || "").trim() : "";
+  }
+
   function signedOutText(lead, tail) {
     const cmd = getRoomsCommand();
     return cmd ? `${lead} Run ${cmd} on this computer ${tail}` : `${lead} Open Rooms again from this computer's terminal.`;
@@ -497,11 +507,15 @@
   function renderApps() {
     const el = document.getElementById("panel-apps");
     if (!el) return;
+    const connectCmd = getConnectCommand();
+    const connectHint = connectCmd
+      ? `Install the plugin in Claude Code, Codex or Antigravity, then connect it once in a terminal with <code class="code-inline">${esc(connectCmd)}</code> (or codex, antigravity).`
+      : "Install the plugin in Claude Code, Codex or Antigravity, then run connect once in a terminal.";
     const roomsMarkup = st.rooms.length
       ? st.rooms.map(renderRoomCard).join("")
       : `<section class="panel">
           <p class="strong-text">No rooms are connected.</p>
-          <p class="meta">A room is an app that can reach your notes. Install the plugin in Claude Code, Codex or Antigravity and it connects itself. To add an app on another computer, make a code below.</p>
+          <p class="meta">A room is an app that can reach your notes. ${connectHint} To add an app on another computer, make a code below.</p>
         </section>`;
     el.innerHTML = `
       <div class="view-stack">
@@ -649,9 +663,13 @@
     }
 
     if (st.engineDown) {
+      const statusCmd = getStatusCommand();
+      const statusLine = statusCmd
+        ? `<code class="code-inline">${esc(statusCmd)}</code>`
+        : '<code class="code-inline">antechamber engine status</code>';
       panel.hidden = false;
       panel.innerHTML = `<section class="panel">
-        <p role="alert" class="meta">Your engine is not answering, so rooms can't be shown or changed. On the computer that runs it, run <code class="code-inline">engine status</code> to see why.</p>
+        <p role="alert" class="meta">Your engine is not answering, so rooms can't be shown or changed. On the computer that runs it, run ${statusLine} to see why.</p>
         <button type="button" class="btn btn-flush" data-retry>Try again</button>
       </section>`;
       Object.values(panels).forEach((p) => {

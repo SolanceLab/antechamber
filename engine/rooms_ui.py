@@ -28,6 +28,7 @@ import rooms
 
 CSRF_HEADER = "X-Antechamber-CSRF"
 MAX_ENTRIES = 64
+_CONNECT_CMD_META = '<meta name="antechamber-connect-command" content="">'
 SESSION_PREFIX = "ak_psess_"
 TOKEN_PREFIX = "ak_ptok_"
 PAGE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "rooms_page")
@@ -38,6 +39,7 @@ CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'se
 COOKIE_NAME = "antechamber_rooms"
 _CSRF_META = '<meta name="antechamber-csrf" content="">'
 TOKEN_TTL = 5 * 60            # 5 minutes, single use
+_STATUS_CMD_META = '<meta name="antechamber-status-command" content="">'
 
 
 def _hash(secret):
@@ -227,6 +229,10 @@ def _serve_html(h, qs):
         raw = raw.replace(_CSRF_META, f'<meta name="antechamber-csrf" content="{csrf}">', 1)
     rooms_cmd = _html.escape(run_command(["rooms"]), quote=True)
     raw = raw.replace(_ROOMS_CMD_META, f'<meta name="antechamber-rooms-command" content="{rooms_cmd}">', 1)
+    connect_cmd = _html.escape(run_command(["connect", "claude-code"]), quote=True)
+    raw = raw.replace(_CONNECT_CMD_META, f'<meta name="antechamber-connect-command" content="{connect_cmd}">', 1)
+    status_cmd = _html.escape(run_command(["engine", "status"]), quote=True)
+    raw = raw.replace(_STATUS_CMD_META, f'<meta name="antechamber-status-command" content="{status_cmd}">', 1)
     headers = (
         ("Cache-Control", "no-store"),
         ("X-Content-Type-Options", "nosniff"),

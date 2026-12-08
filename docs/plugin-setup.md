@@ -2,11 +2,62 @@
 
 [← back to the README](../README.md)
 
-Then ask anything. The first time, the assistant asks where you keep notes and whether you have Claude or ChatGPT chat exports, looks at what is there, and sets Antechamber up for you (it offers an Obsidian vault or a chat notes folder only if you have one): no service to start, no key, no settings file to write. Your folders stay on your computer. Setup works once: after that the assistant cannot change which folders are searched, and later changes are made by editing the plugin's settings file (`~/.config/antechamber/plugin.toml`). The plugin keeps its own file, so it never picks up or overwrites a service settings file (`config.toml`) on its own (only an `ANTECHAMBER_CONFIG` you set yourself points it elsewhere), and service-only settings (`[shelves] adapters`, `[service] extensions`) are ignored in the plugin. Only folders inside your home folder are accepted, never the home folder itself or private ones such as `.ssh` or `.config`.
+Every app plugin (Claude Code, Codex, Antigravity) connects to **one shared Antechamber engine** on your computer. The first app you connect starts that engine in the background and writes `~/.config/antechamber/engine.toml`. Later apps reuse the same engine and mint only their own key in your OS keychain.
 
-For a folder of chat notes from [Scriptorium](https://github.com/SolanceLab/scriptorium), setup accepts `chatnotes` and its legacy alias `memories`.
+## 1. Connect your app
 
-The code map is an advanced add-on, configured manually (see [Settings](settings.md)). This is for assistants that run on your own computer. claude.ai cannot run local programs: use the [remote door](run-it-yourself.md#use-it-from-claudeai-or-chatgpt-remote-door).
+After installing the plugin, connect it once in a terminal:
+
+```
+uvx --from git+https://github.com/SolanceLab/antechamber@v1.5.0 antechamber connect claude-code
+```
+
+Use `codex` or `antigravity` in place of `claude-code` for those apps. On the first connect on a computer, Antechamber checks Ollama for an embedding model (or starts words-only), creates your owner credential and this app's room key in your keychain, and starts the background service (launchd on macOS, systemd user service on Linux).
+
+To check whether the engine is running, its port, and its indexing state:
+
+```
+uvx --from git+https://github.com/SolanceLab/antechamber@v1.5.0 antechamber engine status
+```
+
+To manage connected rooms, agents, shelf siloing, and private access in your browser:
+
+```
+uvx --from git+https://github.com/SolanceLab/antechamber@v1.5.0 antechamber rooms
+```
+
+## 2. Add your own folders
+
+Stores are managed by you from a terminal using owner commands (your assistant never edits `engine.toml`). Your folders stay on your computer.
+
+First, inspect the paths you want to search (read-only — it identifies notes folders, Obsidian vaults, Scriptorium chat notes, and Claude or ChatGPT exports, and prints the exact command to add each one):
+
+```
+uvx --from git+https://github.com/SolanceLab/antechamber@v1.5.0 antechamber store look ~/notes ~/exports/claude
+```
+
+Then add each store. `store add` validates the path, writes the table into `~/.config/antechamber/engine.toml`, and reloads the engine right away so the store is searchable with no extra step:
+
+```
+uvx --from git+https://github.com/SolanceLab/antechamber@v1.5.0 antechamber store add notes ~/notes --name "My notes"
+uvx --from git+https://github.com/SolanceLab/antechamber@v1.5.0 antechamber store add chats ~/exports/claude --format claude
+uvx --from git+https://github.com/SolanceLab/antechamber@v1.5.0 antechamber store add chats ~/exports/chatgpt --format chatgpt
+uvx --from git+https://github.com/SolanceLab/antechamber@v1.5.0 antechamber store add vault ~/Documents/Vault
+uvx --from git+https://github.com/SolanceLab/antechamber@v1.5.0 antechamber store add chatnotes ~/chatnotes
+```
+
+For a folder of chat notes from [Scriptorium](https://github.com/SolanceLab/scriptorium), `store add` accepts `chatnotes` and its legacy alias `memories`.
+
+List or remove configured stores at any time (removing a store only updates `engine.toml`; your files on disk are never touched):
+
+```
+uvx --from git+https://github.com/SolanceLab/antechamber@v1.5.0 antechamber store list
+uvx --from git+https://github.com/SolanceLab/antechamber@v1.5.0 antechamber store remove <id>
+```
+
+Only folders inside your home folder are accepted — never the home folder itself or private folders such as `.ssh`, `.gnupg`, `.aws`, `.config`, or `Library/Keychains`.
+
+Advanced stores (`codemap`, `workmap`, `service`, `pgvector`) can be added directly to `~/.config/antechamber/engine.toml` (see [Settings](settings.md)). This setup is for assistants running on your own computer; remote access from claude.ai or ChatGPT is covered in [More ways to run it](run-it-yourself.md).
 
 ## Trying a version before it is released
 

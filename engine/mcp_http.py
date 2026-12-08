@@ -73,11 +73,21 @@ def _retired_message():
     return f"a room key is required: run {run_command(['connect'])} (the shared key and channel keys were retired)"
 
 
+def _no_stores_message():
+    return (f"Antechamber has no stores yet. Ask where the user keeps notes or chat exports, then have them run "
+            f"{run_command('store look <path>')} and {run_command('store add notes <path>')} "
+            "(or chats, chatnotes, vault) in a terminal.")
+
+
 def format_winners(out):
     """Winners as numbered plain text: date, source, title/section, then the text or the conversation lines."""
     ws = out.get("winners") or []
     if not ws:
-        return out["sealed"] if out.get("sealed") else f'No matches for: {out.get("query", "")}'
+        if out.get("sealed"):
+            return out["sealed"]
+        if isinstance(out.get("shelves"), dict) and not out["shelves"] and not out.get("failed"):
+            return _no_stores_message()
+        return f'No matches for: {out.get("query", "")}'
     parts = []
     for i, w in enumerate(ws, 1):
         head = " · ".join(x for x in (w.get("date"), w.get("source"), w.get("title"), w.get("section")) if x)

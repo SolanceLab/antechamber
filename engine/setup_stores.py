@@ -75,14 +75,16 @@ SENSITIVE_LIBRARY = ("Keychains", "Cookies", "Application Support", "Preferences
 SENSITIVE_FILES = (".netrc", "_netrc", ".pgpass", ".npmrc", ".git-credentials")
 
 
-def home_root():
+def home_root(home=None):
     env = os.environ.get("ANTECHAMBER_HOME_ROOT") or ""
-    return os.path.realpath(env if os.path.isabs(env) else os.path.expanduser("~"))
+    if os.path.isabs(env):
+        return os.path.realpath(env)
+    return os.path.realpath(home if home else os.path.expanduser("~"))
 
 
-def path_refusal(path):
+def path_refusal(path, home=None):
     """-> None when the path is allowed, else a short plain reason naming the rule. Reads no file contents."""
-    root = home_root()
+    root = home_root(home)
     real = os.path.realpath(path)
     if real == root:
         return "not allowed: the home folder itself is too broad; name a folder inside it"
@@ -116,7 +118,7 @@ def _toml(s):
     return json.dumps(s, ensure_ascii=False)       # a JSON string is a valid TOML basic string
 
 
-def _check(stores):
+def _check(stores, home=None):
     """-> (clean stores, error text or None)."""
     if not isinstance(stores, list) or not stores:
         return None, "stores must be a non-empty list"
@@ -130,7 +132,7 @@ def _check(stores):
         path = os.path.expanduser(raw)
         if not raw or not os.path.isabs(path):
             return None, f"store {i}: path must be absolute (got {raw!r})"
-        why = path_refusal(path)
+        why = path_refusal(path, home=home)
         if why:
             return None, f"store {i}: {why}"
         path = os.path.realpath(path)
@@ -171,9 +173,9 @@ def _download(url):
         return r.read(VAULT_MAP_MAX_BYTES + 1)
 
 
-def fetch_vault_map():
+def fetch_vault_map(config_dir=None):
     """Put the pinned vault-map.py beside the settings file; -> (path, None) or (None, why). Nothing is run here."""
-    dest = os.path.join(os.path.dirname(C.PATH), f"vault-map-{VAULT_MAP_VERSION}.py")
+    dest = os.path.join(config_dir or os.path.dirname(C.PATH), f"vault-map-{VAULT_MAP_VERSION}.py")
     try:
         if os.path.isfile(dest):
             with open(dest, "rb") as f:
@@ -193,12 +195,12 @@ def fetch_vault_map():
         return None, f"vault-map could not be downloaded ({type(e).__name__})"
 
 
-def _vaults_or_notes(stores):
+def _vaults_or_notes(stores, config_dir=None):
     """Vault stores need vault-map. When it cannot be fetched and verified, they become plain notes stores.
     -> (stores, note for the answer)."""
     if not any(s["kind"] == "vault" for s in stores):
         return stores, ""
-    path, why = fetch_vault_map()
+    path, why = fetch_vault_map(config_dir=config_dir)
     for s in stores:
         if s["kind"] == "vault":
             if path:
@@ -327,12 +329,12 @@ def _is_memory_file(path):
     return isinstance(d, dict) and isinstance(d.get("memories"), list) and "conversation_id" in d
 
 
-def _look(path):
+def _look(path, home=None):
     """What one path looks like -> {path, looks_like, ...counts}. No writes, no symlinks followed."""
     p = os.path.expanduser(str(path).strip())
     if not p or not os.path.isabs(p):
         return {"path": str(path), "looks_like": "unknown", "note": "not an absolute path"}
-    why = path_refusal(p)
+    why = path_refusal(p, home=home)
     if why:
         return {"path": p, "looks_like": "not allowed", "note": why}
     try:
