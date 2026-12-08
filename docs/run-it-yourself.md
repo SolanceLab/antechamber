@@ -15,7 +15,7 @@ mkdir -p ~/.config/antechamber
 cp antechamber.example.toml ~/.config/antechamber/config.toml
 ```
 
-2. Edit the settings (point `[[adapters.notes]]` at your notes, set `[mcp] key`), check them, and start the service:
+2. Edit the settings (point `[[adapters.notes]]` at your notes), check them, and start the service:
 
 ```
 python3 engine/antechamber_recall.py --check
@@ -26,12 +26,13 @@ python3 engine/recall_service.py
 
 ### Connect other assistants
 
-The HTTP service answers any MCP client running on the same computer, with the key.
+The HTTP service answers MCP clients on the same computer that hold a room key. The shared key and channel keys are retired. Run `antechamber connect claude-code` (or `codex`) once; it makes that app's room key, keeps it in your keychain, and the plugin sends it for you.
 
-- **Codex:** `codex mcp add antechamber --url http://127.0.0.1:8790/mcp --bearer-token-env-var ANTECHAMBER_MCP_KEY` (keep the key in that environment variable).
-- **Any other MCP client:** an HTTP MCP server at `http://127.0.0.1:8790/mcp`, with the header `Authorization: Bearer <your key>`.
+- **Any other MCP client:** run `antechamber connect "<a name for it>"`. Its key is kept in your keychain under the name connect prints. The client sends it as `Authorization: Bearer <room key>` to `http://127.0.0.1:8790/mcp`.
 
 ### Use it from claude.ai or ChatGPT (remote door)
+
+**Paused in this version.** The door now needs a room key as well as the sign-in, and a Cloudflare sign-in on its own is refused. claude.ai and ChatGPT cannot send a room key through these steps yet; a way to connect them comes with the tunnel setup in a later version. The steps below are kept for reference.
 
 Cloud apps cannot reach your computer, so Antechamber can open one door to the internet, locked by a sign-in. It stays closed until you set it up. You need a domain on Cloudflare (a free plan works) and `cloudflared` installed.
 
@@ -59,7 +60,7 @@ Cloud apps cannot reach your computer, so Antechamber can open one door to the i
    access_aud = "<the application's AUD tag>"
    ```
 
-   On that host Antechamber answers only `POST /mcp`, and only with a valid Cloudflare sign-in pass, whose signature it checks itself. Everything else stays local, and local use still needs your key.
+   On that host Antechamber answers only `POST /mcp`, and only with a valid Cloudflare sign-in pass (whose signature it checks itself) and a room key. Everything else stays local, and local use still needs a room key.
 4. **Connect the app.**
    - **claude.ai:** Settings, Connectors, Add custom connector, address `https://antechamber.example.com/mcp`. Leave the OAuth fields empty; it detects the sign-in.
    - **ChatGPT desktop:** Plugins, Add, Add MCP server, type Streamable HTTP, the same address, no token or headers.

@@ -7,7 +7,7 @@ GET /health                              ok (settings loaded, adapters installed
 Everything else comes from extensions named in the settings file ([service] extensions = ["module:fn"]); each
 is called with this module at startup and adds routes (add_get, add_post, add_verb) and hooks (add_hook).
 Public adapters' indexes refresh in the background (start_refresher), never inside a recall."""
-import json, sys, urllib.parse
+import ipaddress, json, sys, urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import config as C   # machine settings (~/.config/antechamber/config.toml), never in code
 import antechamber_recall
@@ -63,7 +63,9 @@ def route_recall(h, qs):
         # Auto-recall (the plugin's hook): a valid room key with a missing, unknown, revoked, other-room or
         # ambiguous badge reads shared shelves only, answered like any recall, so nothing hints at what was withheld.
         room, refused = room_auth(auth, badge, lenient=True)
-    if refused:      # a failed room key or badge never falls back to the legacy (shared) recall, nor to a hook's answer
+    if refused or (auth and room is None):
+        # a failed room key or badge, or any other credential (the retired shared key and channel keys): refused,
+        # never read as a keyless recall nor answered by a hook
         return h._send(401, {"error": "unauthorized"})
     if room is None and C.get("service", "require_room_key", False) is True:
         return h._send(401, {"error": "a room key is required"})     # set by antechamber connect: no keyless recall
@@ -75,11 +77,7 @@ def route_recall(h, qs):
     try:
         if room is not None:
             out = antechamber_recall.recall(q, n=n, windows=False, room=room)
-        elif auth:
-            from mcp_http import channel_for_bearer, channel_keys
-            channel = channel_for_bearer(auth, channel_keys())
-            out = antechamber_recall.recall(q, n=n, windows=False, channel=channel)
-        else:
+        else:      # keyless, on a service without require_room_key: shared shelves, no private item
             out = antechamber_recall.recall(q, n=n, windows=False)
         # v2.2 DATES: the resolved dates ride inside the line text, so every renderer shows them with no
         # change of its own: "...yesterday...  (yesterday = Sunday 7 May 2023)"
@@ -128,15 +126,34 @@ add_get("/antechamber/recall", route_recall)
 add_get("/health", route_health)
 rooms.register(sys.modules[__name__])   # owner-only room management (local requests only)
 
-# Requests must name a local host (and, from a browser, a local origin): a page on another site cannot reach this
-# service through DNS rebinding. Extra host names (e.g. a tunnel's) go in [service] allowed_hosts.
+# "Local" is decided by the socket's peer address alone: a request from another computer is never local, whatever
+# its Host header says (a tunnel can rewrite Host to localhost). A local peer must still name a local host (and, from
+# a browser, a local origin), so a page on another site cannot reach this service through DNS rebinding; the Host
+# check can only refuse, never make a request local. [service] allowed_hosts adds local names (for example a
+# hosts-file alias for 127.0.0.1). Remote callers get their own door (remote_access), never these names.
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "[::1]", "::1"}
+
+
+def loopback_peer(h):
+    """True when the request came from this computer (a loopback peer address). A handler with no peer address is
+    an in-process call (tests, the engine itself), never a network request."""
+    peer = getattr(h, "client_address", None)
+    if peer is None:
+        return True
+    try:
+        ip = ipaddress.ip_address(str(peer[0] if isinstance(peer, (tuple, list)) else peer).split("%", 1)[0])
+    except (ValueError, IndexError):
+        return False
+    mapped = getattr(ip, "ipv4_mapped", None)
+    return (mapped or ip).is_loopback
 
 
 def local_request(h):
     h.remote_identity = None                     # set only by remote_access.admit, for a verified Access request
-    if remote_access.is_remote(h):               # the one opt-in public host: /mcp only, with a valid Access JWT
+    if remote_access.is_remote(h):               # the one opt-in public host: /mcp only, Access JWT and a room key
         return remote_access.admit(h, urllib.parse.urlparse(getattr(h, "path", "") or "").path, getattr(h, "command", ""))
+    if not loopback_peer(h):                     # another computer: refused on every route, whatever Host says
+        return False
     allowed = LOCAL_HOSTS | {str(x).lower() for x in (C.get("service", "allowed_hosts", []) or [])}
     hdrs = getattr(h, "headers", None) or {}     # a real request always has headers; in-process callers may not
     host = (hdrs.get("Host") or "").strip().lower()

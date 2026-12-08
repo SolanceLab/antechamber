@@ -4,15 +4,9 @@
 
 [service]                      # the local recall service (listens on 127.0.0.1 only)
 port = 8790
-extensions = ["mcp_http:register"]   # mounts POST /mcp; local access needs a bearer key
+extensions = ["mcp_http:register"]   # mounts POST /mcp; every caller needs a room key from `antechamber connect`
 
-[mcp]
-key = ""                       # or leave empty and set ANTECHAMBER_MCP_KEY in the environment
-
-# Keys are environment-variable names. Values are the channel names saved in the notebook.
-# [mcp.channel_keys]
-# ANTECHAMBER_DESKTOP_KEY = "desktop"
-# ANTECHAMBER_GROUP_KEY = "group"
+# [mcp] key and [mcp.channel_keys] are retired: they are refused. `antechamber connect` moves them into rooms.
 
 [embedder]                     # optional; without it notes and chats are searched by words only
 backend = "ollama"             # or "openai" (any OpenAI-compatible /embeddings endpoint)

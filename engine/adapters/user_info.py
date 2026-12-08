@@ -150,9 +150,8 @@ class Visibility:
     The engine's one visibility check. `room` (a rooms.Caller) decides private access by its room id's switch, and
     the notebook's typed allowed_channels grant it nothing. A barred room's search can get a randomized sealed
     marker. A direct read treats a withheld ID exactly like a missing one.
-    TODO(one-engine plan, "How a badge is tied to an agent": "After the upgrade has moved every note, the old shared
-    key is retired, and the engine stops accepting it"): callers without a room (channel keys, the shared key, the
-    stdio channel) keep today's allowed_channels rule and today's reply until the upgrade step retires them.
+    A caller with no room (a keyless local recall on a self-run service) never sees private facts. `channel` is
+    accepted for older callers and grants nothing: typed channel names were retired with the channel keys.
 
     People shelves (`shelf.people = True`, any adapter) go through the same check. Each item's metadata says what it
     is: `identity: True` (name, nickname, pronouns, chat ids) is readable to every room; any other fact is shown to a
@@ -170,7 +169,6 @@ class Visibility:
         self.room = room
         self.shelves = tuple(shelves)
         self.people_shelves = []
-        legacy_allowed = False
         for shelf in self.shelves:
             if getattr(shelf, "people", False):
                 self.people_shelves.append(shelf)
@@ -181,12 +179,7 @@ class Visibility:
             self.hidden[shelf.name] = hidden = {}
             try:
                 doc = read_notebook(path)
-                if room is not None:
-                    private_allowed = bool(room.private)
-                else:
-                    allowed = {c.strip().casefold() for c in (doc.get("allowed_channels") or [])}
-                    private_allowed = bool(channel) and channel.strip().casefold() in allowed
-                    legacy_allowed = legacy_allowed or private_allowed
+                private_allowed = room is not None and bool(room.private)
                 if not private_allowed:
                     self.denied_ids.update(removed_private_ids(doc))
                 for private, item, ids in notebook_items(doc):
@@ -199,9 +192,8 @@ class Visibility:
                 visible.clear()
                 hidden.clear()
                 self.unreadable = True
-        # People facts: a room by its switch; a legacy caller by the typed allowed_channels (an unreadable notebook
-        # allows nothing).
-        self.people_allowed = bool(room.private) if room is not None else (legacy_allowed and not self.unreadable)
+        # People facts: a room by its switch; a caller with no room, never.
+        self.people_allowed = room is not None and bool(room.private)
         # The read rule (access.can_read) on top of every check above: shelf switches, session claims, grants and
         # journals, read from the registry now, so a change applies on this read.
         self.access = access.Access(room, access.Snapshot.load(access.registry_for(room)), self.people_allowed,

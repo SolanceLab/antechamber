@@ -207,13 +207,15 @@ class InstalledEntry(unittest.TestCase):
             if os.path.basename(root) == "_engine" and "mcp_stdio.py" in files:
                 script = os.path.join(root, "mcp_stdio.py")
         self.assertTrue(script, "installed engine not found")
-        env = {"PATH": os.environ.get("PATH", ""), "HOME": home, "TMPDIR": self.tmp}
+        self.run_exe(home, ["--where"])             # the key-file state, so no keychain is read
+        env = {"PATH": os.environ.get("PATH", ""), "HOME": home, "TMPDIR": self.tmp, "ANTECHAMBER_APP": "claude-code"}
         p = subprocess.run([os.path.join(os.path.dirname(self.exe), "python"), script], env=env,
                            cwd=tempfile.mkdtemp(dir=self.tmp), capture_output=True, text=True, timeout=60,
                            input="".join(json.dumps(m) + "\n" for m in [INIT, RECALL]))
         out = [json.loads(line) for line in p.stdout.splitlines() if line.strip()]
         self.assertIn("result", out[0], p.stderr)
-        self.assertIn("no stores yet", json.dumps(out[1]))
+        self.assertIn("antechamber connect claude-code", json.dumps(out[1]))     # the old entry starts no engine
+        self.assertNotIn("no stores yet", json.dumps(out[1]))
         self.assertNotIn("ModuleNotFoundError", p.stderr)
 
     def test_hook_command_is_installed_and_quiet(self):

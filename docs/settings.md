@@ -7,8 +7,8 @@ The service reads one settings file: `~/.config/antechamber/config.toml` (the pl
 | Section | What it sets |
 |---|---|
 | `[service]` | `port` (default 8790); `extensions = ["mcp_http:register"]` mounts the MCP endpoint |
-| `[mcp]` | `key`: legacy bearer key for POST /mcp, also read from `ANTECHAMBER_MCP_KEY` |
-| `[mcp.channel_keys]` | maps a server environment variable holding a bearer key to its channel name |
+| `[mcp]` | retired: the shared `key` (and `ANTECHAMBER_MCP_KEY`) is refused; every caller uses a room key from `antechamber connect` |
+| `[mcp.channel_keys]` | retired: channel keys are refused; `antechamber connect` turns each channel into a room (see [Updating](updating.md)) |
 | `[embedder]` | `backend` (`ollama` or `openai`), `url`, `model`, `dims`; `api_key_env` names an environment variable, never the key |
 | `[index]` | `dir` for the local search indexes; `refresh_minutes` (default 15) |
 | `[recall]` | `extra_seat_shelves`, `extra_seats` (default 3): reserved seats, below |
@@ -43,17 +43,7 @@ folder = "~/chatnotes"
 
 Recall ranks each fact and each non-empty starting-page section alongside the other shelves. Facts include the original quote, date, and source. The shelf uses a local word index, refreshed on the usual schedule. The notebook supplies current visibility on every request, including when it changes between refreshes.
 
-For legacy channel-based setups, give each HTTP channel its own bearer key. Put the keys in the server environment and map their variable names to the same channel names you use on Scriptorium's **You** page:
-
-```toml
-[mcp.channel_keys]
-ANTECHAMBER_DESKTOP_KEY = "desktop"
-ANTECHAMBER_GROUP_KEY = "group"
-```
-
-The client sends its assigned key in the `Authorization: Bearer` header. Keep channel keys distinct from one another and from the shared MCP key. The shared key and Cloudflare Access alone give no channel identity. For local stdio, set `ANTECHAMBER_CHANNEL` in the server's trusted launch environment to the assigned channel name. Tool arguments and channel-name headers have no effect on identity.
-
-Each fact carries its own `private` flag (private by default until switched to Public), and only rooms listed under **Allowed rooms** (`allowed_channels`, empty by default) on Scriptorium's **You** page see private facts. Any unlisted room, or a caller without a verified channel, sees only public facts and starting-page sections. Private facts' cited message IDs, including recorded aliases, are also hidden from the built-in chat and chat-notes adapters for unlisted rooms. The filter covers chat windows and whole-conversation opens. A missing or unreadable configured notebook temporarily hides results from those adapters because their private citations cannot be checked. The same information can still appear in an uncited message or another store.
+Each fact carries its own `private` flag (private by default until switched to Public). Only a room whose private switch is on sees private facts (`antechamber room private <room> on`). The typed names in Scriptorium's **Allowed rooms** list (`allowed_channels`) grant nothing any more: when you upgrade from 1.5.0, `antechamber connect` switches on only the rooms made from channels that list named, and shows the other names once as "from your old list, not connected". The shared key, channel keys, `ANTECHAMBER_CHANNEL` and a Cloudflare sign-in on its own are refused. Private facts' cited message IDs, including recorded aliases, are also hidden from the built-in chat and chat-notes adapters for rooms without private access. The filter covers chat windows and whole-conversation opens. A missing or unreadable configured notebook temporarily hides results from those adapters because their private citations cannot be checked. The same information can still appear in an uncited message or another store.
 
 For rooms registered with the engine, **Allowed rooms** controls access to private facts and their cited chat records. In rooms without private access, a search or recall may show a sealed marker. While the indexed and live content stays the same, identical asks agree until the room reaches its hourly limit. Every search or recall counts, including repeats and searches with no matches. The default is 10 per room in a rolling hour. Set `sealed_probes_per_hour` under `[rooms]` to change it. Past the limit, no marker appears. Every word of the question, including words that match nothing, changes which way the marker leans, so a fixed question cannot be reused to test one private guess after another; someone who rewords a question many times can still estimate an answer, which is what the hourly limit slows down.
 

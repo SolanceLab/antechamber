@@ -760,17 +760,18 @@ class EnginePaths(unittest.TestCase):
         self.assertEqual([r["id"] for r in self.reg.list_rooms(self.owner)], [self.allowed["room"]["id"]])
         self.assertIn("I keep a sunstone", json.dumps(self.route_recall(self.allowed["key"], q="sunstone")[1]))
 
-    def test_legacy_credentials_still_work_beside_rooms(self):
-        # TODO(one-engine plan, "How a badge is tied to an agent"): retired by the upgrade step, not in this part.
+    def test_legacy_credentials_are_retired(self):
+        # R5: the shared key, channel keys and a verified Access identity on its own are refused on every route
         self.enterContext(patch.dict(os.environ, {"ANTECHAMBER_MCP_KEY": "test-legacy", "TEST_DESKTOP": "test-desktop"}))
         self.enterContext(patch.dict(mcp_http.C._d, {"mcp": {"channel_keys": {"TEST_DESKTOP": "desktop"}}}))
-        for key in ("test-legacy", "test-desktop"):
+        for key in ("test-legacy", "test-desktop", "wrong"):
             with self.subTest(key=key):
-                self.assertIn("astrolabes", self.text(key, "recall", query="astrolabes"))
-                self.assertEqual(self.route_recall(key)[0], 200)
-        self.assertEqual(self.call("wrong", "recall", query="astrolabes")[0], 401)
-        self.assertEqual(self.route_recall()[0], 200)                    # local recall with no key, as today
-        self.assertEqual(self.call("", "recall", access="verified", query="astrolabes")[0], 200)   # keyless Access
+                self.assertEqual(self.call(key, "recall", query="astrolabes")[0], 401)
+                self.assertEqual(self.route_recall(key)[0], 401)
+        self.assertEqual(self.call("", "recall", access="verified", query="astrolabes")[0], 401)   # Access alone
+        self.assertEqual(self.call("test-legacy", "recall", access="verified", query="astrolabes")[0], 401)
+        self.assertEqual(self.route_recall()[0], 200)       # keyless local recall on a self-run service: shared only
+        self.assertIn("astrolabes", self.text(self.barred["key"], "recall", query="astrolabes"))
 
     def test_badge_from_another_room_is_refused_at_the_door(self):
         code, _ = self.call(self.barred["key"], "recall", badge=badge(self.allowed, "helper"), query="astrolabes")

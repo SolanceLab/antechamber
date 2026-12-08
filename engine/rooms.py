@@ -1319,6 +1319,46 @@ class Registry:
             self._owner(data, cred)
             data["legacy_names"], data["legacy_read"] = [], True
 
+    # ---- the 1.5.0 upgrade: channels become rooms, once per registry
+    def legacy_migrated(self):
+        """When the 1.5.0 channels were moved into rooms (an ISO time), or None. Reads only."""
+        data = self._read()
+        return (data or {}).get("legacy_migrated") or None
+
+    def migrate_legacy(self, cred, computer_id, computer_name, channels, allowed_names):
+        """Move a 1.5.0 install's channels into rooms, once. `channels` are (app, name, setup id): one remote room per
+        channel, made with a new key and no badge. A room's private switch is on only when the old Allowed list
+        (`allowed_names`, typed names, matched without case or outer spaces) named its channel. Typed names that name
+        no channel are kept as the old names (shown once, grant nothing). A channel whose room already exists keeps
+        its key and its switch. Returns {"rooms": [{"room", "key", "channel", "setup"}], "old_names": [...]}, or None
+        when this registry was moved already."""
+        with self._edit() as data:
+            self._owner(data, cred)
+            if data.get("legacy_migrated"):
+                return None
+            allowed = {str(n).strip().casefold() for n in allowed_names or () if str(n).strip()}
+            made, matched, seen = [], set(), set()
+            for app, name, setup in channels:
+                folded = str(name).strip().casefold()
+                if not folded or folded in seen:
+                    continue
+                seen.add(folded)
+                got = self._register(data, app, computer_id, computer_name, "remote", str(name).strip(), (),
+                                     setup=setup, default_setup=True)
+                room = data["rooms"][got["room"]["id"]]
+                if folded in allowed:
+                    matched.add(folded)
+                if got["key"] is not None:            # a new room: its switch comes from the old Allowed list
+                    room["private"] = folded in allowed
+                made.append({"room": self._public(data, room), "key": got["key"], "channel": str(name).strip(),
+                             "setup": setup})
+            old = {str(n).strip() for n in data.get("legacy_names") or ()} if data.get("legacy_read") else set()
+            old |= {str(n).strip() for n in allowed_names or () if str(n).strip()}
+            data["legacy_names"] = sorted(n for n in old if n.casefold() not in matched)
+            data["legacy_read"] = True
+            data["legacy_migrated"] = _iso(self.clock())
+            return {"rooms": made, "old_names": list(data["legacy_names"])}
+
 
 _SETUP_RE = re.compile(r"setup_[0-9a-f]{16}")
 

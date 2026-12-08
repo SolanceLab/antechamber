@@ -177,13 +177,12 @@ class Door(unittest.TestCase):
         with mock.patch.object(RA, "JWKS", RA.Jwks(self.fetch)), mock.patch.object(RA.time, "time", return_value=self.now):
             return h, R.local_request(h)
 
-    def test_remote_host_with_valid_jwt_is_admitted_and_skips_the_key(self):
+    def test_remote_host_with_valid_jwt_is_admitted_but_access_alone_is_refused(self):
         h, ok = self.door(jwt=self.token())
         self.assertTrue(ok)
         self.assertEqual(h.remote_identity, "a@example.com")
-        with mock.patch.dict("os.environ", {}, clear=False), mock.patch.object(M, "key", return_value=""):
-            M.route_mcp(h)                      # no key configured at all: Access is the lock
-        self.assertEqual(h.out["code"], 200)
+        M.route_mcp(h)                          # no room key: a verified Access identity on its own reads nothing
+        self.assertEqual(h.out["code"], 401)
 
     def test_remote_host_refusals(self):
         tok = self.token()
@@ -194,11 +193,11 @@ class Door(unittest.TestCase):
         self.assertTrue(self.door(jwt=tok, origin="https://" + HOST)[1])
         self.assertTrue(self.door(jwt=tok, path="/mcp?x=1")[1])
 
-    def test_local_host_is_unchanged_and_still_needs_the_key(self):
+    def test_local_host_is_unchanged_and_still_needs_a_room_key(self):
         h, ok = self.door(host="127.0.0.1:8790", jwt=self.token())
         self.assertTrue(ok)
         self.assertIsNone(h.remote_identity)
-        with mock.patch.object(M, "key", return_value="k1"):
+        with mock.patch.object(M, "_rooms_exist", return_value=True):
             M.route_mcp(h)
         self.assertEqual(h.out["code"], 401)
 

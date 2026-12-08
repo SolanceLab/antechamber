@@ -2,6 +2,7 @@
 """`antechamber connect`: one engine per person, one key per app setup.
 
     antechamber connect <app> [--join CODE] [--engine URL] [--agent NAME]... [--plugin NAME] [--local|--cloud]
+                              [--dry-run]
     antechamber disconnect <app> [--plugin NAME]
     antechamber uninstall [--delete-notes [--yes]]
     antechamber engine code [app]
@@ -24,6 +25,16 @@ it stopped) and register their own app. Every key goes into the OS keychain (pyt
 an owner-only file is used only when asked for with --key-file. Everything runs under one file lock, so two
 installs at once end with one engine.
 
+Upgrade from 1.5.0 (an app ran its own private engine each session; HTTP callers used a shared key or channel keys;
+Scriptorium's typed Allowed list granted private facts): connect finds the earlier settings file
+(~/.config/antechamber/config.toml or plugin.toml) and moves it in place. The first engine it starts carries that
+file's stores (and its [embedder] and [recall] tables), so existing notes and shelves keep working; nothing is
+siloed or given an owner, so items with no recorded agent stay unowned and are read together. Each channel key
+becomes its own room with a new key (private access on only where the old Allowed list named that channel); the
+shared key and the channel keys stop working; typed names that name no channel are kept as "from your old list, not
+connected" and grant nothing. The earlier file is left as it was. `--dry-run` prints what would change and changes
+nothing.
+
 The service manager, keychain, HTTP and prompts are passed in, so the tests never touch the real ones."""
 import argparse
 import contextlib
@@ -39,6 +50,7 @@ import subprocess
 import sys
 import time
 import tomllib
+import types
 import urllib.error
 import urllib.request
 import uuid
@@ -506,6 +518,110 @@ def cli_app(app, room_name=None):
     return shlex.quote(room_name) if room_name else app
 
 
+# ---------------------------------------------------------------- the 1.5.0 upgrade
+CARRIED = ("embedder", "recall")                    # tables carried as they are, beside the stores
+NOT_CARRIED = ("shelves", "service", "remote", "postgres")   # service-only settings: set them in engine.toml by hand
+NO_PRIVATE_ENGINE = "Apps no longer start a private engine of their own: each one forwards to this engine."
+LEGACY_FILES = ("config.toml", "plugin.toml")       # the service's settings first, then the plugin's
+OLD_SERVICE = ("An older Antechamber service (1.5.0 or before) is running at {url}. Stop it, then run connect again: "
+               "connect moves its settings into the one engine. Nothing was changed.")
+_BARE = re.compile(r"[A-Za-z0-9_-]+")
+RETIRED_KEYS = ("The shared key and the channel keys no longer work: each app and each former channel now uses its "
+                "own room key.")
+
+
+class Legacy:
+    """An earlier install's settings: the files read, their stores ({kind: [tables]}), the tables carried, the
+    channel names of its channel keys, whether it had [mcp] settings, the typed Allowed names, the sections not
+    carried."""
+
+    def __init__(self):
+        self.files, self.adapters, self.tables, self.channels = [], {}, {}, []
+        self.mcp, self.allowed, self.skipped = False, [], []
+
+    def store_ids(self):
+        return [f"{kind}:{t.get('id') or kind}" for kind, tables in self.adapters.items() for t in tables]
+
+
+def _toml_value(v):
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, (int, float)):
+        return repr(v)
+    if isinstance(v, str):
+        return json.dumps(v, ensure_ascii=False)
+    if isinstance(v, (list, tuple)):
+        return "[" + ", ".join(_toml_value(x) for x in v) + "]"
+    if isinstance(v, dict):
+        return "{ " + ", ".join(f"{_toml_key(k)} = {_toml_value(x)}" for k, x in v.items()) + " }"
+    return json.dumps(str(v), ensure_ascii=False)     # dates and times: kept as text
+
+
+def _toml_key(k):
+    return k if _BARE.fullmatch(str(k)) else json.dumps(str(k), ensure_ascii=False)
+
+
+def _toml_table(header, table):
+    return [header] + [f"{_toml_key(k)} = {_toml_value(v)}" for k, v in table.items()] + [""]
+
+
+def find_legacy(paths):
+    """The earlier install's settings in ~/.config/antechamber, or None. A file that cannot be read is skipped."""
+    legacy, ids = Legacy(), set()
+    for name in LEGACY_FILES:
+        path = os.path.join(paths.config_dir, name)
+        try:
+            with open(path, "rb") as f:
+                cfg = tomllib.load(f)
+        except (OSError, tomllib.TOMLDecodeError):
+            continue
+        adapters = cfg.get("adapters") if isinstance(cfg.get("adapters"), dict) else {}
+        mcp = cfg.get("mcp") if isinstance(cfg.get("mcp"), dict) else {}
+        if not adapters and not mcp:
+            continue
+        legacy.files.append(path)
+        for kind, tables in adapters.items():
+            kind = "chatnotes" if kind == "memories" else kind       # the old spelling of the same store
+            for t in tables if isinstance(tables, list) else ():
+                sid = (t.get("id") if isinstance(t, dict) else None) or kind
+                if isinstance(t, dict) and sid not in ids:            # the first file's store of an id wins
+                    ids.add(sid)
+                    legacy.adapters.setdefault(kind, []).append(dict(t))
+        for key in CARRIED:
+            if isinstance(cfg.get(key), dict) and key not in legacy.tables:
+                legacy.tables[key] = dict(cfg[key])
+        if mcp:
+            legacy.mcp = True
+            chans = mcp.get("channel_keys") if isinstance(mcp.get("channel_keys"), dict) else {}
+            for channel in chans.values():
+                if isinstance(channel, str) and channel.strip() and channel.strip() not in legacy.channels:
+                    legacy.channels.append(channel.strip())
+        for key in NOT_CARRIED:
+            table = cfg.get(key) if isinstance(cfg.get(key), dict) else {}
+            extra = {k for k, v in table.items() if k != "port"
+                     and not (k == "extensions" and v == ["mcp_http:register"])}    # what the engine sets anyway
+            if extra and key not in legacy.skipped:
+                legacy.skipped.append(key)
+    if not legacy.files:
+        return None
+    notebooks = []
+    for t in legacy.adapters.get("user_info", ()):
+        folder = os.path.expanduser(str(t.get("folder") or ""))
+        if folder:
+            folder = folder if os.path.isabs(folder) else os.path.join(paths.config_dir, folder)
+            notebooks.append(types.SimpleNamespace(notebook_path=os.path.join(folder, "you.json")))
+    legacy.allowed = [str(n).strip() for n in rooms.old_allowed_names(notebooks) if str(n).strip()]
+    return legacy
+
+
+def _channel_app(name):
+    """(app id, room name) of a former channel: always a remote room, even when it shares a local app's name."""
+    app, kind, room_name = parse_app(name)
+    if kind != "remote":
+        app, room_name = parse_app(f"{name} channel")[0], name
+    return app, room_name
+
+
 class Setup:
     def __init__(self, home, run=None, http=None, keychain=None, system=None, ask=None, say=print,
                  sleep=time.sleep, uid=None, interactive=None, health_timeout=60.0, key_file=None, environ=None):
@@ -645,25 +761,40 @@ class Setup:
         self.say(WORDS_ONLY)
         return None
 
-    def _write_settings(self, port, embedder):
+    def _write_settings(self, port, embedder, legacy=None):
         lines = [HEADER, "", "[service]", f"port = {port}", 'extensions = ["mcp_http:register"]',
                  "require_room_key = true", "",
                  "[rooms]", f"path = {_toml(self.paths.rooms)}", "", "[index]", f"dir = {_toml(self.paths.index)}", ""]
-        if embedder:
+        tables = legacy.tables if legacy else {}
+        if "embedder" in tables:
+            lines += _toml_table("[embedder]", tables["embedder"])
+        elif embedder:
             lines += ["[embedder]", 'backend = "ollama"', f"url = {_toml(OLLAMA)}", f"model = {_toml(embedder['model'])}",
                       f"dims = {int(embedder['dims'])}", ""]
-        lines += ["[[adapters.notes]]", 'id = "notes"', 'name = "My notes"', f"folder = {_toml(self.paths.notes)}", ""]
+        if "recall" in tables:
+            lines += _toml_table("[recall]", tables["recall"])
+        ids = set()
+        for kind, insts in (legacy.adapters if legacy else {}).items():      # the earlier stores, as they were
+            for inst in insts:
+                ids.add(inst.get("id") or kind)
+                lines += _toml_table(f"[[adapters.{kind}]]", inst)
+        if "notes" not in ids:
+            lines += ["[[adapters.notes]]", 'id = "notes"', 'name = "My notes"', f"folder = {_toml(self.paths.notes)}", ""]
         os.makedirs(self.paths.notes, exist_ok=True)
         tmp = self.paths.settings + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             f.write("\n".join(lines))
         os.replace(tmp, self.paths.settings)
 
-    def _start_new_engine(self, state):
+    def _start_new_engine(self, state, legacy=None):
         service = self._need_service()
-        embedder = self.find_embedder()
+        if legacy and "embedder" in legacy.tables:
+            embedder = None
+            self.say("Kept the embedder from your earlier settings.")
+        else:
+            embedder = self.find_embedder()
         port = int(state.get("port") or DEFAULT_PORT)
-        self._write_settings(port, embedder)
+        self._write_settings(port, embedder, legacy)
         cid, cname = self._computer(state)
         owner = rooms.Registry(self.paths.rooms).create_owner(computer_id=cid, computer_name=cname)
         try:
@@ -682,6 +813,12 @@ class Setup:
         self.say(f"Started a new engine on this computer. It runs in the background as a {service.name} and "
                  "starts again when you log in.")
         self.say(f"Settings: {self.paths.settings}. Notes folder: {self.paths.notes}.")
+        if legacy:
+            self.say(f"Moved your earlier settings into the engine ({', '.join(legacy.files)}, left as they were): "
+                     f"stores {', '.join(legacy.store_ids()) or 'none'}.")
+            if legacy.skipped:
+                self.say("Not moved (service-only settings; add them to the engine's settings by hand if you need "
+                         "them): " + ", ".join(f"[{k}]" for k in legacy.skipped) + ".")
         return owner
 
     def _restart(self, state, why="isn't answering"):
@@ -698,9 +835,12 @@ class Setup:
         self.say("The engine is running again.")
 
     # ---- connect
-    def connect(self, app, join=None, engine=None, agents=(), plugin=None, where=None, new_agents=()):
+    def connect(self, app, join=None, engine=None, agents=(), plugin=None, where=None, new_agents=(), dry_run=False):
         """`agents`: existing agents to reuse, by id or name (a name no agent has makes a new one); `new_agents`:
-        names for new agents. Neither given: the owner picks when asked, else one agent named after the app."""
+        names for new agents. Neither given: the owner picks when asked, else one agent named after the app.
+        `dry_run`: say what the upgrade from an earlier install would change, and change nothing."""
+        if dry_run:
+            return self.dry_run(app)
         done = self._connect(app, join, engine, agents, plugin, where, new_agents)
         if done == 0 and parse_app(app)[0] == "codex":
             self.say(CODEX_HOOKS)
@@ -732,6 +872,9 @@ class Setup:
             owner = self.keys.get("owner")
             health = self.answers(url)
             here = self._engine_here(state)
+            legacy = find_legacy(self.paths)
+            if legacy and health is not None and not here:
+                raise Stop(OLD_SERVICE.format(url=url), 4)
             if here and not owner:
                 raise Stop(f"The engine on this computer is set up, but its owner credential is missing from "
                            f"{self.keys.where}, so no app can be added. Run antechamber uninstall (your notes are "
@@ -760,7 +903,7 @@ class Setup:
                     if where == "cloud":
                         raise Stop("The cloud engine isn't available yet in this version. Run connect again and "
                                    "pick local.", 2)
-                    owner = self._start_new_engine(state)
+                    owner = self._start_new_engine(state, legacy)
                     self._owner_made = True
                     state = self._state()
             elif not owner:
@@ -773,7 +916,94 @@ class Setup:
                 except (OSError, ValueError):
                     raise Stop("Could not reopen the engine's room registry. Check that it is readable and "
                                "writable, then run connect again.", 5) from None
+            if legacy:
+                self._migrate_rooms(owner, state, legacy)
+                state = self._state()
             return self._register(state, app, setup, kind, room_name, agents, plugin, owner)
+
+    def _channel_rooms(self, legacy):
+        """(app id, room name, setup id) for each former channel."""
+        out = []
+        for name in legacy.channels:
+            app, room_name = _channel_app(name)
+            out.append((app, room_name, self.setup_of(app).id))
+        return out
+
+    def _migrate_rooms(self, owner, state, legacy):
+        """Once per engine: each channel key becomes a room with its own new key, kept in the keychain like a remote
+        room connect made; private access only where the old Allowed list named the channel."""
+        reg = rooms.Registry(self.paths.rooms)
+        if reg.legacy_migrated():
+            return
+        cid, cname = self._computer(state)
+        try:
+            got = reg.migrate_legacy(owner, cid, cname, self._channel_rooms(legacy), legacy.allowed)
+        except ValueError as e:
+            raise Stop(f"Could not move the old channels into rooms: {e}. Nothing more was changed.", 2) from None
+        if got is None:
+            return
+        engine = state.get("engine") or self.local_url(state)
+        for made in got["rooms"]:
+            room, app = made["room"], made["room"]["app"]
+            setup = AppSetup(made["setup"], None, True)
+            if made["key"]:
+                self.keys.set(key_name(app, setup.id), json.dumps(
+                    {"key": made["key"], "badges": {}, "agents": {}, "room": room["id"], "engine": engine}))
+                self._remember(state, app, setup, room["id"], "antechamber")
+                self.say(f"The channel {made['channel']} is now the room {room['name']} ({room['id']}); its new key is "
+                         f"in {self.keys.where} under {key_name(app, setup.id)}. "
+                         + ("Your old Allowed list named it, so " if room["private"] else "")
+                         + self._private_line(room["id"], room["private"]).replace("It can see", "it can see", 1))
+            else:
+                self.say(f"The channel {made['channel']} already has a room ({room['id']}); it keeps its key and switch.")
+        if got["old_names"]:
+            self.say("From your old list, not connected (they grant nothing): " + ", ".join(got["old_names"]) + ".")
+        if legacy.mcp:
+            self.say(RETIRED_KEYS)
+        self.say(NO_PRIVATE_ENGINE)
+
+    def dry_run(self, app):
+        """What connect would move from an earlier install, said plainly. Reads files only: no keychain, no network,
+        no service, and nothing written."""
+        parse_app(app)
+        state = self._state()
+        legacy = find_legacy(self.paths)
+        self.say("Dry run: nothing was changed.")
+        if not legacy:
+            self.say("No earlier Antechamber settings (1.5.0 or before) were found on this computer, so there is "
+                     "nothing to move.")
+            return 0
+        self.say(f"Found earlier settings: {', '.join(legacy.files)}. They would be left as they are.")
+        if self._engine_here(state):
+            self.say("The engine is already set up here, so its stores stay as they are.")
+        else:
+            self.say("The new engine would carry these stores: " + (", ".join(legacy.store_ids()) or "none") + ".")
+            self.say("It would keep the embedder from those settings." if "embedder" in legacy.tables
+                     else "It would look for an embedder in Ollama.")
+            if legacy.skipped:
+                self.say("Not moved (service-only settings): " + ", ".join(f"[{k}]" for k in legacy.skipped) + ".")
+        done = None
+        if os.path.exists(self.paths.rooms):
+            try:
+                done = rooms.Registry(self.paths.rooms).legacy_migrated()
+            except (OSError, ValueError):
+                done = None
+        if done:
+            self.say(f"The old channels were already moved into rooms ({done}).")
+            return 0
+        allowed = {n.casefold() for n in legacy.allowed}
+        for name in legacy.channels:
+            self.say(f"The channel {name} would become its own room with a new key; "
+                     + ("it would see your private facts (your old Allowed list names it)." if name.casefold() in allowed
+                        else "it would not see your private facts."))
+        channels = {n.casefold() for n in legacy.channels}
+        old = sorted({n for n in legacy.allowed if n.casefold() not in channels})
+        if old:
+            self.say("From your old list, not connected (they would grant nothing): " + ", ".join(old) + ".")
+        if legacy.mcp:
+            self.say(RETIRED_KEYS.replace("no longer work", "would stop working").replace("now uses", "would use"))
+        self.say("Run the same command without --dry-run to do it.")
+        return 0
 
     def setup_of(self, app):
         """The app setup this connect, disconnect or join runs in (from the environment)."""
@@ -1340,6 +1570,8 @@ def parser():
     w.add_argument("--local", dest="where", action="store_const", const="local", help="start the engine on this computer")
     w.add_argument("--cloud", dest="where", action="store_const", const="cloud", help="run the engine in the cloud")
     c.add_argument("--key-file", metavar="PATH", help="keep keys in a file only you can read, instead of the keychain")
+    c.add_argument("--dry-run", action="store_true",
+                   help="say what moving an earlier install (1.5.0 or before) would change, and change nothing")
     d = sub.add_parser("disconnect", help="remove an app's key (when its last plugin is removed)")
     d.add_argument("app")
     d.add_argument("--plugin", help="the plugin being removed; the key stays while another plugin on the app uses it")
@@ -1374,7 +1606,7 @@ def main(argv=None, **deps):
         if args.cmd == "connect":
             return s.connect(args.app, join=args.join, engine=args.engine, agents=args.agent,
                              new_agents=args.new_agent, plugin=args.plugin,
-                             where=args.where)
+                             where=args.where, dry_run=args.dry_run)
         if args.cmd == "disconnect":
             return s.disconnect(args.app, plugin=args.plugin)
         if args.cmd == "uninstall":

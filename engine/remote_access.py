@@ -3,7 +3,8 @@
 
 Off unless [remote] host is set in the settings file. Then a request whose Host equals it may reach POST /mcp
 and nothing else, and only with a `Cf-Access-Jwt-Assertion` header that verifies here: RS256 signature against the
-team's JWKS, exact issuer, audience, and expiry. Anything that cannot be verified is refused (fail closed).
+team's JWKS, exact issuer, audience, and expiry. Anything that cannot be verified is refused (fail closed). A verified
+identity is not enough on its own: POST /mcp still needs a room key (mcp_http), and nothing else is reachable here.
 Tokens and keys are never logged. Standard library only."""
 import base64
 import hashlib

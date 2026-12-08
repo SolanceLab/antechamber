@@ -1,5 +1,6 @@
 # Antechamber — Copyright (c) 2026 House of Solance. PolyForm Noncommercial 1.0.0. Required Notice: Copyright (c) 2026 House of Solance (https://github.com/SolanceLab)
-"""Exercise the configured User info shelf and its privacy rules at the service doors."""
+"""Exercise the configured User info shelf and its privacy rules at the service doors. The callers are rooms: "group"
+(private access off) and "desktop" (on). Typed channel names, the shared key and channel keys grant nothing."""
 
 import io
 import json
@@ -13,8 +14,8 @@ from unittest.mock import patch
 import adapters
 import antechamber_recall as recall
 import mcp_http
-import mcp_stdio
 import recall_service
+import rooms
 
 
 class UserInfo(unittest.TestCase):
@@ -68,11 +69,19 @@ class UserInfo(unittest.TestCase):
         self.enterContext(patch.object(recall, "PUBLIC_SHELVES", []))
         self.enterContext(patch.dict(mcp_http.C._d, {"adapters": cfg["adapters"], "mcp": {
             "channel_keys": {"TEST_GROUP_BEARER": "group", "TEST_DESKTOP_BEARER": "desktop"},
-        }}))
+        }, "remote": {}, "rooms": {"path": str(root / "rooms.json")}}))
         self.enterContext(patch.dict(os.environ, {
-            "TEST_GROUP_BEARER": "test-group", "TEST_DESKTOP_BEARER": "test-desktop",
-            "ANTECHAMBER_MCP_KEY": "test-legacy", "ANTECHAMBER_CHANNEL": "",
+            "TEST_GROUP_BEARER": "old-group", "TEST_DESKTOP_BEARER": "old-desktop",
+            "ANTECHAMBER_MCP_KEY": "test-legacy", "ANTECHAMBER_CHANNEL": "desktop",
         }))
+        self.reg = rooms.default()
+        self.owner = self.reg.create_owner(computer_id="desk")
+        group = self.reg.enrol(self.owner, "remote:group", "desk", kind="remote", name="group")
+        desktop = self.reg.enrol(self.owner, "remote:desktop", "desk", kind="remote", name="desktop")
+        self.reg.set_room_private(self.owner, desktop["room"]["id"], True)
+        self.rooms = {"test-group": group, "test-desktop": desktop}
+        # the randomized sealed marker has its own tests (test_rooms); here it stays off so the filtering is exact
+        self.enterContext(patch.object(rooms.Registry, "_sealed_coin", return_value=None))
         self.assertEqual(adapters.check_config(cfg), [])
         recall.load_configured(specs=[], cfg=cfg)
         refreshed = adapters.refresh_all(recall.PUBLIC_SHELVES)
@@ -95,6 +104,7 @@ class UserInfo(unittest.TestCase):
     def http(self, tool, bearer="test-group", access=None, **arguments):
         raw = json.dumps(self.request(tool, **arguments)).encode()
         responses = []
+        bearer = self.rooms[bearer]["key"] if bearer in self.rooms else bearer
         h = SimpleNamespace(remote_identity=access, rfile=io.BytesIO(raw), headers={
             "Authorization": f"Bearer {bearer}", "Content-Length": str(len(raw)), "X-Channel": "desktop",
         }, _send=lambda code, obj: responses.append((code, obj)))
@@ -167,26 +177,13 @@ class UserInfo(unittest.TestCase):
 
     def test_identity_comes_from_server_credentials(self):
         args = {"store": "user-info", "id": "fact-home", "channel": "desktop"}
-        self.assertEqual(self.http("open_item", bearer="bad-key", **args), (401, {"error": "unauthorized"}))
-        self.assertTrue(self.result("open_item", bearer="test-legacy", **args)["isError"])
-        self.assertTrue(self.result("open_item", bearer="bad-key", access="verified", **args)["isError"])
-        self.assertTrue(self.result("open_item", bearer="test-group", **args)["isError"])
-        request = json.dumps(self.request("open_item", **args))
-        self.assertTrue(mcp_stdio.handle_line(request)["result"]["isError"])
-        with patch.dict(os.environ, {"ANTECHAMBER_CHANNEL": "group"}):
-            self.assertTrue(mcp_stdio.handle_line(request)["result"]["isError"])
-        with patch.dict(os.environ, {"ANTECHAMBER_CHANNEL": "desktop"}):
-            self.assertFalse(mcp_stdio.handle_line(request)["result"].get("isError", False))
-
-    def test_reused_key_cannot_grant_channel_identity(self):
-        args = {"store": "user-info", "id": "fact-home"}
-        with patch.dict(os.environ, {"TEST_DESKTOP_BEARER": "test-legacy"}):
-            self.assertTrue(self.result("open_item", bearer="test-legacy", **args)["isError"])
-        with patch.dict(os.environ, {"TEST_DESKTOP_BEARER": "test-group"}):
-            code, _ = self.http("open_item", **args)
-            self.assertEqual(code, 401)
-        with patch.dict(os.environ, {"ANTECHAMBER_MCP_KEY": ""}):
-            self.assertFalse(self.result("open_item", bearer="test-desktop", **args).get("isError", False))
+        # a wrong key, the retired shared key, the old channel keys and Access alone are all refused
+        for bearer, access in (("bad-key", None), ("test-legacy", None), ("old-desktop", None), ("old-group", None),
+                               ("bad-key", "verified"), ("", "verified")):
+            with self.subTest(bearer=bearer, access=access):
+                self.assertEqual(self.http("open_item", bearer=bearer, access=access, **args)[0], 401)
+        self.assertTrue(self.result("open_item", bearer="test-group", **args)["isError"])   # a channel argument: nothing
+        self.assertFalse(self.result("open_item", bearer="test-desktop", **args).get("isError", False))
 
     def test_policy_changes_without_reindexing(self):
         self.assertIn("I collect astrolabes", self.content("recall", query="astrolabes"))
@@ -197,14 +194,15 @@ class UserInfo(unittest.TestCase):
         self.assertIn("No matches", self.content("search_store", store="user-info", query="astrolabes"))
         self.assertTrue(self.result("open_item", store="history", id="hobby-turn")["isError"])
         self.assertIn("I collect astrolabes", self.content("recall", bearer="test-desktop", query="astrolabes"))
-        self.doc["allowed_channels"] = ["desktop", "group"]
-        self.save_notebook()
-        self.assertIn("I collect astrolabes", self.content("recall", query="astrolabes"))
-        self.assertIn("I keep a sunstone", self.content("recall", query="sunstone"))
-        self.doc["allowed_channels"] = []
+        self.doc["allowed_channels"] = ["desktop", "group"]        # a typed name grants nothing
         self.save_notebook()
         self.assertIn("No matches", self.content("recall", query="astrolabes"))
-        self.assertIn("No matches", self.content("recall", bearer="test-desktop", query="sunstone"))
+        group = self.rooms["test-group"]["room"]["id"]
+        self.reg.set_room_private(self.owner, group, True)          # the room's switch does, on its next call
+        self.assertIn("I collect astrolabes", self.content("recall", query="astrolabes"))
+        self.assertIn("I keep a sunstone", self.content("recall", query="sunstone"))
+        self.reg.set_room_private(self.owner, group, False)
+        self.assertIn("No matches", self.content("recall", query="astrolabes"))
 
     def test_chat_notes_cannot_return_a_private_source_line(self):
         allowed = self.content("search_store", store="chatnotes", query="sunstone", bearer="test-desktop")
@@ -219,15 +217,16 @@ class UserInfo(unittest.TestCase):
         self.assertIn("No matches", self.content("recall", query="sunstone", bearer="test-desktop"))
         self.assertTrue(self.result("open_item", store="history", id="export-turn")["isError"])
 
-    def test_legacy_recall_service_uses_bearer_for_channel(self):
-        for bearer, visible in [("test-group", False), ("test-desktop", True), ("bad-key", False)]:
+    def test_recall_service_uses_the_room_key(self):
+        for bearer, code, visible in [("test-group", 200, False), ("test-desktop", 200, True), ("bad-key", 401, False),
+                                      ("old-desktop", 401, False), ("test-legacy", 401, False)]:
             responses = []
-            handler = SimpleNamespace(headers={"Authorization": f"Bearer {bearer}", "X-Channel": "desktop"},
+            key = self.rooms[bearer]["key"] if bearer in self.rooms else bearer
+            handler = SimpleNamespace(headers={"Authorization": f"Bearer {key}", "X-Channel": "desktop"},
                                       _send=lambda code, obj: responses.append((code, obj)))
             recall_service.route_recall(handler, {"q": ["sunstone"]})
-            code, result = responses[0]
-            self.assertEqual(code, 200)
-            self.assertEqual("I keep a sunstone" in json.dumps(result), visible)
+            self.assertEqual(responses[0][0], code, bearer)
+            self.assertEqual("I keep a sunstone" in json.dumps(responses[0][1]), visible)
 
 
 class VisibilityRules(unittest.TestCase):
@@ -257,13 +256,12 @@ class VisibilityRules(unittest.TestCase):
         self.assertFalse(vis.allows_message("m3"))   # missing private flag: kept hidden
         self.assertFalse(vis.allows_message("m4"))   # invalid private flag: kept hidden
 
-    def test_channel_names_match_without_case_or_spaces(self):
+    def test_typed_channel_names_grant_nothing(self):
         from adapters.user_info import Visibility
         removed = [{"id": "gone", "section": "home", "private": True, "source": {"message_id": "m1", "message_ids": []}}]
         shelf = self.notebook(self.doc(removed=removed))
-        self.assertTrue(Visibility([shelf], " DESKTOP ").allows_message("m1"))
-        self.assertFalse(Visibility([shelf], "group").allows_message("m1"))
-        self.assertFalse(Visibility([shelf], "").allows_message("m1"))
+        for channel in (" DESKTOP ", "Desktop", "group", ""):
+            self.assertFalse(Visibility([shelf], channel).allows_message("m1"), channel)
 
     def test_legacy_excluded_channels_without_allowed_channels_fails_closed(self):
         from adapters.user_info import Visibility
@@ -285,4 +283,4 @@ class VisibilityRules(unittest.TestCase):
                                "source": {"site": "claude", "conversation_id": "c1", "message_id": "m1", "message_ids": []}}])
         shelf = self.notebook(doc)
         self.assertNotIn("f1", Visibility([shelf], "group").items["User info"])
-        self.assertIn("f1", Visibility([shelf], "desktop").items["User info"])
+        self.assertNotIn("f1", Visibility([shelf], "desktop").items["User info"])   # a listed typed name: nothing

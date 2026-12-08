@@ -1,7 +1,9 @@
 # Antechamber — Copyright (c) 2026 House of Solance. PolyForm Noncommercial 1.0.0. Required Notice: Copyright (c) 2026 House of Solance (https://github.com/SolanceLab)
-"""The MCP endpoint: off without a key, refuses a wrong key, and answers initialize / tools/list / tools/call."""
+"""The MCP endpoint: off without a room registry, refuses a wrong or retired key, and answers initialize / tools/list /
+tools/call to a room key."""
 import json
 import os
+import tempfile
 import threading
 import unittest
 import urllib.request
@@ -11,6 +13,7 @@ from unittest import mock
 import antechamber_recall
 import recall_service as R
 import mcp_http as M
+import rooms
 
 M.register(R)
 
@@ -41,50 +44,55 @@ class McpHttp(unittest.TestCase):
         cls.srv.shutdown()
 
     def setUp(self):
-        os.environ["ANTECHAMBER_MCP_KEY"] = "k1"
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(mock.patch.dict(M.C._d, {"rooms": {"path": os.path.join(tmp, "rooms.json")}}))
+        self.enterContext(mock.patch.dict(os.environ, {"ANTECHAMBER_MCP_KEY": "k-legacy"}))
+        reg = rooms.default()
+        owner = reg.create_owner(computer_id="desk")
+        self.key = reg.enrol(owner, "claude-code", "desk")["key"]
         self._recall = antechamber_recall.recall
-        antechamber_recall.recall = lambda q, n=8, windows=False: {
+        antechamber_recall.recall = lambda q, n=8, windows=False, room=None: {
             "query": q, "winners": [{"kind": "item", "source": "notes", "date": "2026-10-01", "title": "Backups",
                                      "section": "Decision", "text": "We rotate backups weekly."}]}
 
     def tearDown(self):
         antechamber_recall.recall = self._recall
-        os.environ.pop("ANTECHAMBER_MCP_KEY", None)
 
-    def test_off_without_key(self):
-        os.environ.pop("ANTECHAMBER_MCP_KEY")
-        # Hermetic since 5 Nov: mcp_http.key() falls back to [mcp] key in this machine's settings file (set 5 Nov), so the test drops that section for the call.
-        with mock.patch.dict(M.C._d):
-            M.C._d.pop("mcp", None)
-            code, _ = post(self.port, {"jsonrpc": "2.0", "id": 1, "method": "ping"}, key="anything")
+    def test_off_without_a_room_registry(self):
+        with mock.patch.dict(M.C._d, {"rooms": {"path": os.path.join(tempfile.gettempdir(), "no-such", "rooms.json")}}):
+            code, body = post(self.port, {"jsonrpc": "2.0", "id": 1, "method": "ping"}, key="anything")
         self.assertEqual(code, 503)
+        self.assertIn("antechamber connect", body["error"])
 
-    def test_wrong_or_missing_key(self):
+    def test_wrong_missing_or_retired_key(self):
         self.assertEqual(post(self.port, {"jsonrpc": "2.0", "id": 1, "method": "ping"}, key="nope")[0], 401)
         self.assertEqual(post(self.port, {"jsonrpc": "2.0", "id": 1, "method": "ping"})[0], 401)
+        code, body = post(self.port, {"jsonrpc": "2.0", "id": 1, "method": "ping"}, key="k-legacy")   # the shared key
+        self.assertEqual(code, 401)
+        self.assertIn("antechamber connect", body["error"])
 
     def test_initialize_and_list(self):
         code, r = post(self.port, {"jsonrpc": "2.0", "id": 1, "method": "initialize",
-                                   "params": {"protocolVersion": "2025-06-18"}}, key="k1")
+                                   "params": {"protocolVersion": "2025-06-18"}}, key=self.key)
         self.assertEqual(code, 200)
         self.assertEqual(r["result"]["protocolVersion"], "2025-06-18")
-        code, r = post(self.port, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, key="k1")
+        code, r = post(self.port, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, key=self.key)
         self.assertEqual([t["name"] for t in r["result"]["tools"]], ["recall", "search_store", "open_item"])
 
     def test_notification_gets_202(self):
-        code, r = post(self.port, {"jsonrpc": "2.0", "method": "notifications/initialized"}, key="k1")
+        code, r = post(self.port, {"jsonrpc": "2.0", "method": "notifications/initialized"}, key=self.key)
         self.assertEqual((code, r), (202, None))
 
     def test_call_recall(self):
         code, r = post(self.port, {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
-                                   "params": {"name": "recall", "arguments": {"query": "backup rotation"}}}, key="k1")
+                                   "params": {"name": "recall", "arguments": {"query": "backup rotation"}}}, key=self.key)
         text = r["result"]["content"][0]["text"]
         self.assertIn("We rotate backups weekly.", text)
         self.assertIn("2026-10-01 · notes · Backups · Decision", text)
 
     def test_empty_query_is_a_tool_error(self):
         _, r = post(self.port, {"jsonrpc": "2.0", "id": 4, "method": "tools/call",
-                                "params": {"name": "recall", "arguments": {"query": " "}}}, key="k1")
+                                "params": {"name": "recall", "arguments": {"query": " "}}}, key=self.key)
         self.assertTrue(r["result"]["isError"])
 
     def test_recall_failure_is_a_tool_error(self):
@@ -92,22 +100,22 @@ class McpHttp(unittest.TestCase):
             raise RuntimeError("store down")
         antechamber_recall.recall = boom
         _, r = post(self.port, {"jsonrpc": "2.0", "id": 5, "method": "tools/call",
-                                "params": {"name": "recall", "arguments": {"query": "x"}}}, key="k1")
+                                "params": {"name": "recall", "arguments": {"query": "x"}}}, key=self.key)
         self.assertTrue(r["result"]["isError"])
         self.assertIn("store down", r["result"]["content"][0]["text"])
 
     def test_unknown_method(self):
-        _, r = post(self.port, {"jsonrpc": "2.0", "id": 6, "method": "nope"}, key="k1")
+        _, r = post(self.port, {"jsonrpc": "2.0", "id": 6, "method": "nope"}, key=self.key)
         self.assertEqual(r["error"]["code"], -32601)
 
     def test_bad_content_length(self):
         import http.client
         c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
-        c.putrequest("POST", "/mcp"); c.putheader("Authorization", "Bearer k1"); c.putheader("Content-Length", "-1")
+        c.putrequest("POST", "/mcp"); c.putheader("Authorization", f"Bearer {self.key}"); c.putheader("Content-Length", "-1")
         c.endheaders(); self.assertEqual(c.getresponse().status, 400)
 
     def test_empty_batch(self):
-        code, r = post(self.port, [], key="k1")
+        code, r = post(self.port, [], key=self.key)
         self.assertEqual((code, r["error"]["code"]), (400, -32600))
 
     def test_foreign_host_or_origin_refused(self):
