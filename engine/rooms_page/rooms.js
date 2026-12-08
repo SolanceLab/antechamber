@@ -307,12 +307,12 @@
     const agentsMarkup = roomAgents.length
       ? roomAgents
           .map(
-            (ag) =>
-              `<button type="button" class="btn-link" data-open-agent="${esc(ag.id)}">${esc(ag.name)}${
+            (ag, i) =>
+              `<span class="agent-item"><button type="button" class="btn-link" data-open-agent="${esc(ag.id)}">${esc(ag.name)}${
                 ag.origin && ag.origin !== "owner" ? " (from a join)" : ""
-              }</button>`
+              }</button>${i < roomAgents.length - 1 ? '<span aria-hidden="true">,</span>' : ""}</span>`
           )
-          .join('<span aria-hidden="true">,</span>')
+          .join("")
       : "<span>none yet</span>";
 
     const isSharedKey = Boolean(room.shared_key) || roomAgents.length >= 2;

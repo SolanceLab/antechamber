@@ -55,10 +55,12 @@ def stranger_toml(tmp, folder=None):
     return path
 
 
-def found(winners, ns, want):
+def found(winners, ns, want, sealed=False):
+    """Beside a sealed marker every winner loses its source fields by design (antechamber_recall _SOURCE_FIELDS),
+    so the chat line is then matched by its message alone."""
     if ns == "notes":
         return any(w["kind"] == "item" and w.get("section") == want for w in winners)
-    return any(w["kind"] == "item" and w.get("source") == "Trip to the coast"
+    return any(w["kind"] == "item" and (sealed or w.get("source") == "Trip to the coast")
                and any(want in (ln.get("message") or "") for ln in w.get("lines") or []) for w in winners)
 
 
@@ -395,7 +397,7 @@ class StrangerService(unittest.TestCase):
         ctx.exception.close()
         for q, ns, want in QUESTIONS:
             obj = self.get("/antechamber/recall?" + urllib.parse.urlencode({"q": q, "limit": 8}))
-            self.assertTrue(found(obj["winners"], ns, want), q)
+            self.assertTrue(found(obj["winners"], ns, want, sealed="sealed" in obj), q)
             self.assertTrue(all(w["kind"] == "item" for w in obj["winners"]))
         for _ in range(300):                      # ok only once the background refresher's first round is done
             if self.get("/health")["ok"]:
