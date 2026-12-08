@@ -6,6 +6,7 @@ import json
 import os
 import re
 import stat
+import subprocess
 import tempfile
 import threading
 import time
@@ -13,6 +14,7 @@ import tomllib
 import types
 import unittest
 import urllib.parse
+from unittest import mock
 from unittest.mock import patch
 
 import connect
@@ -1751,6 +1753,59 @@ class Redirects(unittest.TestCase):
         plain = urllib.request.Request("https://desk.example/x")
         self.assertIsNone(h.redirect_request(plain, None, 302, "", {}, "http://other.example/y"))
         self.assertIsNotNone(h.redirect_request(plain, None, 302, "", {}, "https://desk.example/y"))
+
+
+
+class MacKeychainMissingStopsInText(unittest.TestCase):
+    """A missing login keychain on macOS stops before any write, so macOS never shows its Reset To Defaults box."""
+
+    mac_kr = mock.Mock(get_keyring=lambda: type("Keyring", (), {"__module__": "keyring.backends.macOS"})())
+
+    def _run(self, default_out, rc, exists=True):
+        def fake_run(cmd, **kw):
+            return subprocess.CompletedProcess(cmd, rc, default_out, "")
+        with mock.patch.object(connect.subprocess, "run", side_effect=fake_run), \
+                mock.patch.object(connect.os.path, "exists", return_value=exists):
+            connect.Keychain(system="darwin")._mac_keychain_present(self.mac_kr)
+
+    def test_missing_default_keychain_stops(self):
+        with self.assertRaises(connect.KeychainUnavailable):
+            self._run("", 0)
+
+    def test_failed_security_call_stops(self):
+        with self.assertRaises(connect.KeychainUnavailable):
+            self._run('    "/Users/x/Library/Keychains/login.keychain-db"\n', 50)
+
+    def test_other_keyring_backend_is_not_checked(self):
+        other = mock.Mock(get_keyring=lambda: type("Keyring", (), {"__module__": "keyrings.alt.file"})())
+        with mock.patch.object(connect.subprocess, "run") as run:
+            connect.Keychain(system="darwin")._mac_keychain_present(other)
+        run.assert_not_called()
+
+    def test_set_stops_before_writing(self):
+        kc = connect.Keychain(system="darwin")
+        fake_kr = mock.Mock()
+        with mock.patch.object(kc, "_kr", return_value=fake_kr), \
+                mock.patch.object(kc, "_mac_keychain_present", side_effect=connect.KeychainUnavailable("x", 3)):
+            with self.assertRaises(connect.KeychainUnavailable):
+                kc.set("room:x", "v")
+        fake_kr.set_password.assert_not_called()
+
+    def test_keychain_file_gone_stops(self):
+        with self.assertRaises(connect.KeychainUnavailable):
+            self._run('    "/Users/x/Library/Keychains/login.keychain-db"\n', 0, exists=False)
+
+    def test_present_keychain_passes(self):
+        self._run('    "/Users/x/Library/Keychains/login.keychain-db"\n', 0)
+
+    def test_check_stops_before_any_keyring_write(self):
+        kc = connect.Keychain(system="darwin")
+        fake_kr = mock.Mock()
+        with mock.patch.object(kc, "_kr", return_value=fake_kr), \
+                mock.patch.object(kc, "_mac_keychain_present", side_effect=connect.KeychainUnavailable("x", 3)):
+            with self.assertRaises(connect.KeychainUnavailable):
+                kc.check()
+        fake_kr.set_password.assert_not_called()
 
 
 if __name__ == "__main__":

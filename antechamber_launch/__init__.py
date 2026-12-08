@@ -14,13 +14,23 @@ def engine_dir():
     raise SystemExit("antechamber: the bundled engine is missing")
 
 
-USAGE = """usage: antechamber-mcp [--help] [--where]
-
-Antechamber's connector: the app starts it, it speaks MCP on stdin and stdout and forwards every message to your one
-Antechamber engine, with this app's room key from the keychain. It never runs an engine of its own.
-Connect this app once first, in a terminal: uvx antechamber connect claude-code (or codex).
-  --where   print the bundled engine folder
-  -h, --help  show this text"""
+def usage():
+    try:                     # the pinned command comes from the bundled engine; help still prints without it
+        d = engine_dir()
+        if d not in sys.path:
+            sys.path.insert(0, d)
+        import cli_cmd
+        cmd = cli_cmd.run_command(["connect", "claude-code"])
+    except (SystemExit, Exception):
+        cmd = "antechamber connect claude-code"
+    return (
+        "usage: antechamber-mcp [--help] [--where]\n\n"
+        "Antechamber's connector: the app starts it, it speaks MCP on stdin and stdout and forwards every message to your one\n"
+        "Antechamber engine, with this app's room key from the keychain. It never runs an engine of its own.\n"
+        f"Connect this app once first, in a terminal: {cmd} (or codex).\n"
+        "  --where   print the bundled engine folder\n"
+        "  -h, --help  show this text"
+    )
 
 
 def default_config(home=None):
@@ -33,7 +43,7 @@ def default_config(home=None):
 def main():
     args = sys.argv[1:]
     if "--help" in args or "-h" in args:
-        print(USAGE)          # before the engine is imported
+        print(usage())
         return
     d = engine_dir()
     if "--where" in args:

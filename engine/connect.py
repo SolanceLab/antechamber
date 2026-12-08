@@ -174,6 +174,7 @@ class Keychain:
     def check(self):
         """A read and a write: a keychain that lets this read but refuses writes would strand the first install."""
         kr = self._kr()
+        self._mac_keychain_present(kr)
         try:
             backend = kr.get_keyring()
             if getattr(backend, "priority", 1) <= 0 or type(backend).__module__.endswith(".fail"):
@@ -185,6 +186,29 @@ class Keychain:
         with contextlib.suppress(Exception):
             kr.delete_password(self.service, "check")
 
+    def _mac_keychain_present(self, kr):
+        """macOS only, and only when keyring would use the macOS keychain: asks, without any window, whether this
+        user has a default keychain file. A write into a missing keychain makes macOS show its own "Keychain Not
+        Found" box, whose Reset To Defaults button can wipe a person's saved passwords; this stops in plain text
+        first. A locked but present keychain passes (macOS then asks for the login password, as it should)."""
+        if self.system != "darwin":
+            return
+        with contextlib.suppress(Exception):
+            if "macos" not in type(kr.get_keyring()).__module__.lower():
+                return                     # a different keyring backend was chosen on purpose
+        try:
+            r = subprocess.run(["security", "default-keychain", "-d", "user"], capture_output=True, text=True,
+                               timeout=10)
+            path = r.stdout.strip().strip('"') if r.returncode == 0 else ""
+            ok = bool(path) and os.path.exists(path)
+        except (OSError, subprocess.SubprocessError):
+            ok = False
+        if not ok:
+            raise KeychainUnavailable("No default keychain was found for this account, so nothing was saved. Log in "
+                                      "to this Mac normally, open Keychain Access to check your login keychain, then "
+                                      "run this again. Or run it again with --key-file PATH to keep the keys in a "
+                                      "file only you can read instead.", 3)
+
     def get(self, account):
         kr = self._kr()
         try:
@@ -194,6 +218,7 @@ class Keychain:
 
     def set(self, account, value):
         kr = self._kr()
+        self._mac_keychain_present(kr)          # every write, not only the first check
         try:
             kr.set_password(self.service, account, value)
         except Exception as e:
