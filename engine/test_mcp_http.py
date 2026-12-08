@@ -44,7 +44,7 @@ class McpHttp(unittest.TestCase):
         cls.srv.shutdown()
 
     def setUp(self):
-        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        self.tmp = tmp = self.enterContext(tempfile.TemporaryDirectory())
         self.enterContext(mock.patch.dict(M.C._d, {"rooms": {"path": os.path.join(tmp, "rooms.json")}}))
         self.enterContext(mock.patch.dict(os.environ, {"ANTECHAMBER_MCP_KEY": "k-legacy"}))
         reg = rooms.default()
@@ -59,7 +59,7 @@ class McpHttp(unittest.TestCase):
         antechamber_recall.recall = self._recall
 
     def test_off_without_a_room_registry(self):
-        with mock.patch.dict(M.C._d, {"rooms": {"path": os.path.join(tempfile.gettempdir(), "no-such", "rooms.json")}}):
+        with mock.patch.dict(M.C._d, {"rooms": {"path": os.path.join(self.tmp, "no-such", "rooms.json")}}):
             code, body = post(self.port, {"jsonrpc": "2.0", "id": 1, "method": "ping"}, key="anything")
         self.assertEqual(code, 503)
         self.assertIn("antechamber connect", body["error"])

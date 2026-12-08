@@ -125,6 +125,8 @@ class Upgrade(Case):
         self.assertEqual(self.reg().legacy_names(self.kc.get("owner")), ["phone"])
         self.assertIn("From your old list, not connected (they grant nothing): phone.", self.text())
         self.assertIn(connect.RETIRED_KEYS, self.text())
+        # keyless recall is refused by the engine the upgrade made
+        self.assertEqual(self.http.get(LOCAL + "/antechamber/recall?q=sunstone")[0], 401)
         # each new channel key is in the keychain, never in the output
         desk = json.loads(self.kc.get(connect.key_name(by_name["Desktop"]["app"],
                                                         connect.resolve_setup(by_name["Desktop"]["app"], {},
@@ -151,6 +153,55 @@ class Upgrade(Case):
         self.assertEqual(self.cli(["connect", "codex"]), 0, self.text())
         self.assertNotIn("is now the room", self.text())
         self.assertEqual(len([r for r in self.reg().list_rooms(self.kc.get("owner")) if r["kind"] == "remote"]), 2)
+
+    def test_channels_with_no_ascii_letters_become_their_own_rooms(self):
+        with open(self.old, "w") as f:
+            f.write(OLD_SERVICE.format(notes=self.notes, you=self.you)
+                    .replace('OLD_GROUP_KEY = "group"', 'OLD_GROUP_KEY = "日本"\nOLD_SMILE_KEY = "🙂"'))
+        self.assertEqual(self.cli(["connect", "claude-code"]), 0, self.text())
+        by_name = self.rooms_by_name()
+        self.assertTrue(by_name["日本"]["app"].startswith("remote:channel-"))
+        self.assertTrue(by_name["🙂"]["app"].startswith("remote:channel-"))
+        self.assertNotEqual(by_name["日本"]["app"], by_name["🙂"]["app"])
+        self.assertIn("claude-code", {r["app"] for r in by_name.values()})
+
+    def test_a_non_default_port_is_carried(self):
+        other = "http://127.0.0.1:9123"
+        self.http.engines[other] = (self.world, self.paths)
+        with open(self.old, "w") as f:
+            f.write(OLD_SERVICE.format(notes=self.notes, you=self.you).replace("port = 8790", "port = 9123"))
+        self.assertEqual(self.cli(["connect", "claude-code"]), 0, self.text())
+        with open(self.paths.settings, "rb") as f:
+            self.assertEqual(tomllib.load(f)["service"]["port"], 9123)
+        self.assertEqual(self.stored("claude-code")["engine"], other)
+        self.assertIn("Kept the port from your earlier settings: 9123.", self.text())
+
+    def test_an_old_service_on_a_non_default_port_is_named(self):
+        other = "http://127.0.0.1:9123"
+        self.http.engines[other] = (self.world, self.paths)
+        self.world.running = True
+        with open(self.old, "w") as f:
+            f.write(OLD_SERVICE.format(notes=self.notes, you=self.you).replace("port = 8790", "port = 9123"))
+        self.http.engines.pop(LOCAL)                 # nothing on the default port
+        self.assertEqual(self.cli(["connect", "claude-code"]), 4)
+        self.assertIn("is running at " + other, self.text())
+        self.assertFalse(os.path.exists(self.paths.rooms))
+
+    def test_a_port_that_is_not_a_number_is_listed_as_not_moved(self):
+        with open(self.old, "w") as f:
+            f.write(OLD_SERVICE.format(notes=self.notes, you=self.you).replace("port = 8790", 'port = "high"'))
+        self.assertEqual(self.cli(["connect", "claude-code"]), 0, self.text())
+        with open(self.paths.settings, "rb") as f:
+            self.assertEqual(tomllib.load(f)["service"]["port"], connect.DEFAULT_PORT)
+        self.assertIn('[service] port = "high" (not a port number; the engine uses 8790)', self.text())
+
+    def test_an_odd_adapter_kind_is_written_as_a_quoted_key(self):
+        with open(self.old, "a") as f:
+            f.write('\n[[adapters."odd kind"]]\nid = "odd"\n')
+        legacy = connect.find_legacy(self.paths)
+        self.setup()._write_settings(8790, None, legacy)
+        with open(self.paths.settings, "rb") as f:
+            self.assertEqual(tomllib.load(f)["adapters"]["odd kind"], [{"id": "odd"}])
 
     def test_dry_run_changes_nothing(self):
         before = self.snapshot()

@@ -537,7 +537,7 @@ class Legacy:
 
     def __init__(self):
         self.files, self.adapters, self.tables, self.channels = [], {}, {}, []
-        self.mcp, self.allowed, self.skipped = False, [], []
+        self.mcp, self.allowed, self.skipped, self.port = False, [], [], None
 
     def store_ids(self):
         return [f"{kind}:{t.get('id') or kind}" for kind, tables in self.adapters.items() for t in tables]
@@ -561,13 +561,18 @@ def _toml_key(k):
     return k if _BARE.fullmatch(str(k)) else json.dumps(str(k), ensure_ascii=False)
 
 
+def _old_port(v):
+    """A 1.5.0 [service] port as the engine can use it, or None."""
+    return v if isinstance(v, int) and not isinstance(v, bool) and 1 <= v <= 65535 else None
+
+
 def _toml_table(header, table):
     return [header] + [f"{_toml_key(k)} = {_toml_value(v)}" for k, v in table.items()] + [""]
 
 
 def find_legacy(paths):
     """The earlier install's settings in ~/.config/antechamber, or None. A file that cannot be read is skipped."""
-    legacy, ids = Legacy(), set()
+    legacy, ids, port_seen = Legacy(), set(), False
     for name in LEGACY_FILES:
         path = os.path.join(paths.config_dir, name)
         try:
@@ -596,12 +601,20 @@ def find_legacy(paths):
             for channel in chans.values():
                 if isinstance(channel, str) and channel.strip() and channel.strip() not in legacy.channels:
                     legacy.channels.append(channel.strip())
+        service = cfg.get("service") if isinstance(cfg.get("service"), dict) else {}
+        if "port" in service and not port_seen:                      # the first file's port wins
+            port_seen, port = True, _old_port(service["port"])
+            if port is None:
+                legacy.skipped.append(f"[service] port = {_toml_value(service['port'])} (not a port number; the engine "
+                                      f"uses {DEFAULT_PORT})")
+            elif port != DEFAULT_PORT:
+                legacy.port = port                                    # carried: the engine listens where 1.5.0 did
         for key in NOT_CARRIED:
             table = cfg.get(key) if isinstance(cfg.get(key), dict) else {}
             extra = {k for k, v in table.items() if k != "port"
                      and not (k == "extensions" and v == ["mcp_http:register"])}    # what the engine sets anyway
-            if extra and key not in legacy.skipped:
-                legacy.skipped.append(key)
+            if extra and f"[{key}]" not in legacy.skipped:
+                legacy.skipped.append(f"[{key}]")
     if not legacy.files:
         return None
     notebooks = []
@@ -615,7 +628,11 @@ def find_legacy(paths):
 
 
 def _channel_app(name):
-    """(app id, room name) of a former channel: always a remote room, even when it shares a local app's name."""
+    """(app id, room name) of a former channel: always a remote room, even when it shares a local app's name. A name
+    with no ASCII letters or digits gets a short hash of the name as its id."""
+    name = str(name).strip()
+    if not re.search(r"[A-Za-z0-9]", name):
+        return "remote:channel-" + hashlib.sha256(name.casefold().encode()).hexdigest()[:10], name[:80]
     app, kind, room_name = parse_app(name)
     if kind != "remote":
         app, room_name = parse_app(f"{name} channel")[0], name
@@ -777,7 +794,7 @@ class Setup:
         for kind, insts in (legacy.adapters if legacy else {}).items():      # the earlier stores, as they were
             for inst in insts:
                 ids.add(inst.get("id") or kind)
-                lines += _toml_table(f"[[adapters.{kind}]]", inst)
+                lines += _toml_table(f"[[adapters.{_toml_key(kind)}]]", inst)
         if "notes" not in ids:
             lines += ["[[adapters.notes]]", 'id = "notes"', 'name = "My notes"', f"folder = {_toml(self.paths.notes)}", ""]
         os.makedirs(self.paths.notes, exist_ok=True)
@@ -793,7 +810,7 @@ class Setup:
             self.say("Kept the embedder from your earlier settings.")
         else:
             embedder = self.find_embedder()
-        port = int(state.get("port") or DEFAULT_PORT)
+        port = int(state.get("port") or (legacy.port if legacy else None) or DEFAULT_PORT)
         self._write_settings(port, embedder, legacy)
         cid, cname = self._computer(state)
         owner = rooms.Registry(self.paths.rooms).create_owner(computer_id=cid, computer_name=cname)
@@ -816,9 +833,11 @@ class Setup:
         if legacy:
             self.say(f"Moved your earlier settings into the engine ({', '.join(legacy.files)}, left as they were): "
                      f"stores {', '.join(legacy.store_ids()) or 'none'}.")
+            if legacy.port:
+                self.say(f"Kept the port from your earlier settings: {legacy.port}.")
             if legacy.skipped:
                 self.say("Not moved (service-only settings; add them to the engine's settings by hand if you need "
-                         "them): " + ", ".join(f"[{k}]" for k in legacy.skipped) + ".")
+                         "them): " + ", ".join(legacy.skipped) + ".")
         return owner
 
     def _restart(self, state, why="isn't answering"):
@@ -873,6 +892,11 @@ class Setup:
             health = self.answers(url)
             here = self._engine_here(state)
             legacy = find_legacy(self.paths)
+            channels = self._channel_rooms(legacy) if legacy else []   # checked before anything is started or written
+            if legacy and not here and not state.get("port") and legacy.port:
+                old = self.local_url({"port": legacy.port})
+                if self.answers(old) is not None:
+                    raise Stop(OLD_SERVICE.format(url=old), 4)
             if legacy and health is not None and not here:
                 raise Stop(OLD_SERVICE.format(url=url), 4)
             if here and not owner:
@@ -917,7 +941,7 @@ class Setup:
                     raise Stop("Could not reopen the engine's room registry. Check that it is readable and "
                                "writable, then run connect again.", 5) from None
             if legacy:
-                self._migrate_rooms(owner, state, legacy)
+                self._migrate_rooms(owner, state, legacy, channels)
                 state = self._state()
             return self._register(state, app, setup, kind, room_name, agents, plugin, owner)
 
@@ -929,7 +953,7 @@ class Setup:
             out.append((app, room_name, self.setup_of(app).id))
         return out
 
-    def _migrate_rooms(self, owner, state, legacy):
+    def _migrate_rooms(self, owner, state, legacy, channels):
         """Once per engine: each channel key becomes a room with its own new key, kept in the keychain like a remote
         room connect made; private access only where the old Allowed list named the channel."""
         reg = rooms.Registry(self.paths.rooms)
@@ -937,7 +961,7 @@ class Setup:
             return
         cid, cname = self._computer(state)
         try:
-            got = reg.migrate_legacy(owner, cid, cname, self._channel_rooms(legacy), legacy.allowed)
+            got = reg.migrate_legacy(owner, cid, cname, channels, legacy.allowed)
         except ValueError as e:
             raise Stop(f"Could not move the old channels into rooms: {e}. Nothing more was changed.", 2) from None
         if got is None:
@@ -980,8 +1004,10 @@ class Setup:
             self.say("The new engine would carry these stores: " + (", ".join(legacy.store_ids()) or "none") + ".")
             self.say("It would keep the embedder from those settings." if "embedder" in legacy.tables
                      else "It would look for an embedder in Ollama.")
+            if legacy.port:
+                self.say(f"It would keep the port from those settings: {legacy.port}.")
             if legacy.skipped:
-                self.say("Not moved (service-only settings): " + ", ".join(f"[{k}]" for k in legacy.skipped) + ".")
+                self.say("Not moved (service-only settings): " + ", ".join(legacy.skipped) + ".")
         done = None
         if os.path.exists(self.paths.rooms):
             try:
