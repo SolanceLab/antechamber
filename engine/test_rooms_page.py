@@ -269,6 +269,7 @@ class PageActionsUseExistingOwnerRoutes(RoomsPageCase):
         self.assertEqual(r["status"], 200)
         code_obj = json.loads(r["body"])
         self.assertEqual(set(code_obj), {"code", "command", "expires_at"})
+        self.assertEqual(code_obj["command"], f'uvx antechamber connect antigravity --join {code_obj["code"]}')
         joined = self.reg.redeem_join_code(code_obj["code"], "Travel laptop", agents=["Pip"])
         pip_id = joined["agents"][0]["id"]
 
@@ -310,6 +311,22 @@ class PageActionsUseExistingOwnerRoutes(RoomsPageCase):
         r = _dispatch("POST", "/antechamber/rooms/cancel", headers=hdrs, body={"id": joined["room"]["id"]})
         self.assertEqual(r["status"], 200)
         self.assertIsNone(self.reg.identify(joined["key"]))
+
+    def test_rooms_endpoint_keeps_stable_oldest_first_order_across_loads(self):
+        _, cookie, csrf, _ = self._mint_and_exchange()
+        hdrs = {"Cookie": cookie, "X-Antechamber-CSRF": csrf}
+        self.clock.now += 15
+        codex = self.reg.enrol(self.owner, "codex", "desk", "Desk Mac", agents=["Wren"])
+        self.clock.now += 15
+        anti = self.reg.enrol(self.owner, "antigravity", "desk", "Desk Mac", agents=["Sable"])
+        # Seeing the newest room later must not reorder the cards
+        self.clock.now += 120
+        self.reg.identify(anti["key"])
+        want = [self.room_id, codex["room"]["id"], anti["room"]["id"]]
+        for _ in range(3):
+            r = _dispatch("GET", "/antechamber/rooms", headers=hdrs)
+            self.assertEqual(r["status"], 200)
+            self.assertEqual([rm["id"] for rm in json.loads(r["body"])["rooms"]], want)
 
 
 class LiveHttpLoopbackFlow(RoomsPageCase):
@@ -445,6 +462,16 @@ class StaticPageChecks(unittest.TestCase):
         self.assertIn("May read", js)
         self.assertIn("Add a second computer", js)
         self.assertIn("This code has expired. Make a new code.", js)
+        self.assertIn("This code works once and expires at", js)
+        self.assertNotIn("Expires in", js)
+        self.assertNotRegex(js, r"(?<![A-Za-z0-9_])App:")
+        self.assertNotIn("App:", html)
+        self.assertIn("Computer:", js)
+        self.assertIn("Connected", js)
+        self.assertIn("Last seen", js)
+        self.assertIn("uvx antechamber connect", js)
+        self.assertNotIn("connect it again and it gets a new key", js)
+        self.assertIn("it gets a new key and you choose its agents again.", js)
         self.assertIn("No rooms are connected.", js)
         self.assertIn("Your engine is not answering", js)
         # Every API path in JS is an existing owner route (plus /page/session exchange)

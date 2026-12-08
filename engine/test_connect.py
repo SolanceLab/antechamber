@@ -1443,6 +1443,160 @@ class Removal(Case):
         self.assertNotEqual(new["room"], rid)
         self.assertFalse(self.reg().identify(new["key"]).private)
 
+    def test_cancel_then_reconnect_rebinds_same_agent_and_keeps_notes_and_journal_readable(self):
+        import adapters
+        import antechamber_recall as recall
+        import mcp_http
+
+        # 1. Connect claude-code on this setup with owner agent Wren
+        self.assertEqual(self.cli(["connect", "claude-code", "--agent", "Wren"]), 0)
+        owner = self.kc.get("owner")
+        old = self.stored("claude-code")
+        wren_id = aid(old, "Wren")
+        old_key, old_badge = old["key"], old["badges"][wren_id]
+        setup_id = connect.resolve_setup("claude-code", {}, self.home).id
+
+        # 2. Set up real notes (shared + siloed session) and Wren's journal under pen/wren/
+        notes_dir = os.path.join(self.tmp, "vault-notes")
+        pen_dir = os.path.join(self.tmp, "pen")
+        os.makedirs(notes_dir, exist_ok=True)
+        os.makedirs(os.path.join(pen_dir, "wren"), exist_ok=True)
+        os.makedirs(os.path.join(pen_dir, "other"), exist_ok=True)
+        reg = self.reg()
+        # Claim a live session with Wren's first badge before writing & indexing the session note
+        old_caller = reg.identify(old_key, old_badge)
+        reg.claim_session(old_caller, "sess-wren", setup_id, held=lambda sid: False)
+        _write(os.path.join(notes_dir, "shared.md"),
+               "Wren shared note: the silver astrolabe sits on the cedar bench.\n")
+        _write(os.path.join(notes_dir, "wren-session.md"),
+               f"---\nsession: sess-wren\nroom: {old['room']}\nsetup: {setup_id}\n---\n\n"
+               "Wren session note: the cobalt astrolabe blueprint was revised today.\n")
+        _write(os.path.join(pen_dir, "wren", "2026-12-08.md"),
+               "Wren journal: the amber lantern burned late by the harbour window.\n")
+        _write(os.path.join(pen_dir, "other", "2026-12-08.md"),
+               "Other journal: the crimson compass stays locked away.\n")
+        other_room = reg.enrol(owner, "codex", "other-pc", "Other Mac", agents=["Other"])
+        other_id = next(a["id"] for a in other_room["agents"] if a["name"] == "Other")
+        _write(os.path.join(pen_dir, ".agents.json"),
+               json.dumps({"agents": {wren_id: "wren", other_id: "other"}}))
+
+        cfg = {
+            "_config_dir": self.tmp,
+            "index": {"dir": os.path.join(self.tmp, "idx")},
+            "adapters": {
+                "notes": [
+                    {"id": "notes", "folder": notes_dir},
+                    {"id": "journal", "folder": pen_dir},
+                ]
+            },
+        }
+
+        def mcp_call(key, tool, badge_val=None, **arguments):
+            raw = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                              "params": {"name": tool, "arguments": arguments}}).encode()
+            headers = {"Authorization": f"Bearer {key}", "Content-Length": str(len(raw))}
+            if badge_val:
+                headers["X-Antechamber-Badge"] = badge_val
+            out = []
+            h = types.SimpleNamespace(remote_identity=None, rfile=io.BytesIO(raw), headers=headers,
+                                      _send=lambda code, obj: out.append((code, obj)))
+            mcp_http.route_mcp(h)
+            return out[0]
+
+        with patch.dict(recall.SHELVES, clear=True), \
+                patch.dict(recall.KINDS), \
+                patch.object(recall, "PUBLIC_SHELVES", []), \
+                patch.dict(mcp_http.C._d, {"adapters": cfg["adapters"], "mcp": {}, "remote": {},
+                                           "rooms": {"path": self.paths.rooms}}), \
+                patch.object(rooms, "default", lambda: self.reg()), \
+                patch.object(rooms.Registry, "_sealed_coin", return_value=3):
+            self.assertEqual(adapters.check_config(cfg), [])
+            recall.load_configured(specs=[], cfg=cfg)
+            refreshed = adapters.refresh_all(recall.PUBLIC_SHELVES)
+            self.assertTrue(all("error" not in r for r in refreshed.values()), refreshed)
+
+            # Before cancel: Wren reads shared note, siloed session note, and Wren's journal
+            code, resp = mcp_call(old_key, "search_store", old_badge, store="notes", query="silver astrolabe")
+            self.assertEqual(code, 200)
+            self.assertIn("silver astrolabe", resp["result"]["content"][0]["text"])
+            code, resp = mcp_call(old_key, "search_store", old_badge, store="journal", query="amber lantern")
+            self.assertEqual(code, 200)
+            self.assertIn("amber lantern", resp["result"]["content"][0]["text"])
+
+            # 3. Owner cancels the room's key
+            reg.cancel_room_key(owner, old["room"])
+            self.assertIsNone(reg.identify(old_key))
+            self.assertIsNone(reg.identify(old_key, old_badge))
+            self.assertEqual(mcp_call(old_key, "search_store", old_badge, store="notes", query="silver astrolabe")[0], 401)
+            self.assertEqual(mcp_call(old_key, "search_store", old_badge, store="journal", query="amber lantern")[0], 401)
+
+            # 4. Interactive connect on the same setup offers Wren by name and re-binds the SAME agent id
+            self.out.clear()
+
+            def pick_wren(prompt):
+                self.out.append(prompt)
+                found = re.search(
+                    r"^\s*(\d+)\s+Wren\s+\(" + re.escape(wren_id) + r", in no app now\)", prompt, re.M
+                )
+                self.assertIsNotNone(found, prompt)
+                return found.group(1)
+
+            s = connect.Setup(self.home, run=self.world.run, http=self.http, keychain=self.kc,
+                              system="darwin", ask=pick_wren, say=self.out.append, sleep=lambda sec: None,
+                              uid=501, interactive=True, health_timeout=1, environ={})
+            self.assertEqual(s.connect("claude-code"), 0)
+            prompt_out = self.text()
+            self.assertIn(f"Wren  ({wren_id}, in no app now)", prompt_out)
+            reconnected = self.stored("claude-code")
+            self.assertNotEqual(reconnected["room"], old["room"])
+            self.assertNotEqual(reconnected["key"], old_key)
+            self.assertEqual(aid(reconnected, "Wren"), wren_id)
+            new_key, new_badge = reconnected["key"], reconnected["badges"][wren_id]
+            self.assertNotEqual(new_badge, old_badge)
+            caller = reg.identify(new_key, new_badge)
+            self.assertEqual((caller.agent_id, caller.agent, caller.private), (wren_id, "Wren", False))
+
+            # 5. Old key & old badge stay refused; new key + new badge reads notes (shared & siloed) and journal
+            self.assertEqual(mcp_call(old_key, "recall", old_badge, query="silver astrolabe")[0], 401)
+            self.assertEqual(mcp_call(old_key, "recall", None, query="silver astrolabe")[0], 401)
+            self.assertEqual(mcp_call(new_key, "recall", old_badge, query="amber lantern")[0], 401)
+
+            code, resp = mcp_call(new_key, "search_store", new_badge, store="notes", query="silver astrolabe")
+            self.assertEqual(code, 200)
+            self.assertIn("silver astrolabe", resp["result"]["content"][0]["text"])
+
+            # Even when the notes shelf is siloed, Wren's claimed session note stays readable
+            reg.set_shelf_siloed(owner, "notes", True, recall.SHELVES.values())
+            code, resp = mcp_call(new_key, "search_store", new_badge, store="notes", query="cobalt astrolabe")
+            self.assertEqual(code, 200)
+            self.assertIn("cobalt astrolabe", resp["result"]["content"][0]["text"])
+
+            code, resp = mcp_call(new_key, "search_store", new_badge, store="journal", query="amber lantern")
+            self.assertEqual(code, 200)
+            journal_hit = resp["result"]["content"][0]["text"]
+            self.assertIn("amber lantern", journal_hit)
+            # Open the journal item in full too, and verify another agent's journal stays blocked
+            m = re.search(r"\| id: ([^\]]+)\]", journal_hit)
+            self.assertIsNotNone(m, journal_hit)
+            code, resp = mcp_call(new_key, "open_item", new_badge, store="journal", id=m.group(1))
+            self.assertEqual(code, 200)
+            self.assertIn("amber lantern", resp["result"]["content"][0]["text"])
+            code, resp = mcp_call(new_key, "search_store", new_badge, store="journal", query="crimson compass")
+            self.assertEqual(code, 200)
+            self.assertTrue(resp["result"]["content"][0]["text"].startswith("No matches for:"))
+            self.assertNotIn("stays locked away", resp["result"]["content"][0]["text"])
+
+            # Non-interactive reconnect by --agent Wren after a second cancel also re-binds the SAME agent id
+            reg.cancel_room_key(owner, reconnected["room"])
+            self.assertEqual(self.cli(["connect", "claude-code", "--agent", "Wren"]), 0)
+            again = self.stored("claude-code")
+            self.assertEqual(aid(again, "Wren"), wren_id)
+            self.assertEqual(mcp_call(new_key, "recall", new_badge, query="amber lantern")[0], 401)
+            code, resp = mcp_call(again["key"], "search_store", again["badges"][wren_id],
+                                  store="journal", query="amber lantern")
+            self.assertEqual(code, 200)
+            self.assertIn("amber lantern", resp["result"]["content"][0]["text"])
+
     def test_uninstall_keeps_notes_and_says_where(self):
         self.cli(["connect", "claude-code"])
         note = os.path.join(self.paths.notes, "a.md")

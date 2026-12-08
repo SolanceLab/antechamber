@@ -246,6 +246,31 @@ class Contract(RegistryCase):
         seen = {r["id"]: r for r in self.reg.list_rooms(self.owner)}
         self.assertIsNotNone(seen[laptop["room"]["id"]]["last_seen"])
 
+    def test_list_rooms_order_is_oldest_first_with_id_tiebreak_and_ignores_last_seen(self):
+        first = self.enrol(app="claude-code")
+        self.clock.now += 10
+        second = self.enrol(app="codex")
+        self.clock.now += 10
+        third = self.enrol(app="antigravity")
+        # Updating last_seen on newer rooms never moves them ahead of older ones
+        self.clock.now += 100
+        self.reg.identify(third["key"])
+        self.clock.now += 100
+        self.reg.identify(second["key"])
+        want = [first["room"]["id"], second["room"]["id"], third["room"]["id"]]
+        for _ in range(3):
+            self.assertEqual([r["id"] for r in self.reg.list_rooms(self.owner)], want)
+        # Ties in created timestamp break deterministically by room id
+        tied_a = self.enrol(app="claude-code", computer="laptop", name="Laptop")
+        tied_b = self.enrol(app="codex", computer="laptop", name="Laptop")
+        self.assertEqual(tied_a["room"]["created"], tied_b["room"]["created"])
+        self.reg.identify(tied_b["key"])
+        self.clock.now += 100
+        self.reg.identify(tied_a["key"])
+        tied_want = sorted([tied_a["room"]["id"], tied_b["room"]["id"]])
+        listed_ids = [r["id"] for r in self.reg.list_rooms(self.owner)]
+        self.assertEqual(listed_ids, want + tied_want)
+
     def test_private_switch_persists_after_a_fresh_read(self):
         got = self.enrol()
         self.reg.set_room_private(self.owner, got["room"]["id"], True)
@@ -269,7 +294,7 @@ class JoinCodes(RegistryCase):
     def test_code_joins_once_with_private_access_off(self):
         made = self.reg.make_join_code(self.owner, "antigravity")
         self.assertEqual(set(made), {"code", "command", "expires_at"})
-        self.assertEqual(made["command"], f'connect antigravity --join {made["code"]}')
+        self.assertEqual(made["command"], f'uvx antechamber connect antigravity --join {made["code"]}')
         self.assertEqual(rooms._parse(made["expires_at"]), self.clock.now + 15 * 60)
         joined = self.reg.redeem_join_code(made["code"].lower(), "Travel laptop", agents=["helper"])
         self.assertEqual(joined["room"]["app"], "antigravity")

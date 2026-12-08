@@ -28,6 +28,7 @@ import logging
 import os
 import re
 import secrets
+import shlex
 import stat
 import tempfile
 import threading
@@ -880,9 +881,10 @@ class Registry:
                 "apps": [{"slug": k, "name": v} for k, v in APP_NAMES.items()]}
 
     def list_rooms(self, cred):
-        """listRooms(): this computer first, then other computers, then remote rooms; most recently seen first. Each
-        room lists its agents by name, id and origin ("join": a joining room named it), so two agents with one name
-        are told apart, and `shared_key` marks a room whose one key carries two or more agents."""
+        """listRooms(): this computer first, then other computers, then remote rooms; oldest connection first
+        (ties by room id). Each room lists its agents by name, id and origin ("join": a joining room named it), so
+        two agents with one name are told apart, and `shared_key` marks a room whose one key carries two or more
+        agents."""
         data = self._load()
         if not data:
             raise NotOwner("no owner credential yet")
@@ -893,8 +895,7 @@ class Registry:
             # two or more agents on one key: each can speak as the others (SHARED_KEY says it to the person)
             rooms.append(dict(self._public(data, r), agents=agents, shared_key=len(agents) >= 2))
         group = lambda r: 0 if r["this_computer"] else 1 if r["kind"] == "local" else 2
-        rooms.sort(key=lambda r: (r["last_seen"] or "", r["created"]), reverse=True)
-        return sorted(rooms, key=group)
+        return sorted(rooms, key=lambda r: (group(r), r["created"] or "", r["id"]))
 
     def set_room_private(self, cred, room_id, on):
         """setRoomPrivate(id, on): the Allowed rooms switch, by room id."""
@@ -937,7 +938,8 @@ class Registry:
                     ids.append(found["id"])
             expires = self.clock() + CODE_MINUTES * 60
             data["codes"] = [{"hash": _hash(code), "app": app.strip(), "expires": expires, "agents": ids}]
-        return {"code": code, "command": f"connect {app.strip()} --join {code}", "expires_at": _iso(expires)}
+        return {"code": code, "command": f"uvx antechamber connect {shlex.quote(app.strip())} --join {code}",
+                "expires_at": _iso(expires)}
 
     def redeem_join_code(self, code, computer_name="", name=None, agents=(), app=None, setup=None,
                          default_setup=True, setup_name=None, computer_key=None):

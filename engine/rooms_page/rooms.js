@@ -79,6 +79,15 @@
     return APP_LABELS[slug] || slug;
   }
 
+  function cliApp(room) {
+    const raw = String((room && room.app) || "").trim();
+    if ((room && room.kind === "remote") || raw.startsWith("remote:")) {
+      const name = String((room && room.name) || raw).trim();
+      return /[\s"'\\$`]/.test(name) ? `'${name.replace(/'/g, "'\\''")}'` : name;
+    }
+    return raw;
+  }
+
   function getCsrf() {
     const el = document.querySelector('meta[name="antechamber-csrf"]');
     return el ? (el.getAttribute("content") || "") : "";
@@ -269,9 +278,9 @@
       if (codeRemainingMs() <= 0) {
         st.code.expired = true;
         stopCodeTimer();
-      }
-      if (st.tab === "apps" && !st.engineDown && !st.signedOut) {
-        renderApps();
+        if (st.tab === "apps" && !st.engineDown && !st.signedOut) {
+          renderApps();
+        }
       }
     }, 15000);
   }
@@ -299,9 +308,13 @@
       room.kind === "remote"
         ? ""
         : `<span class="pill">${room.this_computer ? "this computer" : "another computer"}</span>`;
-    const computerPart =
-      room.kind !== "remote" && room.computer_name ? ` · Computer: ${esc(room.computer_name)}` : "";
     const lastSeen = room.last_seen ? `Last seen ${formatDayTime(room.last_seen)}` : "Not seen yet";
+    const metaParts = [];
+    if (room.kind !== "remote" && room.computer_name) {
+      metaParts.push(`Computer: ${esc(room.computer_name)}`);
+    }
+    metaParts.push(`Connected ${esc(formatDay(room.created))}`);
+    metaParts.push(esc(lastSeen));
 
     const roomAgents = Array.isArray(room.agents) ? room.agents : [];
     const agentsMarkup = roomAgents.length
@@ -320,9 +333,15 @@
     const isCancelConfirm = st.confirmCancel === room.id;
     const lastOnHere =
       room.this_computer && st.rooms.filter((r) => r.this_computer).length === 1;
-    const cancelBody =
-      `${appDisplay(room.app)} will stop reaching your notes at once: no searching, no recall, no new notes from it. ` +
-      "Notes it already wrote stay. To use it again, connect it again and it gets a new key." +
+    const cmdApp = cliApp(room);
+    const computerLabel =
+      room.computer_name ||
+      (room.this_computer ? st.engine.computer_name || "this computer" : "that computer");
+    const cancelBodyHtml =
+      `${esc(appDisplay(room.app))} will stop reaching your notes at once: no searching, no recall, no new notes from it. ` +
+      `Notes it already wrote stay. To use it again, run <code class="code-inline">uvx antechamber connect ${esc(
+        cmdApp
+      )}</code> on ${esc(computerLabel)}; it gets a new key and you choose its agents again.` +
       (lastOnHere
         ? " This is the last app on this computer. The engine keeps running. To stop it, uninstall."
         : "");
@@ -355,7 +374,7 @@
     const cancelHtml = isCancelConfirm
       ? `<div class="confirm-box" role="region" aria-label="Confirm cancel key">
           <p>Cancel the key for <span class="highlight">${esc(room.name)}</span>?</p>
-          <p>${esc(cancelBody)}</p>
+          <p>${cancelBodyHtml}</p>
           <div class="btn-row">
             <button type="button" class="confirm-yes" data-cancel-yes="${esc(room.id)}" ${
               st.busy ? "disabled" : ""
@@ -374,9 +393,7 @@
         <h2 id="room-title-${esc(room.id)}" class="panel-heading">${esc(room.name)}</h2>
         ${kindPill}${wherePill}
       </div>
-      <p class="meta">App: ${esc(appDisplay(room.app))}${computerPart} · Connected ${esc(
-        formatDay(room.created)
-      )} · ${esc(lastSeen)}</p>
+      <p class="meta">${metaParts.join(" · ")}</p>
       ${room.kind === "remote" ? `<p class="meta">${esc(REMOTE_WARNING)}</p>` : ""}
       <div class="agents-line"><span>Agents:</span>${agentsMarkup}</div>
       ${isSharedKey ? `<p class="meta">${esc(SHARED_KEY_LINE)}</p>` : ""}
@@ -451,8 +468,6 @@
           st.busy ? "disabled" : ""
         }>Make a new code</button>`;
     } else {
-      const mins = Math.max(1, Math.ceil(codeRemainingMs() / 60000));
-      const countdown = mins === 1 ? "Expires in 1 min" : `Expires in ${mins} min`;
       inner = `<p class="body-text">One-time code: <strong class="code-inline">${esc(
         st.code.code
       )}</strong></p>
@@ -461,7 +476,6 @@
         <p class="body-text">This code works once and expires at <strong>${esc(
           formatClock(st.code.expires_at)
         )} today</strong> (15 minutes). It lets one app join your engine. It can't see your private facts until you switch it on.</p>
-        <p class="meta">${esc(countdown)}</p>
         ${st.codeCopied ? `<p role="status" class="meta">${esc(st.codeCopied)}</p>` : ""}
         <div class="btn-row">
           <button type="button" class="btn" data-copy-cmd>Copy command</button>
@@ -884,9 +898,15 @@
       render();
       try {
         const made = await api("POST", "/antechamber/rooms/code", { app: st.codeApp });
+        const rawCmd = String(made.command || "").trim();
+        const command = rawCmd.startsWith("uvx antechamber ")
+          ? rawCmd
+          : rawCmd.startsWith("connect ")
+            ? `uvx antechamber ${rawCmd}`
+            : `uvx antechamber connect ${st.codeApp} --join ${made.code}`;
         st.code = {
           code: made.code,
-          command: made.command,
+          command,
           expires_at: made.expires_at,
           expired: false,
         };
