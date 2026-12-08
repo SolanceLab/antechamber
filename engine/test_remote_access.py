@@ -194,12 +194,16 @@ class Door(unittest.TestCase):
         self.assertTrue(self.door(jwt=tok, path="/mcp?x=1")[1])
 
     def test_local_host_is_unchanged_and_still_needs_a_room_key(self):
-        h, ok = self.door(host="127.0.0.1:8790", jwt=self.token())
+        # A local request without tunnel/forwarding headers is admitted as local and still needs a room key.
+        h, ok = self.door(host="127.0.0.1:8790")
         self.assertTrue(ok)
         self.assertIsNone(h.remote_identity)
         with mock.patch.object(M, "_rooms_exist", return_value=True):
             M.route_mcp(h)
         self.assertEqual(h.out["code"], 401)
+        # Sending a tunnel header (Cf-Access-Jwt-Assertion) to the local host is treated as remote and refused.
+        _, ok_with_jwt = self.door(host="127.0.0.1:8790", jwt=self.token())
+        self.assertFalse(ok_with_jwt)
 
     def test_remote_absent_means_the_host_is_refused_as_today(self):
         with mock.patch.dict(C._d):

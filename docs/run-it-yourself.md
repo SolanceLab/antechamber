@@ -4,7 +4,7 @@
 
 ### Advanced: the HTTP service
 
-For several clients at once, a key, or the remote door, run the service yourself.
+For several clients at once, run the service yourself.
 
 1. Get the code and make your settings file:
 
@@ -30,40 +30,6 @@ The HTTP service answers MCP clients on the same computer that hold a room key. 
 
 - **Any other MCP client:** run `antechamber connect "<a name for it>"`. Its key is kept in your keychain under the name connect prints. The client sends it as `Authorization: Bearer <room key>` to `http://127.0.0.1:8790/mcp`.
 
-### Use it from claude.ai or ChatGPT (remote door)
+### Remote access and tunnels
 
-**Paused in this version.** The door now needs a room key as well as the sign-in, and a Cloudflare sign-in on its own is refused. claude.ai and ChatGPT cannot send a room key through these steps yet; a way to connect them comes with the tunnel setup in a later version. The steps below are kept for reference.
-
-Cloud apps cannot reach your computer, so Antechamber can open one door to the internet, locked by a sign-in. It stays closed until you set it up. You need a domain on Cloudflare (a free plan works) and `cloudflared` installed.
-
-1. **A tunnel to your computer.** `cloudflared tunnel create antechamber`, then `cloudflared tunnel route dns antechamber antechamber.example.com`, and run it with a config that sends only `/mcp` to Antechamber:
-
-   ```yaml
-   tunnel: <tunnel id>
-   credentials-file: /path/to/<tunnel id>.json
-   ingress:
-     - hostname: antechamber.example.com
-       path: ^/mcp$
-       service: http://127.0.0.1:8790
-       originRequest:
-         httpHostHeader: antechamber.example.com
-     - service: http_status:404
-   ```
-
-2. **A sign-in in front of it.** In Cloudflare Zero Trust: add the **One-time PIN** login method, then add a **Self-hosted application** for `antechamber.example.com` with one **Allow** policy for your own email. In the application's advanced settings turn on **Managed OAuth** with dynamic client registration, and allow these return addresses: `https://claude.ai/api/mcp/auth_callback`, `https://claude.com/api/mcp/auth_callback`, plus "any localhost" and "any loopback" (the ChatGPT desktop app signs in through your own computer). Copy the application's **AUD tag**.
-3. **Tell Antechamber about the door** in your settings file, then restart it:
-
-   ```toml
-   [remote]
-   host = "antechamber.example.com"                    # exactly the tunnel's hostname
-   access_team = "https://<your-team>.cloudflareaccess.com"
-   access_aud = "<the application's AUD tag>"
-   ```
-
-   On that host Antechamber answers only `POST /mcp`, and only with a valid Cloudflare sign-in pass (whose signature it checks itself) and a room key. Everything else stays local, and local use still needs a room key.
-4. **Connect the app.**
-   - **claude.ai:** Settings, Connectors, Add custom connector, address `https://antechamber.example.com/mcp`. Leave the OAuth fields empty; it detects the sign-in.
-   - **ChatGPT desktop:** Plugins, Add, Add MCP server, type Streamable HTTP, the same address, no token or headers.
-   - Sign in with the email from step 2 and type the code it sends you promptly; a slow sign-in can expire. The sign-in lasts 24 hours.
-
-Tested on 5 November 2026 with claude.ai and the ChatGPT desktop app. Grok's custom connectors use the same kind of sign-in but have not been tested.
+**Tunnels come in a later version.** The local port (`127.0.0.1:8790`) is for this computer only: do not point a Cloudflare tunnel or reverse proxy at it. Any request carrying forwarding or tunnel headers (`Forwarded`, `X-Forwarded-*`, `X-Real-IP`, `CF-Connecting-IP`, `Cf-Access-Jwt-Assertion`, `CF-Ray`, `True-Client-IP`, `Via`) is treated as remote and refused on the local port. Remote access (for claude.ai, ChatGPT, phone, or a second computer) will get its own remote-only port in the tunnel release.

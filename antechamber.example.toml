@@ -2,9 +2,10 @@
 # and fill in your own values. Keep the real file out of git. Relative paths resolve against this file's folder.
 # Validate without connecting to anything:  python3 engine/antechamber_recall.py --check
 
-[service]                      # the local recall service (listens on 127.0.0.1 only)
+[service]                      # the local recall service (listens on 127.0.0.1 for local requests only; tunnels come in a later version)
 port = 8790
 extensions = ["mcp_http:register"]   # mounts POST /mcp; every caller needs a room key from `antechamber connect`
+require_room_key = true        # GET /antechamber/recall also requires a room key (default true)
 
 # [mcp] key and [mcp.channel_keys] are retired: they are refused. `antechamber connect` moves them into rooms.
 

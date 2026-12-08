@@ -15,6 +15,7 @@ import os
 
 import config as C
 import antechamber_recall
+import remote_access
 import rooms
 from adapters.user_info import Visibility, SEALED_MARKER
 
@@ -253,7 +254,7 @@ def _rooms_exist():
 
 
 def route_mcp(h):
-    remote = bool(getattr(h, "remote_identity", None))
+    remote = remote_access.is_remote_request(h)
     header = h.headers.get("Authorization") or ""
     room, refused = owner_reader(header, remote)        # the owner's own read path (dashboard, command line)
     if room is None and not refused:

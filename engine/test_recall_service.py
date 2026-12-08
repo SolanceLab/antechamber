@@ -1,16 +1,17 @@
 # Antechamber — Copyright (c) 2026 House of Solance. PolyForm Noncommercial 1.0.0. Required Notice: Copyright (c) 2026 House of Solance (https://github.com/SolanceLab)
 """The generic recall service: route registry, hooks, extensions, /health and 404 — no House routes here.
 Run: python3 -m unittest test_recall_service -v   (from engine/)"""
-import types, unittest
+import os, tempfile, types, unittest
 from unittest import mock
 import recall_service as R
+import rooms
 
 
-def call(method, path, routes=None):
+def call(method, path, routes=None, headers=None):
     import io
     h = R.H.__new__(R.H)
     h.path, h.command = path, method.upper()
-    h.headers, h.rfile = {"Content-Length": "0"}, io.BytesIO(b"")
+    h.headers, h.rfile = {"Content-Length": "0", **(headers or {})}, io.BytesIO(b"")
     out = {}
     h._send = lambda code, obj: out.update(code=code, obj=obj)
     getattr(h, "do_" + method)()
@@ -58,16 +59,27 @@ class Recall(unittest.TestCase):
     OUT = {"query": "q", "searched": "q", "winners": [{"kind": "message", "date": "2023-05-08",
            "lines": [{"message": "we went yesterday", "dates": ["yesterday = Sunday 7 May 2023"]}]}], "shelves": {}, "failed": []}
 
+    def setUp(self):
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(mock.patch.dict(R.C._d, {"rooms": {"path": os.path.join(tmp, "rooms.json")}}))
+        reg = rooms.default()
+        owner = reg.create_owner(computer_id="desk")
+        self.auth = {"Authorization": f"Bearer {reg.enrol(owner, 'claude-code', 'desk')['key']}"}
+
     def _recall(self, **kw):
         import copy
-        return mock.patch.object(R.antechamber_recall, "recall", lambda q, n, windows: copy.deepcopy(self.OUT))
+        return mock.patch.object(R.antechamber_recall, "recall", lambda q, n, windows, room=None: copy.deepcopy(self.OUT))
+
+    def test_keyless_recall_is_refused(self):
+        with clean(), self._recall():
+            self.assertEqual(call("GET", "/antechamber/recall?q=q")["code"], 401)
 
     def test_dates_fold_into_the_line_text_and_hooks_run_in_order(self):
         seen = []
         with clean(), self._recall():
             R.add_hook("before_recall", lambda q: (None, {"extra": 1}))
             R.add_hook("after_recall", lambda q, out: seen.append(list(out)) or out.update(after=True))
-            out = call("GET", "/antechamber/recall?q=q")["obj"]
+            out = call("GET", "/antechamber/recall?q=q", headers=self.auth)["obj"]
         self.assertEqual(out["winners"][0]["lines"][0], {"message": "we went yesterday  (yesterday = Sunday 7 May 2023)"})
         self.assertEqual(list(out), ["query", "searched", "winners", "shelves", "failed", "after", "extra"])
         self.assertEqual(seen, [["query", "searched", "winners", "shelves", "failed"]])
@@ -75,19 +87,19 @@ class Recall(unittest.TestCase):
     def test_a_before_hook_can_answer_early(self):
         with clean(), self._recall():
             R.add_hook("before_recall", lambda q: ({"early": q}, {}))
-            self.assertEqual(call("GET", "/antechamber/recall?q=hi")["obj"], {"early": "hi"})
+            self.assertEqual(call("GET", "/antechamber/recall?q=hi", headers=self.auth)["obj"], {"early": "hi"})
 
     def test_errors_are_500_unless_a_hook_shapes_them(self):
         def boom(*a, **k): raise RuntimeError("down")
         with clean(), mock.patch.object(R.antechamber_recall, "recall", boom):
-            self.assertEqual(call("GET", "/antechamber/recall?q=q"), {"code": 500, "obj": {"error": "down"}})
+            self.assertEqual(call("GET", "/antechamber/recall?q=q", headers=self.auth), {"code": 500, "obj": {"error": "down"}})
             R.add_hook("on_error", lambda q, e: (200, {"fallback": str(e)}))
-            self.assertEqual(call("GET", "/antechamber/recall?q=q"), {"code": 200, "obj": {"fallback": "down"}})
+            self.assertEqual(call("GET", "/antechamber/recall?q=q", headers=self.auth), {"code": 200, "obj": {"fallback": "down"}})
 
     def test_wide_and_caller_chrono_flags(self):
         with clean(), self._recall(), mock.patch.object(R.antechamber_recall, "WIDE", True):
             R.LIVE_CHRONO = True
-            out = call("GET", "/antechamber/recall?q=how many times")["obj"]
+            out = call("GET", "/antechamber/recall?q=how many times", headers=self.auth)["obj"]
         self.assertEqual((out["wide"], out["order"]), (True, "chrono"))
 
 

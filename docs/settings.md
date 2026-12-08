@@ -6,7 +6,7 @@ The service reads one settings file: `~/.config/antechamber/config.toml` (the pl
 
 | Section | What it sets |
 |---|---|
-| `[service]` | `port` (default 8790); `extensions = ["mcp_http:register"]` mounts the MCP endpoint |
+| `[service]` | `port` (default 8790, local-only — do not point a tunnel at it; tunnels come in a later version on their own port); `extensions = ["mcp_http:register"]` mounts the MCP endpoint; `require_room_key` (default `true`) requires a room key on `GET /antechamber/recall` too |
 | `[mcp]` | retired: the shared `key` (and `ANTECHAMBER_MCP_KEY`) is refused; every caller uses a room key from `antechamber connect` |
 | `[mcp.channel_keys]` | retired: channel keys are refused; `antechamber connect` turns each channel into a room (see [Updating](updating.md)) |
 | `[embedder]` | `backend` (`ollama` or `openai`), `url`, `model`, `dims`; `api_key_env` names an environment variable, never the key |

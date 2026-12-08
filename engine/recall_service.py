@@ -7,7 +7,7 @@ GET /health                              ok (settings loaded, adapters installed
 Everything else comes from extensions named in the settings file ([service] extensions = ["module:fn"]); each
 is called with this module at startup and adds routes (add_get, add_post, add_verb) and hooks (add_hook).
 Public adapters' indexes refresh in the background (start_refresher), never inside a recall."""
-import ipaddress, json, sys, urllib.parse
+import ipaddress, json, re, sys, urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import config as C   # machine settings (~/.config/antechamber/config.toml), never in code
 import antechamber_recall
@@ -54,10 +54,11 @@ def route_recall(h, qs):
     headers = getattr(h, "headers", None) or {}
     auth = headers.get("Authorization")
     room, refused = None, False
+    remote = is_remote_request(h)
     from mcp_http import badge_header, owner_reader
     badge = badge_header(headers)      # every repeated badge field, so several badges always read as ambiguous
     if auth:
-        room, refused = owner_reader(auth, bool(getattr(h, "remote_identity", None)))   # the owner reads everything
+        room, refused = owner_reader(auth, remote)   # the owner reads everything (local requests only)
     if room is None and not refused and (auth or badge):
         from mcp_http import room_auth
         # Auto-recall (the plugin's hook): a valid room key with a missing, unknown, revoked, other-room or
@@ -67,8 +68,8 @@ def route_recall(h, qs):
         # a failed room key or badge, or any other credential (the retired shared key and channel keys): refused,
         # never read as a keyless recall nor answered by a hook
         return h._send(401, {"error": "unauthorized"})
-    if room is None and C.get("service", "require_room_key", False) is True:
-        return h._send(401, {"error": "a room key is required"})     # set by antechamber connect: no keyless recall
+    if room is None and (remote or C.get("service", "require_room_key", True) is not False):
+        return h._send(401, {"error": "a room key is required"})     # keyless recall is off by default (and never remote)
     extras={}
     for hook in HOOKS["before_recall"]:
         early, more = hook(q)
@@ -126,43 +127,100 @@ add_get("/antechamber/recall", route_recall)
 add_get("/health", route_health)
 rooms.register(sys.modules[__name__])   # owner-only room management (local requests only)
 
-# "Local" is decided by the socket's peer address alone: a request from another computer is never local, whatever
-# its Host header says (a tunnel can rewrite Host to localhost). A local peer must still name a local host (and, from
-# a browser, a local origin), so a page on another site cannot reach this service through DNS rebinding; the Host
-# check can only refuse, never make a request local. [service] allowed_hosts adds local names (for example a
-# hosts-file alias for 127.0.0.1). Remote callers get their own door (remote_access), never these names.
+# "Local" is decided by the socket's peer address AND the absence of any forwarding or tunnel header: a request from
+# another computer or through a local proxy/tunnel is never local, whatever its Host header says (a tunnel can rewrite
+# Host to localhost). A local peer must still name a local host (and, from a browser, a local origin), so a page on
+# another site cannot reach this service through DNS rebinding; the Host check can only refuse, never make a request
+# local. [service] allowed_hosts adds local names (for example a hosts-file alias for 127.0.0.1). Do not point a tunnel
+# at the local port; tunnels get their own remote port in a later version.
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "[::1]", "::1"}
+FORWARDING_HEADERS = remote_access.FORWARDING_HEADERS
+has_forwarding_header = remote_access.has_forwarding_header
+loopback_peer = remote_access.loopback_peer
+is_remote_request = remote_access.is_remote_request
+_HOST_LABEL_RE = re.compile(r"^[a-z0-9.-]+$")
 
 
-def loopback_peer(h):
-    """True when the request came from this computer (a loopback peer address). A handler with no peer address is
-    an in-process call (tests, the engine itself), never a network request."""
-    peer = getattr(h, "client_address", None)
-    if peer is None:
-        return True
-    try:
-        ip = ipaddress.ip_address(str(peer[0] if isinstance(peer, (tuple, list)) else peer).split("%", 1)[0])
-    except (ValueError, IndexError):
-        return False
-    mapped = getattr(ip, "ipv4_mapped", None)
-    return (mapped or ip).is_loopback
+class MalformedHost(ValueError):
+    """A Host header that cannot be parsed (unclosed bracket, bad port, whitespace, duplicate Host, etc.)."""
+
+
+def _header_values(hdrs, name):
+    if not hdrs:
+        return []
+    get_all = getattr(hdrs, "get_all", None)
+    if callable(get_all):
+        return list(get_all(name) or ())
+    low = name.lower()
+    items = hdrs.items() if hasattr(hdrs, "items") else ()
+    return [v for k, v in items if str(k).lower() == low and v is not None]
+
+
+def parse_host(hdrs):
+    """The request's normalized host name (port removed, lowercased), or "" when no Host header was sent.
+    Raises MalformedHost on duplicate, empty, unclosed-bracket, bad-port or otherwise malformed Host headers."""
+    values = _header_values(hdrs, "Host")
+    if not values:
+        return ""
+    if len(values) > 1:
+        raise MalformedHost("multiple Host headers")
+    raw = str(values[0]).strip()
+    if not raw:
+        raise MalformedHost("empty Host header")
+    if any(ord(c) <= 0x20 or ord(c) >= 0x7F or c in "/?#@\\" for c in raw):
+        raise MalformedHost("invalid character in Host header")
+    host = raw.lower()
+    if host.startswith("["):
+        end = host.find("]")
+        if end < 0:
+            raise MalformedHost("unclosed IPv6 bracket in Host header")
+        literal, rest = host[1:end], host[end + 1:]
+        try:
+            ipaddress.IPv6Address(literal)
+        except ValueError:
+            raise MalformedHost("invalid IPv6 literal in Host header") from None
+        if rest:
+            if not rest.startswith(":"):
+                raise MalformedHost("trailing characters after IPv6 literal in Host header")
+            port = rest[1:]
+            if not port or not port.isascii() or not port.isdigit() or not (1 <= int(port) <= 65535):
+                raise MalformedHost("invalid port in Host header")
+        return host[:end + 1]
+    if "[" in host or "]" in host:
+        raise MalformedHost("unexpected bracket in Host header")
+    if host.count(":") > 1:
+        raise MalformedHost("unexpected colons in Host header")
+    if ":" in host:
+        name, port = host.rsplit(":", 1)
+        if not name or not port or not port.isascii() or not port.isdigit() or not (1 <= int(port) <= 65535):
+            raise MalformedHost("invalid port in Host header")
+    else:
+        name = host
+    if not _HOST_LABEL_RE.fullmatch(name) or name.startswith(".") or ".." in name:
+        raise MalformedHost("invalid hostname in Host header")
+    return name
 
 
 def local_request(h):
     h.remote_identity = None                     # set only by remote_access.admit, for a verified Access request
-    if remote_access.is_remote(h):               # the one opt-in public host: /mcp only, Access JWT and a room key
+    hdrs = getattr(h, "headers", None) or {}     # a real request always has headers; in-process callers may not
+    try:
+        name = parse_host(hdrs)
+    except MalformedHost:
+        return False
+    if remote_access.is_remote(h):               # the opt-in remote door: /mcp only, Access JWT and a room key
         return remote_access.admit(h, urllib.parse.urlparse(getattr(h, "path", "") or "").path, getattr(h, "command", ""))
-    if not loopback_peer(h):                     # another computer: refused on every route, whatever Host says
+    if not loopback_peer(h) or has_forwarding_header(h):   # another computer or a proxy/tunnel: never local
         return False
     allowed = LOCAL_HOSTS | {str(x).lower() for x in (C.get("service", "allowed_hosts", []) or [])}
-    hdrs = getattr(h, "headers", None) or {}     # a real request always has headers; in-process callers may not
-    host = (hdrs.get("Host") or "").strip().lower()
-    name = host[:host.index("]") + 1] if host.startswith("[") else host.rsplit(":", 1)[0] if host.count(":") == 1 else host
-    if host and name not in allowed:        # no Host at all (HTTP/1.0 tools) cannot be a browser's rebinding request
+    if name and name not in allowed:             # no Host at all (HTTP/1.0 tools) cannot be a browser's rebinding request
         return False
     origin = (hdrs.get("Origin") or "").strip().lower()
     if origin and origin != "null":
-        o = urllib.parse.urlparse(origin).hostname or ""
+        try:
+            o = urllib.parse.urlparse(origin).hostname or ""
+        except ValueError:
+            return False
         if o not in allowed and f"[{o}]" not in allowed:
             return False
     return True
@@ -171,13 +229,23 @@ def local_request(h):
 class H(BaseHTTPRequestHandler):
     remote_identity = None
     def log_message(self,*a): pass
+    def _check_access(self):
+        try:
+            parse_host(getattr(self, "headers", None))
+        except MalformedHost:
+            self._send(400, {"error": "malformed Host header"})
+            return False
+        if not local_request(self):
+            self._send(403, {"error": "not a local request"})
+            return False
+        return True
     def do_POST(self):
-        if not local_request(self): return self._send(403,{"error":"not a local request"})
+        if not self._check_access(): return
         fn=POST_ROUTES.get(urllib.parse.urlparse(self.path).path)
         if fn is None: return self._send(404,{"error":"not found"})
         return fn(self)
     def do_GET(self):
-        if not local_request(self): return self._send(403,{"error":"not a local request"})
+        if not self._check_access(): return
         u=urllib.parse.urlparse(self.path); qs=urllib.parse.parse_qs(u.query)
         fn=GET_ROUTES.get(u.path)
         if fn is None: return self._send(404,{"error":"not found"})
@@ -185,7 +253,7 @@ class H(BaseHTTPRequestHandler):
     def _other(self):
         fn=VERB_ROUTES.get((self.command, urllib.parse.urlparse(self.path).path))
         if fn is None: return self.send_error(501, "Unsupported method (%r)" % self.command)
-        if not local_request(self): return self._send(403,{"error":"not a local request"})
+        if not self._check_access(): return
         return fn(self)
     do_PUT = do_DELETE = do_PATCH = _other
     def _send(self,code,obj):

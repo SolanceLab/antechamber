@@ -770,7 +770,7 @@ class EnginePaths(unittest.TestCase):
                 self.assertEqual(self.route_recall(key)[0], 401)
         self.assertEqual(self.call("", "recall", access="verified", query="astrolabes")[0], 401)   # Access alone
         self.assertEqual(self.call("test-legacy", "recall", access="verified", query="astrolabes")[0], 401)
-        self.assertEqual(self.route_recall()[0], 200)       # keyless local recall on a self-run service: shared only
+        self.assertEqual(self.route_recall()[0], 401)       # keyless recall is refused by default (require_room_key=true)
         self.assertIn("astrolabes", self.text(self.barred["key"], "recall", query="astrolabes"))
 
     def test_badge_from_another_room_is_refused_at_the_door(self):

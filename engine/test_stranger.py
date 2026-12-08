@@ -15,6 +15,7 @@ import threading
 import time
 import types
 import unittest
+import urllib.error
 import urllib.parse
 import urllib.request
 from unittest import mock
@@ -361,6 +362,11 @@ class StrangerService(unittest.TestCase):
             HOOKS={"before_recall": [], "after_recall": [], "on_error": [], "health_extra": []},
             LIVE_CHRONO=False, EXTENSIONS_LOADED=[]))
         st.enter_context(mock.patch.multiple(R.C, LOADED=True, SERVICE_EXTENSIONS=[]))
+        st.enter_context(mock.patch.dict(R.C._d, {"rooms": {"path": os.path.join(self.tmp, "rooms.json")}}))
+        import rooms
+        reg = rooms.default()
+        owner = reg.create_owner(computer_id="desk")
+        self.room_key = reg.enrol(owner, "claude-code", "desk")["key"]
         st.enter_context(mock.patch.object(R, "REFRESHED", set()))
         A.load_configured(specs=[], cfg=stranger_cfg(self.tmp), embedder=embedders.HashEmbedder(256))
         adapters.refresh_all(A.PUBLIC_SHELVES)
@@ -377,10 +383,16 @@ class StrangerService(unittest.TestCase):
         self.addCleanup(srv.shutdown)
         self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
-    def get(self, path):
-        return json.loads(self.opener.open(f"http://127.0.0.1:{self.port}{path}", timeout=30).read())
+    def get(self, path, auth=True):
+        headers = {"Authorization": f"Bearer {self.room_key}"} if auth else {}
+        req = urllib.request.Request(f"http://127.0.0.1:{self.port}{path}", headers=headers)
+        return json.loads(self.opener.open(req, timeout=30).read())
 
     def test_http_recall_and_health(self):
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self.get("/antechamber/recall?q=backups", auth=False)
+        self.assertEqual(ctx.exception.code, 401)
+        ctx.exception.close()
         for q, ns, want in QUESTIONS:
             obj = self.get("/antechamber/recall?" + urllib.parse.urlencode({"q": q, "limit": 8}))
             self.assertTrue(found(obj["winners"], ns, want), q)

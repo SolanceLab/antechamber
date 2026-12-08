@@ -3,6 +3,7 @@
 channel keys become rooms, private access carried only where the old Allowed list named the channel, old keys refused
 after), `--dry-run` changes nothing, and the local door decides "local" by the peer address, never by Host. Fakes
 only: no real keychain, service manager or network."""
+from email.message import Message
 import io
 import json
 import os
@@ -238,9 +239,131 @@ class Upgrade(Case):
         self.assertFalse(os.path.exists(self.paths.rooms))
         self.assertIsNone(self.kc.get("owner"))
 
+    def test_casefold_duplicate_channels_deduplicated_in_find_dry_run_and_migrate(self):
+        with open(self.old, "w") as f:
+            f.write(OLD_SERVICE.format(notes=self.notes, you=self.you)
+                    .replace('OLD_GROUP_KEY = "group"', 'OLD_DUP_KEY = "desktop"\nOLD_GROUP_KEY = "group"'))
+        with open(os.path.join(self.paths.config_dir, "plugin.toml"), "w") as f:
+            f.write('[mcp.channel_keys]\nPLUGIN_DUP = "  DESKTOP  "\n')
+        legacy = connect.find_legacy(self.paths)
+        self.assertEqual(legacy.channels, ["Desktop", "group"])
+        self.assertEqual(self.cli(["connect", "claude-code", "--dry-run"]), 0, self.text())
+        self.assertEqual(self.text().lower().count("the channel desktop would become"), 1)
+        self.out.clear()
+        self.assertEqual(self.cli(["connect", "claude-code"]), 0, self.text())
+        remotes = [r for r in self.reg().list_rooms(self.kc.get("owner")) if r["kind"] == "remote"]
+        self.assertEqual(sorted(r["name"] for r in remotes), ["Desktop", "group"])
+        # Direct migrate_legacy uses the same shared rooms.dedupe_channels function too.
+        fresh = rooms.Registry(os.path.join(self.tmp, "direct-rooms.json"))
+        owner = fresh.create_owner(computer_id="desk")
+        s1 = connect.resolve_setup("remote:desktop", {}, self.home).id
+        got = fresh.migrate_legacy(owner, "desk", "Desk",
+                                   [("remote:desktop", "Desktop", s1), ("remote:desktop", "desktop", s1)], [])
+        self.assertEqual([m["channel"] for m in got["rooms"]], ["Desktop"])
+
+    def test_distinct_names_mapping_to_same_id_get_distinct_ids_and_dry_run_shows_both(self):
+        with open(self.old, "w") as f:
+            f.write(OLD_SERVICE.format(notes=self.notes, you=self.you).replace(
+                'OLD_DESKTOP_KEY = "Desktop"\nOLD_GROUP_KEY = "group"',
+                'K1 = "foo-bar"\nK2 = "foo_bar"\nK3 = "codex"\nK4 = "codex channel"',
+            ))
+        self.assertEqual(self.cli(["connect", "claude-code", "--dry-run"]), 0, self.text())
+        dry = self.text()
+        for ch in ("foo-bar", "foo_bar", "codex", "codex channel"):
+            self.assertIn(f"The channel {ch} would become its own room", dry)
+        ch_lines = [ln for ln in dry.splitlines() if ln.startswith("The channel ")]
+        self.assertEqual(len(ch_lines), 4)
+        ids_in_dry = [ln.rsplit("[", 1)[1].rstrip("]") for ln in ch_lines]
+        self.assertEqual(len(set(ids_in_dry)), 4, ids_in_dry)
+        self.assertTrue(all(i.startswith("remote:foo-bar-") for i in ids_in_dry[:2]), ids_in_dry)
+        self.assertTrue(all(i.startswith("remote:codex-channel-") for i in ids_in_dry[2:]), ids_in_dry)
+        self.out.clear()
+        self.assertEqual(self.cli(["connect", "claude-code"]), 0, self.text())
+        by_name = self.rooms_by_name()
+        apps = [by_name[ch]["app"] for ch in ("foo-bar", "foo_bar", "codex", "codex channel")]
+        self.assertEqual(apps, ids_in_dry)
+        self.assertEqual(len({by_name[ch]["id"] for ch in ("foo-bar", "foo_bar", "codex", "codex channel")}), 4)
+        for ch in ("foo-bar", "foo_bar", "codex", "codex channel"):
+            app = by_name[ch]["app"]
+            raw = self.kc.get(connect.key_name(app, connect.resolve_setup(app, {}, self.home).id))
+            self.assertIsNotNone(raw, ch)
+            self.assertEqual(self.reg().identify(json.loads(raw)["key"]).room_id, by_name[ch]["id"])
+
+    def test_upgrade_order_stores_keys_then_registers_then_marks_migrated(self):
+        events = []
+        orig_set = self.kc.set
+        orig_migrate = rooms.Registry.migrate_legacy
+        orig_mark = rooms.Registry.mark_legacy_migrated
+
+        def track_set(account, value):
+            if account.startswith("room:remote:"):
+                events.append(("key", account))
+            return orig_set(account, value)
+
+        def track_migrate(reg, *a, **kw):
+            events.append(("register", kw.get("mark", True)))
+            return orig_migrate(reg, *a, **kw)
+
+        def track_mark(reg, *a, **kw):
+            events.append(("mark",))
+            return orig_mark(reg, *a, **kw)
+
+        with patch.object(self.kc, "set", side_effect=track_set), \
+                patch.object(rooms.Registry, "migrate_legacy", track_migrate), \
+                patch.object(rooms.Registry, "mark_legacy_migrated", track_mark):
+            self.assertEqual(self.cli(["connect", "claude-code"]), 0, self.text())
+        self.assertEqual([e[0] for e in events], ["key", "key", "register", "mark"])
+        self.assertEqual(events[2], ("register", False))
+
+    def test_keychain_failure_leaves_nothing_marked_and_retries_cleanly(self):
+        orig_set = self.kc.set
+        remote_writes = 0
+
+        def fail_on_second_channel(account, value):
+            nonlocal remote_writes
+            if account.startswith("room:remote:"):
+                remote_writes += 1
+                if remote_writes == 2:
+                    raise connect.KeychainUnavailable("The keychain can't be written to (KeyringLocked).", 3)
+            return orig_set(account, value)
+
+        with patch.object(self.kc, "set", side_effect=fail_on_second_channel):
+            self.assertEqual(self.cli(["connect", "claude-code"]), 3)
+        # Nothing registered, nothing marked migrated, partial channel key cleaned up.
+        self.assertIsNone(self.reg().legacy_migrated())
+        self.assertEqual(self.reg().list_rooms(self.kc.get("owner")), [])
+        self.assertEqual([k for k in self.kc.data if k.startswith("room:remote:")], [])
+        # Once the keychain works again, re-running connect retries cleanly.
+        self.out.clear()
+        self.assertEqual(self.cli(["connect", "claude-code"]), 0, self.text())
+        self.assertIsNotNone(self.reg().legacy_migrated())
+        by_name = self.rooms_by_name()
+        self.assertEqual(set(by_name) & {"Desktop", "group"}, {"Desktop", "group"})
+        for ch in ("Desktop", "group"):
+            app = by_name[ch]["app"]
+            stored = json.loads(self.kc.get(connect.key_name(app, connect.resolve_setup(app, {}, self.home).id)))
+            self.assertEqual(self.reg().identify(stored["key"]).room_id, by_name[ch]["id"])
+
+    def test_require_room_key_defaults_to_true_everywhere(self):
+        # Example config has require_room_key = true.
+        example = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "antechamber.example.toml")
+        with open(example, "rb") as f:
+            self.assertIs(tomllib.load(f)["service"]["require_room_key"], True)
+        # Migrated engine.toml has require_room_key = true.
+        self.assertEqual(self.cli(["connect", "claude-code"]), 0, self.text())
+        with open(self.paths.settings, "rb") as f:
+            self.assertIs(tomllib.load(f)["service"]["require_room_key"], True)
+        # Code default with an empty [service] table refuses keyless GET /antechamber/recall with 401.
+        with patch.dict(recall_service.C._d, {"service": {}, "rooms": {"path": self.paths.rooms}}):
+            out = []
+            h = SimpleNamespace(headers={"Host": "127.0.0.1:8790"}, client_address=("127.0.0.1", 50000),
+                                _send=lambda code, obj: out.append((code, obj)))
+            recall_service.route_recall(h, {"q": ["sunstone"]})
+        self.assertEqual(out[0][0], 401)
+
 
 class PeerAddress(Case):
-    """F1: "local" is the socket's peer address; a Host rewritten to localhost from another computer is remote."""
+    """F1 & security review rules 1 & 5: local means loopback peer AND no forwarding/tunnel headers; malformed Host is 400."""
 
     def setUp(self):
         super().setUp()
@@ -250,11 +373,20 @@ class PeerAddress(Case):
         self.owner = reg.create_owner(computer_id="desk")
         self.key = reg.enrol(self.owner, "claude-code", "desk")["key"]
 
-    def request(self, method, path, peer, cred, host="127.0.0.1:8790", body=None):
+    def request(self, method, path, peer, cred, host="127.0.0.1:8790", body=None, extra_headers=None):
         raw = json.dumps(body).encode() if body is not None else b""
         h = recall_service.H.__new__(recall_service.H)
         h.path, h.command, h.client_address = path, method, (peer, 50000)
-        h.headers = {"Host": host, "Authorization": f"Bearer {cred}", "Content-Length": str(len(raw))}
+        if isinstance(extra_headers, Message):
+            h.headers = extra_headers
+        else:
+            h.headers = {"Content-Length": str(len(raw))}
+            if host is not None:
+                h.headers["Host"] = host
+            if cred is not None:
+                h.headers["Authorization"] = f"Bearer {cred}"
+            if extra_headers:
+                h.headers.update(extra_headers)
         h.rfile = io.BytesIO(raw)
         out = {}
         h._send = lambda code, obj: out.update(code=code, obj=obj)
@@ -276,3 +408,82 @@ class PeerAddress(Case):
 
     def test_a_local_peer_still_needs_a_local_host(self):
         self.assertEqual(self.request("GET", "/antechamber/rooms", "127.0.0.1", self.owner, "evil.example"), 403)
+
+    def test_forwarding_or_tunnel_headers_make_loopback_request_remote(self):
+        ping = {"jsonrpc": "2.0", "id": 1, "method": "ping"}
+        headers_to_test = [
+            ("Forwarded", "for=203.0.113.5"),
+            ("X-Forwarded-For", "203.0.113.5"),
+            ("x-forwarded-host", "antechamber.example.com"),
+            ("X-Forwarded-Proto", "https"),
+            ("X-Real-IP", "203.0.113.5"),
+            ("CF-Connecting-IP", "203.0.113.5"),
+            ("Cf-Access-Jwt-Assertion", "eyJ.eyJ.sig"),
+            ("CF-Ray", "8abc123-SIN"),
+            ("True-Client-IP", "203.0.113.5"),
+            ("Via", "1.1 cloudflare"),
+        ]
+        for hdr, val in headers_to_test:
+            with self.subTest(header=hdr):
+                # Through the local port: owner routes, /mcp, /health, /antechamber/recall are all refused (403).
+                self.assertEqual(self.request("GET", "/antechamber/rooms", "127.0.0.1", self.owner,
+                                              extra_headers={hdr: val}), 403)
+                self.assertEqual(self.request("POST", "/antechamber/rooms/code", "127.0.0.1", self.owner,
+                                              body={"app": "codex"}, extra_headers={hdr: val}), 403)
+                self.assertEqual(self.request("POST", "/mcp", "127.0.0.1", self.owner,
+                                              body=ping, extra_headers={hdr: val}), 403)
+                self.assertEqual(self.request("POST", "/mcp", "127.0.0.1", self.key,
+                                              body=ping, extra_headers={hdr: val}), 403)
+                self.assertEqual(self.request("GET", "/antechamber/recall?q=x", "127.0.0.1", self.owner,
+                                              extra_headers={hdr: val}), 403)
+                self.assertEqual(self.request("GET", "/health", "127.0.0.1", None,
+                                              extra_headers={hdr: val}), 403)
+                # Even on direct handler dispatch: owner routes get 403, owner cred refused on /mcp and /recall,
+                # room key required.
+                out = []
+                h_owner = SimpleNamespace(
+                    client_address=("127.0.0.1", 50000), remote_identity=None,
+                    headers={"Host": "127.0.0.1:8790", "Authorization": f"Bearer {self.owner}", hdr: val,
+                             "Content-Length": str(len(json.dumps(ping)))},
+                    rfile=io.BytesIO(json.dumps(ping).encode()),
+                    _send=lambda code, obj: out.append((code, obj)),
+                )
+                recall_service.GET_ROUTES["/antechamber/rooms"](h_owner, {})
+                self.assertEqual(out[-1][0], 403)
+                mcp_http.route_mcp(h_owner)
+                self.assertEqual(out[-1][0], 401)
+                recall_service.route_recall(h_owner, {"q": ["sunstone"]})
+                self.assertEqual(out[-1][0], 401)
+                h_room = SimpleNamespace(
+                    client_address=("127.0.0.1", 50000), remote_identity=None,
+                    headers={"Host": "127.0.0.1:8790", "Authorization": f"Bearer {self.key}", hdr: val,
+                             "Content-Length": str(len(json.dumps(ping)))},
+                    rfile=io.BytesIO(json.dumps(ping).encode()),
+                    _send=lambda code, obj: out.append((code, obj)),
+                )
+                mcp_http.route_mcp(h_room)
+                self.assertEqual(out[-1][0], 200)
+
+    def test_malformed_host_header_is_400_never_an_exception(self):
+        ping = {"jsonrpc": "2.0", "id": 1, "method": "ping"}
+        bad_hosts = [
+            "[::1", "[::1]:", "[::1]:abc", "[::1]:99999", "[::1]extra", "[not-ipv6]",
+            "localhost:", "localhost:abc", "localhost:0", "localhost:65536",
+            "127.0.0.1:8790:8790", "::1", "127.0.0.1]", "bad host",
+            "user@127.0.0.1", "127.0.0.1/path", "",
+        ]
+        for host in bad_hosts:
+            with self.subTest(host=host):
+                self.assertEqual(self.request("GET", "/health", "127.0.0.1", None, host=host), 400)
+                self.assertEqual(self.request("GET", "/antechamber/rooms", "127.0.0.1", self.owner, host=host), 400)
+                self.assertEqual(self.request("POST", "/mcp", "127.0.0.1", self.key, host=host, body=ping), 400)
+                # Direct local_request call also never raises an exception.
+                h = SimpleNamespace(headers={"Host": host}, client_address=("127.0.0.1", 50000))
+                self.assertFalse(recall_service.local_request(h))
+        # Duplicate Host headers are also 400.
+        dup = Message()
+        dup["Host"] = "127.0.0.1:8790"
+        dup["Host"] = "evil.example"
+        self.assertEqual(self.request("GET", "/health", "127.0.0.1", None, extra_headers=dup), 400)
+        # Valid IPv6 loopback Host still works.
+        self.assertEqual(self.request("GET", "/antechamber/rooms", "::1", self.owner, host="[::1]:8790"), 200)

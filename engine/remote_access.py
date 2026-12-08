@@ -9,6 +9,7 @@ Tokens and keys are never logged. Standard library only."""
 import base64
 import hashlib
 import hmac
+import ipaddress
 import json
 import logging
 import threading
@@ -25,6 +26,48 @@ MAX_AGE = 3600          # signing keys are re-read at least hourly, so a rotated
 FETCH_TIMEOUT = 5
 LEEWAY = 30
 MAX_TOKEN = 8192
+
+# Any proxy, forwarding or tunnel header makes a request non-local even from a loopback peer (e.g. a local cloudflared
+# or reverse proxy that rewrites Host to localhost).
+FORWARDING_HEADERS = frozenset({
+    "forwarded",
+    "x-forwarded-for",
+    "x-forwarded-host",
+    "x-forwarded-proto",
+    "x-real-ip",
+    "cf-connecting-ip",
+    "cf-access-jwt-assertion",
+    "cf-ray",
+    "true-client-ip",
+    "via",
+})
+
+
+def has_forwarding_header(h):
+    """True when the request carries any proxy, forwarding or tunnel header (case-insensitive)."""
+    hdrs = getattr(h, "headers", None) or {}
+    items = hdrs.items() if hasattr(hdrs, "items") else ()
+    return any(str(k).lower() in FORWARDING_HEADERS and v is not None for k, v in items)
+
+
+def loopback_peer(h):
+    """True when the request came from this computer (a loopback peer address). A handler with no peer address is
+    an in-process call (tests, the engine itself), never a network request."""
+    peer = getattr(h, "client_address", None)
+    if peer is None:
+        return True
+    try:
+        ip = ipaddress.ip_address(str(peer[0] if isinstance(peer, (tuple, list)) else peer).split("%", 1)[0])
+    except (ValueError, IndexError):
+        return False
+    mapped = getattr(ip, "ipv4_mapped", None)
+    return (mapped or ip).is_loopback
+
+
+def is_remote_request(h):
+    """True when the request is remote: admitted through a remote door, from a non-loopback peer, or carrying any
+    forwarding or tunnel header."""
+    return bool(getattr(h, "remote_identity", None)) or not loopback_peer(h) or has_forwarding_header(h)
 
 
 class RemoteAuthError(Exception):

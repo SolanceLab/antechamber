@@ -572,7 +572,7 @@ def _toml_table(header, table):
 
 def find_legacy(paths):
     """The earlier install's settings in ~/.config/antechamber, or None. A file that cannot be read is skipped."""
-    legacy, ids, port_seen = Legacy(), set(), False
+    legacy, ids, raw_channels, port_seen = Legacy(), set(), [], False
     for name in LEGACY_FILES:
         path = os.path.join(paths.config_dir, name)
         try:
@@ -598,9 +598,7 @@ def find_legacy(paths):
         if mcp:
             legacy.mcp = True
             chans = mcp.get("channel_keys") if isinstance(mcp.get("channel_keys"), dict) else {}
-            for channel in chans.values():
-                if isinstance(channel, str) and channel.strip() and channel.strip() not in legacy.channels:
-                    legacy.channels.append(channel.strip())
+            raw_channels.extend(chans.values())
         service = cfg.get("service") if isinstance(cfg.get("service"), dict) else {}
         if "port" in service and not port_seen:                      # the first file's port wins
             port_seen, port = True, _old_port(service["port"])
@@ -617,6 +615,7 @@ def find_legacy(paths):
                 legacy.skipped.append(f"[{key}]")
     if not legacy.files:
         return None
+    legacy.channels = rooms.dedupe_channels(raw_channels)
     notebooks = []
     for t in legacy.adapters.get("user_info", ()):
         folder = os.path.expanduser(str(t.get("folder") or ""))
@@ -946,34 +945,69 @@ class Setup:
             return self._register(state, app, setup, kind, room_name, agents, plugin, owner)
 
     def _channel_rooms(self, legacy):
-        """(app id, room name, setup id) for each former channel."""
-        out = []
-        for name in legacy.channels:
-            app, room_name = _channel_app(name)
+        """(app id, room name, setup id) for each former channel, deduplicated by casefold.
+        Two distinct names that map to the same base id each get a short hash of their name appended."""
+        names = rooms.dedupe_channels(legacy.channels)
+        mapped = [(name, *_channel_app(name)) for name in names]
+        counts = {}
+        for _, app, _ in mapped:
+            counts[app] = counts.get(app, 0) + 1
+        out, used = [], set()
+        for name, app, room_name in mapped:
+            if counts[app] > 1 or app in used:
+                app = rooms._distinct_app(app, name, used)
+            used.add(app)
             out.append((app, room_name, self.setup_of(app).id))
         return out
 
     def _migrate_rooms(self, owner, state, legacy, channels):
         """Once per engine: each channel key becomes a room with its own new key, kept in the keychain like a remote
-        room connect made; private access only where the old Allowed list named the channel."""
+        room connect made; private access only where the old Allowed list named the channel.
+        Order: store every migrated room's key first, then register rooms, then mark migrated last. A keychain
+        failure leaves nothing registered or marked, so re-running connect retries cleanly."""
         reg = rooms.Registry(self.paths.rooms)
         if reg.legacy_migrated():
             return
         cid, cname = self._computer(state)
         try:
-            got = reg.migrate_legacy(owner, cid, cname, channels, legacy.allowed)
+            plan = reg.plan_legacy(owner, cid, channels)
         except ValueError as e:
             raise Stop(f"Could not move the old channels into rooms: {e}. Nothing more was changed.", 2) from None
-        if got is None:
+        if plan is None:
             return
         engine = state.get("engine") or self.local_url(state)
+        stored_accounts, registered = [], False
+        try:
+            for item in plan:
+                if item["key"] is not None:
+                    acct = key_name(item["app"], item["setup"])
+                    self.keys.set(acct, json.dumps(
+                        {"key": item["key"], "badges": {}, "agents": {}, "room": item["room_id"], "engine": engine}))
+                    stored_accounts.append(acct)
+            spec = [(item["app"], item["channel"], item["setup"], item["room_id"], item["key"]) for item in plan]
+            try:
+                got = reg.migrate_legacy(owner, cid, cname, spec, legacy.allowed, mark=False)
+            except ValueError as e:
+                raise Stop(f"Could not move the old channels into rooms: {e}. Nothing more was changed.", 2) from None
+            if got is None:
+                return
+            registered = True
+            for made in got["rooms"]:
+                room, app = made["room"], made["room"]["app"]
+                setup = AppSetup(made["setup"], None, True)
+                if made["key"]:
+                    self._remember(state, app, setup, room["id"], "antechamber")
+            reg.mark_legacy_migrated(owner)
+        except BaseException:
+            if not registered:
+                for acct in stored_accounts:
+                    with contextlib.suppress(Exception):
+                        self.keys.delete(acct)
+            raise
         for made in got["rooms"]:
             room, app = made["room"], made["room"]["app"]
             setup = AppSetup(made["setup"], None, True)
             if made["key"]:
-                self.keys.set(key_name(app, setup.id), json.dumps(
-                    {"key": made["key"], "badges": {}, "agents": {}, "room": room["id"], "engine": engine}))
-                self._remember(state, app, setup, room["id"], "antechamber")
                 self.say(f"The channel {made['channel']} is now the room {room['name']} ({room['id']}); its new key is "
                          f"in {self.keys.where} under {key_name(app, setup.id)}. "
                          + ("Your old Allowed list named it, so " if room["private"] else "")
@@ -1018,11 +1052,13 @@ class Setup:
             self.say(f"The old channels were already moved into rooms ({done}).")
             return 0
         allowed = {n.casefold() for n in legacy.allowed}
-        for name in legacy.channels:
+        channel_rooms = self._channel_rooms(legacy)
+        for app_id, name, _ in channel_rooms:
             self.say(f"The channel {name} would become its own room with a new key; "
                      + ("it would see your private facts (your old Allowed list names it)." if name.casefold() in allowed
-                        else "it would not see your private facts."))
-        channels = {n.casefold() for n in legacy.channels}
+                        else "it would not see your private facts.")
+                     + f" [{app_id}]")
+        channels = {name.casefold() for _, name, _ in channel_rooms}
         old = sorted({n for n in legacy.allowed if n.casefold() not in channels})
         if old:
             self.say("From your old list, not connected (they would grant nothing): " + ", ".join(old) + ".")

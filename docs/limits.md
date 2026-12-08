@@ -3,7 +3,7 @@
 [← back to the README](../README.md)
 
 - Three tools: `recall` and `search_store` return at most 20 matches per call (default 8); `open_item` returns at most 20,000 characters.
-- The service listens on 127.0.0.1 only. A request counts as local only when it comes from this computer (its network address), never because of its Host header; a local request must also name a local Host and Origin (extra local names can be listed in `[service] allowed_hosts`; never list a tunnel's host there). The one exception is the opt-in remote door (see [More ways to run it](run-it-yourself.md)): one named host, `POST /mcp` only, with a valid Cloudflare sign-in pass and a room key.
+- The service listens on 127.0.0.1 for local requests only. A request counts as local only when it comes from a loopback peer AND carries no forwarding or tunnel header (`Forwarded`, `X-Forwarded-*`, `X-Real-IP`, `CF-Connecting-IP`, `Cf-Access-Jwt-Assertion`, `CF-Ray`, `True-Client-IP`, `Via`); a local request must also name a valid local Host and Origin (extra local names can be listed in `[service] allowed_hosts`; never point a tunnel at the local port — tunnels come in a later version on their own port).
 - MCP is off until a key is set; every request needs `Authorization: Bearer <key>`. Request bodies above 1 MB are refused.
 - Notes files above 2,000,000 bytes and chat exports above 500,000,000 bytes are skipped (logged).
 - A search service adapter accepts answers of at most 1 MB, 50 items, 4,000 characters per item.

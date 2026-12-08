@@ -35,6 +35,7 @@ import time
 import uuid
 
 import config as C
+import remote_access
 
 ROOM_KEY_PREFIX = "ak_room_"
 APP_NAMES = {"claude-code": "Claude Code", "codex": "Codex", "antigravity": "Antigravity"}
@@ -182,6 +183,42 @@ def writer(caller, requested=None):
     if caller is None or not getattr(caller, "agent_id", None):
         raise PermissionError("a write needs a badge")
     return {"id": caller.agent_id, "name": caller.agent}
+
+
+def new_room_id():
+    return "room_" + secrets.token_hex(8)
+
+
+def new_room_key():
+    return ROOM_KEY_PREFIX + secrets.token_urlsafe(32)
+
+
+def dedupe_channels(items, key=None):
+    """Deduplicate legacy channel items by stripped casefold name (first wins).
+    Used by find_legacy, dry-run and migrate_legacy so all three agree on the exact channel list."""
+    out, seen = [], set()
+    for item in items or ():
+        raw = key(item) if key is not None else item
+        if not isinstance(raw, str):
+            continue
+        name = raw.strip()
+        folded = name.casefold()
+        if not folded or folded in seen:
+            continue
+        seen.add(folded)
+        out.append(name if key is None else item)
+    return out
+
+
+def _distinct_app(app, name, used):
+    """Append a short hash of `name` when `app` collides with another channel's id."""
+    h = hashlib.sha256(name.casefold().encode()).hexdigest()[:8]
+    cand = f"{app}-{h}"
+    n = 2
+    while cand in used:
+        cand = f"{app}-{h}-{n}"
+        n += 1
+    return cand
 
 
 def _hash(secret):
@@ -486,7 +523,7 @@ class Registry:
         return _pick_by_name(data, name) or _new_agent(data, name, now, OWNER)
 
     def _register(self, data, app, computer_id, computer_name, kind, name, agents, rotate=False, owner=True,
-                  bound=(), setup=None, default_setup=True, setup_name=None):
+                  bound=(), setup=None, default_setup=True, setup_name=None, room_id=None, key=None):
         """One room per (app, computer, setup). A new room gets a fresh key and badges, private access off.
 
         Reconnecting (a second plugin, a reinstall or an upgrade in the same setup) keeps the room id,
@@ -507,12 +544,15 @@ class Registry:
         if room is not None and room["kind"] != kind:
             raise ValueError(f"this app and computer already have a {room['kind']} room")
         fresh = room is None
+        pre_key = key
         if fresh:
+            if room_id is not None and room_id in data["rooms"]:
+                raise ValueError("room id already in use")
             label = APP_NAMES.get(app, app)
             where = computer_name or computer_id
             if setup and not default_setup and setup_name:
                 where = f"{where} · {str(setup_name).strip()[:40]}"
-            room = {"id": "room_" + secrets.token_hex(8), "app": app, "kind": kind,
+            room = {"id": room_id or new_room_id(), "app": app, "kind": kind,
                     "computer_id": computer_id, "computer_name": computer_name or "",
                     "name": name or ((computer_name or f"{label} via tunnel") if kind == "remote"
                                      else f"{label} · {where}"),
@@ -528,7 +568,7 @@ class Registry:
         key = None
         had = {b["agent"] for b in data["badges"].values() if b["room"] == room["id"]}   # before a rotation
         if fresh or rotate:
-            key = ROOM_KEY_PREFIX + secrets.token_urlsafe(32)
+            key = pre_key if (fresh and pre_key) else new_room_key()
             room["key_hash"] = _hash(key)
             # every badge of the old key goes with it, named in `agents` or not
             data["badges"] = {h: b for h, b in data["badges"].items() if b["room"] != room["id"]}
@@ -1325,38 +1365,87 @@ class Registry:
         data = self._read()
         return (data or {}).get("legacy_migrated") or None
 
-    def migrate_legacy(self, cred, computer_id, computer_name, channels, allowed_names):
-        """Move a 1.5.0 install's channels into rooms, once. `channels` are (app, name, setup id): one remote room per
-        channel, made with a new key and no badge. A room's private switch is on only when the old Allowed list
-        (`allowed_names`, typed names, matched without case or outer spaces) named its channel. Typed names that name
-        no channel are kept as the old names (shown once, grant nothing). A channel whose room already exists keeps
-        its key and its switch. Returns {"rooms": [{"room", "key", "channel", "setup"}], "old_names": [...]}, or None
-        when this registry was moved already."""
+    def plan_legacy(self, cred, computer_id, channels):
+        """Read-only plan for moving 1.5.0 channels into rooms: returns None if already migrated, else a list of
+        {"app", "channel", "setup", "room_id", "key"} dicts. A channel whose room already exists gets key=None;
+        every new room gets a pre-minted room_id and key so connect can store every key in the keychain before
+        registering any room."""
+        data = self._load()
+        if not data:
+            raise NotOwner("no owner credential yet")
+        self._owner(data, cred)
+        if data.get("legacy_migrated"):
+            return None
+        entries = dedupe_channels(channels, key=lambda c: c[1])
+        counts = {}
+        for entry in entries:
+            counts[entry[0]] = counts.get(entry[0], 0) + 1
+        plan, used_rids, used_apps = [], set(data.get("rooms", ())), set()
+        for entry in entries:
+            app, name, setup = entry[0], str(entry[1]).strip(), entry[2]
+            if counts[app] > 1 or app in used_apps:
+                app = _distinct_app(app, name, used_apps)
+            used_apps.add(app)
+            existing = self._find(data, app, computer_id, _setup_id(setup), True)
+            if existing is not None:
+                plan.append({"app": app, "channel": name, "setup": setup, "room_id": existing["id"], "key": None})
+            else:
+                rid = new_room_id()
+                while rid in used_rids:
+                    rid = new_room_id()
+                used_rids.add(rid)
+                plan.append({"app": app, "channel": name, "setup": setup, "room_id": rid, "key": new_room_key()})
+        return plan
+
+    def mark_legacy_migrated(self, cred):
+        """Mark the 1.5.0 channel upgrade finished. Called last, after every key is stored and every room registered."""
+        with self._edit() as data:
+            self._owner(data, cred)
+            if not data.get("legacy_migrated"):
+                data["legacy_migrated"] = _iso(self.clock())
+            return data["legacy_migrated"]
+
+    def migrate_legacy(self, cred, computer_id, computer_name, channels, allowed_names, mark=True):
+        """Move a 1.5.0 install's channels into rooms, once. `channels` are (app, name, setup id) or
+        (app, name, setup id, room_id, key) from plan_legacy: one remote room per channel, made with a new key and
+        no badge. A room's private switch is on only when the old Allowed list (`allowed_names`, typed names, matched
+        without case or outer spaces) named its channel. Typed names that name no channel are kept as the old names
+        (shown once, grant nothing). A channel whose room already exists keeps its key and its switch. When `mark` is
+        False, `legacy_migrated` is left unset until mark_legacy_migrated() is called. Returns
+        {"rooms": [{"room", "key", "channel", "setup"}], "old_names": [...]}, or None when already migrated."""
         with self._edit() as data:
             self._owner(data, cred)
             if data.get("legacy_migrated"):
                 return None
             allowed = {str(n).strip().casefold() for n in allowed_names or () if str(n).strip()}
-            made, matched, seen = [], set(), set()
-            for app, name, setup in channels:
-                folded = str(name).strip().casefold()
-                if not folded or folded in seen:
-                    continue
-                seen.add(folded)
-                got = self._register(data, app, computer_id, computer_name, "remote", str(name).strip(), (),
-                                     setup=setup, default_setup=True)
+            entries = dedupe_channels(channels, key=lambda c: c[1])
+            counts = {}
+            for entry in entries:
+                counts[entry[0]] = counts.get(entry[0], 0) + 1
+            made, matched, used_apps = [], set(), set()
+            for entry in entries:
+                app, name, setup = entry[0], str(entry[1]).strip(), entry[2]
+                pre_rid = entry[3] if len(entry) >= 5 else None
+                pre_key = entry[4] if len(entry) >= 5 else None
+                if counts[app] > 1 or app in used_apps:
+                    app = _distinct_app(app, name, used_apps)
+                used_apps.add(app)
+                folded = name.casefold()
+                got = self._register(data, app, computer_id, computer_name, "remote", name, (),
+                                     setup=setup, default_setup=True, room_id=pre_rid, key=pre_key)
                 room = data["rooms"][got["room"]["id"]]
                 if folded in allowed:
                     matched.add(folded)
                 if got["key"] is not None:            # a new room: its switch comes from the old Allowed list
                     room["private"] = folded in allowed
-                made.append({"room": self._public(data, room), "key": got["key"], "channel": str(name).strip(),
+                made.append({"room": self._public(data, room), "key": got["key"], "channel": name,
                              "setup": setup})
             old = {str(n).strip() for n in data.get("legacy_names") or ()} if data.get("legacy_read") else set()
             old |= {str(n).strip() for n in allowed_names or () if str(n).strip()}
             data["legacy_names"] = sorted(n for n in old if n.casefold() not in matched)
             data["legacy_read"] = True
-            data["legacy_migrated"] = _iso(self.clock())
+            if mark:
+                data["legacy_migrated"] = _iso(self.clock())
             return {"rooms": made, "old_names": list(data["legacy_names"])}
 
 
@@ -1433,7 +1522,7 @@ def _body(h):
 
 def _managed(fn):
     def route(h, *qs):
-        if getattr(h, "remote_identity", None):
+        if remote_access.is_remote_request(h):
             return h._send(403, {"error": "not a local request"})
         reg = default()
         cred = _bearer(h)
@@ -1519,7 +1608,7 @@ def _claim(h):
     refused") when another agent or room already holds the session. A session a shelf already holds is refused too,
     but answered as an unused id would be. Every refusal and its reason go to the owner's log only. Local requests
     only."""
-    if getattr(h, "remote_identity", None):
+    if remote_access.is_remote_request(h):
         return h._send(403, {"error": "not a local request"})
     body = _body(h)
     if body is None:
@@ -1551,7 +1640,7 @@ def _claim(h):
 def _join(h):
     """POST /antechamber/rooms/join: a join code (not the owner credential) registers one new room. Local requests
     only, like every route but /mcp. The body's kind and computer_id are never read: the engine sets them."""
-    if getattr(h, "remote_identity", None):
+    if remote_access.is_remote_request(h):
         return h._send(403, {"error": "not a local request"})
     body = _body(h)
     if body is None:
@@ -1584,7 +1673,7 @@ def _join(h):
 def _own_setup(h):
     """POST /antechamber/rooms/setup {"setup": id, "default_setup": bool}: a room key binds its own room from
     before setups to its setup (a joined computer's upgrade). 401 for a bad key. Local requests only."""
-    if getattr(h, "remote_identity", None):
+    if remote_access.is_remote_request(h):
         return h._send(403, {"error": "not a local request"})
     body = _body(h)
     if body is None or not isinstance(body.get("setup"), str):
@@ -1603,7 +1692,7 @@ def _own_setup(h):
 def _me(h, *qs):
     """GET /antechamber/rooms/me: 200 with the room's id, app and private switch when the room key is valid, else
     401. Lets an app tell a cancelled key from an engine that is down, and say whether the room sees private facts."""
-    if getattr(h, "remote_identity", None):
+    if remote_access.is_remote_request(h):
         return h._send(403, {"error": "not a local request"})
     try:
         caller = default().identify(_bearer(h))
@@ -1624,7 +1713,7 @@ def _last_room_left():
 def _leave(h):
     """POST /antechamber/rooms/leave: a room key cancels its own room (never another one). 401 only when the key is
     not valid; 503 when the change could not be saved (the key then still works)."""
-    if getattr(h, "remote_identity", None):
+    if remote_access.is_remote_request(h):
         return h._send(403, {"error": "not a local request"})
     try:
         gone = default().leave(_bearer(h))
