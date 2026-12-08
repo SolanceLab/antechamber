@@ -42,6 +42,11 @@ def badge(got, name):
     return got["badges"][ids[0]]
 
 
+def kn(app, home):
+    """The keychain name of `app`'s default setup on the computer at `home` (the tests run with no setup variables)."""
+    return connect.key_name(app, connect.resolve_setup(app, {}, home).id)
+
+
 def aid(got, name):
     """The id of the one agent named `name` in a keychain entry ({id: name})."""
     ids = [i for i, n in got["agents"].items() if n == name]
@@ -202,15 +207,16 @@ class Case(unittest.TestCase):
         return connect.Setup(home or self.home, run=(world or self.world).run, http=http or self.http,
                              keychain=kc or self.kc, system=system, ask=lambda prompt: (self.out.append(prompt), next(it))[1],
                              say=self.out.append, sleep=lambda s: None, uid=501,
-                             interactive=bool(answers), health_timeout=1, **kw)
+                             interactive=bool(answers), health_timeout=1, **{"environ": {}, **kw})
 
-    def cli(self, argv, home=None, world=None, http=None, kc=None, system="darwin"):
+    def cli(self, argv, home=None, world=None, http=None, kc=None, system="darwin", environ=None):
         return connect.main(argv, home=home or self.home, run=(world or self.world).run, http=http or self.http,
                             keychain=kc or self.kc, system=system, say=self.out.append, sleep=lambda s: None,
-                            uid=501, interactive=False, health_timeout=1)
+                            uid=501, interactive=False, health_timeout=1, environ=environ or {})
 
-    def stored(self, app, kc=None):
-        raw = (kc or self.kc).get(f"room:{app}")
+    def stored(self, app, kc=None, home=None):
+        kc = kc or self.kc
+        raw = kc.get(kn(app, home or (self.home if kc is self.kc else os.path.join(self.tmp, "laptop"))))
         return json.loads(raw) if raw else None
 
     def reg(self, paths=None):
@@ -279,7 +285,7 @@ class FirstInstall(Case):
         self.assertNotEqual(self.cli(["connect", "claude-code"]), 0)
         self.assertIn("isn't ready yet", self.text())
         self.assertNotIn("Connected", self.text())
-        self.assertIsNone(self.kc.get("room:claude-code"))
+        self.assertIsNone(self.kc.get(kn("claude-code", self.home)))
         self.world.healthy = True                     # once it is ready, connect again finishes the job, no reinstall
         self.assertEqual(self.cli(["connect", "claude-code"]), 0)
         self.assertEqual(self.world.installs, 1)
@@ -292,7 +298,7 @@ class FirstInstall(Case):
         self.assertNotEqual(self.cli(["connect", "codex"]), 0)
         self.assertIn("isn't healthy; restarting it", self.text())
         self.assertEqual(self.world.restarts, 1)
-        self.assertIsNone(self.kc.get("room:codex"))
+        self.assertIsNone(self.kc.get(kn("codex", self.home)))
         self.assertNotIn("Connected", self.text())
 
     def test_wait_for_health_does_not_pass_on_a_not_ok_answer(self):
@@ -355,9 +361,9 @@ class SameEngine(Case):
 
     def test_key_is_reused_by_a_second_plugin_on_the_same_app(self):
         self.cli(["connect", "claude-code", "--plugin", "antechamber"])
-        first = self.kc.get("room:claude-code")
+        first = self.kc.get(kn("claude-code", self.home))
         self.assertEqual(self.cli(["connect", "claude-code", "--plugin", "scriptorium"]), 0)
-        self.assertEqual(self.kc.get("room:claude-code"), first)
+        self.assertEqual(self.kc.get(kn("claude-code", self.home)), first)
         self.assertEqual(len(self.reg().list_rooms(self.kc.get("owner"))), 1)
         self.assertIn("uses the same one", self.text())
         state = json.loads(_read(self.paths.state))
@@ -403,7 +409,7 @@ class SameEngine(Case):
         luca = aid(got, "Luca")
         old = {"key": got["key"], "badges": {"Luca": badge(got, "Luca")}, "room": got["room"],
                "engine": got["engine"]}                      # a keychain record from before engine-issued ids
-        self.kc.set("room:codex", json.dumps(old))
+        self.kc.set(kn("codex", self.home), json.dumps(old))
         self.assertEqual(self.cli(["connect", "antigravity", "--new-agent", "Luca"]), 0)
         second = aid(self.stored("antigravity"), "Luca")
         self.out.clear()
@@ -521,7 +527,7 @@ class Keychain(Case):
         self.assertIn(path, self.text())
         # later commands find the file through the state, with no flag
         self.assertEqual(self.cli(["connect", "codex"], system="linux"), 0)
-        self.assertIn("room:codex", json.loads(_read(path)))
+        self.assertIn(kn("codex", self.home), json.loads(_read(path)))
 
 
 class Join(Case):
@@ -637,7 +643,7 @@ class Join(Case):
         self.assertEqual(join("codex", code), 0)
         kc.data.clear()
         self.assertEqual(join("codex", code), 6)              # single use
-        self.assertIsNone(kc.get("room:codex"))
+        self.assertIsNone(kc.get(kn("codex", home)))
         self.assertEqual(world.installs, 0)
 
     def test_join_with_no_engine_at_the_address_never_starts_one(self):
@@ -666,7 +672,7 @@ class Join(Case):
         key = self.stored("codex", kc)["key"]
         self.assertEqual(self.cli(["disconnect", "codex"], home=home, world=world, http=http, kc=kc), 0)
         self.assertIsNone(self.reg().identify(key))
-        self.assertIsNone(kc.get("room:codex"))
+        self.assertIsNone(kc.get(kn("codex", home)))
         self.assertEqual([r["app"] for r in self.reg().list_rooms(self.kc.get("owner"))], ["claude-code"])
         self.assertIn("Cancelled Codex's key in the engine", self.text())
         self.assertNotIn("role", json.loads(_read(connect.Paths(home).state)))
@@ -676,7 +682,7 @@ class Join(Case):
         key = self.stored("codex", kc)["key"]
         self.world.running = False
         self.assertEqual(self.cli(["disconnect", "codex"], home=home, world=world, http=http, kc=kc), 5)
-        self.assertIsNotNone(kc.get("room:codex"))
+        self.assertIsNotNone(kc.get(kn("codex", home)))
         self.assertIn("could not be cancelled", self.text())
         self.world.running = True
         self.assertEqual(self.cli(["disconnect", "codex"], home=home, world=world, http=http, kc=kc), 0)
@@ -689,8 +695,8 @@ class Join(Case):
         self.out.clear()
         self.assertEqual(self.cli(["connect", "codex"], home=home, world=world, http=http, kc=kc), 4)
         self.assertIn("was disconnected", self.text())
-        self.assertIsNone(kc.get("room:codex"))
-        kc.set("room:codex", json.dumps(old))                 # even with the stale key still held, a code reconnects
+        self.assertIsNone(kc.get(kn("codex", home)))
+        kc.set(kn("codex", home), json.dumps(old))                 # even with the stale key still held, a code reconnects
         code = self.code("codex")
         self.assertEqual(self.cli(["connect", "codex", "--join", code], home=home, world=world, http=http, kc=kc), 0)
         new = self.stored("codex", kc)
@@ -719,7 +725,7 @@ class Join(Case):
         self.assertIsNotNone(self.stored("codex", kc))
 
     def test_interactive_start_asks_local_or_cloud(self):
-        s = self.setup(answers=["1", "local"])
+        s = self.setup(answers=["1", "local", ""])          # "": the first app's private question, answered no
         self.assertEqual(s.connect("claude-code"), 0)
         self.assertIn("local or cloud", self.text())
         self.assertEqual(self.world.installs, 1)
@@ -742,7 +748,7 @@ class Join(Case):
                                   home=home, world=world, http=http, kc=kc), 5)
         self.assertIn("plain text", self.text())
         self.assertFalse(any(m == "POST" for m, _ in http.requests))      # the code never left this computer
-        self.assertIsNone(kc.get("room:codex"))
+        self.assertIsNone(kc.get(kn("codex", home)))
 
     def test_join_to_an_unhealthy_engine_fails_and_keeps_the_code(self):
         self.cli(["connect", "claude-code"])
@@ -751,7 +757,7 @@ class Join(Case):
         self.world.healthy = False
         self.assertEqual(self.cli(["connect", "codex", "--join", code], home=home, world=world, http=http, kc=kc), 5)
         self.assertIn("isn't ready", self.text())
-        self.assertIsNone(kc.get("room:codex"))
+        self.assertIsNone(kc.get(kn("codex", home)))
         self.world.healthy = True
         self.assertEqual(self.cli(["connect", "codex", "--join", code], home=home, world=world, http=http, kc=kc), 0)
 
@@ -844,7 +850,7 @@ class Join(Case):
         self.assertEqual(joined, [6])
         self.assertIn("refused the code (no answer)", self.text())
         self.assertFalse(self.world.running)
-        self.assertIsNone(kc.get("room:codex"))
+        self.assertIsNone(kc.get(kn("codex", home)))
         data = self.reg()._read()
         self.assertEqual(data["rooms"], {})
         self.assertEqual(len(data["codes"]), 1)                # the code was not spent
@@ -873,7 +879,7 @@ class Join(Case):
             run_with_a_join_waiting)})), 0)
         self.joiner.join(5)
         self.assertEqual((seen, joined), ([True], [6]))
-        self.assertIsNone(kc.get("room:codex"))
+        self.assertIsNone(kc.get(kn("codex", home)))
         self.assertTrue(os.path.exists(self.paths.lock))         # kept: a command waiting on it holds this file
         self.assertTrue(self.world.running is False)
         self.assertIsNone(rooms.Registry(self.paths.rooms)._read())     # no room was added; the registry went with it
@@ -908,7 +914,7 @@ class Join(Case):
         self.assertFalse(self.world.running)
         self.assertFalse(os.path.exists(self.paths.settings))
         self.assertIsNone(self.reg()._read())
-        self.assertIsNone(self.kc.get("room:claude-code"))
+        self.assertIsNone(self.kc.get(kn("claude-code", self.home)))
         self.assertIsNone(self.kc.get("owner"))
         self.assertNotIn("Another app joined", self.text())
 
@@ -920,7 +926,7 @@ class Join(Case):
             self.assertTrue(connect._close_engine(self.paths.rooms, only_if_empty=False))
         self.assertEqual(self.cli(["connect", "codex", "--join", code], home=home, world=world, http=http, kc=kc), 6)
         self.assertIn("is shutting down", self.text())
-        self.assertIsNone(kc.get("room:codex"))
+        self.assertIsNone(kc.get(kn("codex", home)))
         data = self.reg()._read()
         self.assertEqual(len(data["codes"]), 1)            # the code was not spent
         self.assertEqual(len(data["rooms"]), 1)
@@ -956,7 +962,7 @@ class Join(Case):
         def redeem():
             attempting.set()
             try:
-                EngineRegistry(self.paths.rooms, self.world).redeem_join_code(code, "c2", "laptop")
+                EngineRegistry(self.paths.rooms, self.world).redeem_join_code(code, "laptop")
             except EngineEnded:
                 refused.append(True)
 
@@ -1015,6 +1021,390 @@ class Join(Case):
         self.assertIn("owner credential", self.text())
 
 
+class Setups(Case):
+    """A room is (app, computer, setup): CODEX_HOME / CLAUDE_CONFIG_DIR pick the setup."""
+    other_computer, give_https_address, code = Join.other_computer, Join.give_https_address, Join.code
+
+    def work(self):
+        return {"CODEX_HOME": os.path.join(self.tmp, "codex-work")}
+
+    def held(self, app, env, kc=None, home=None):
+        home = home or self.home
+        raw = (kc or self.kc).get(connect.key_name(app, connect.resolve_setup(app, env, home).id))
+        return json.loads(raw) if raw else None
+
+    def test_setup_comes_from_the_environment_or_the_default_folder(self):
+        default = connect.resolve_setup("codex", {}, self.home)
+        self.assertTrue(default.default)
+        self.assertEqual(connect.resolve_setup("codex", {"CODEX_HOME": os.path.join(self.home, ".codex")},
+                                               self.home).id, default.id)
+        work = connect.resolve_setup("codex", self.work(), self.home)
+        self.assertFalse(work.default)
+        self.assertNotEqual(work.id, default.id)
+        self.assertEqual(connect.resolve_setup("claude-code", {"CODEX_HOME": "/elsewhere"}, self.home).id,
+                         connect.resolve_setup("claude-code", {}, self.home).id)   # each app reads its own variable
+        self.assertNotEqual(connect.resolve_setup("claude-code", {"CLAUDE_CONFIG_DIR": "/elsewhere"}, self.home).id,
+                            connect.resolve_setup("claude-code", {}, self.home).id)
+
+    def test_two_setups_of_one_app_get_two_rooms_and_two_keys(self):
+        self.assertEqual(self.cli(["connect", "codex", "--agent", "A"]), 0)
+        self.assertEqual(self.cli(["connect", "codex", "--agent", "B"], environ=self.work()), 0)
+        a, b = self.held("codex", {}), self.held("codex", self.work())
+        self.assertNotEqual(a["key"], b["key"])
+        self.assertNotEqual(a["room"], b["room"])
+        listed = self.reg().list_rooms(self.kc.get("owner"))
+        self.assertEqual(sorted(r["app"] for r in listed), ["codex", "codex"])
+        self.assertEqual(len({r["setup"] for r in listed}), 2)
+        self.assertEqual({r["computer_id"] for r in listed}, {json.loads(_read(self.paths.state))["computer_id"]})
+        self.assertIn("codex-work", {r["id"]: r for r in listed}[b["room"]]["name"])
+        reg = self.reg()
+        self.assertIsNone(reg.identify(a["key"], badge(b, "B")))      # A's key with B's badge: refused
+        self.assertIsNone(reg.identify(b["key"], badge(a, "A")))
+        self.assertEqual(reg.identify(a["key"], badge(a, "A")).agent, "A")
+        self.reg().set_room_private(self.kc.get("owner"), a["room"], True)   # the switch and cancel stay per room
+        self.assertFalse(reg.identify(b["key"]).private)
+        self.reg().cancel_room_key(self.kc.get("owner"), b["room"])
+        self.assertIsNone(reg.identify(b["key"]))
+        self.assertTrue(reg.identify(a["key"]).private)
+
+    def test_two_plugins_in_one_setup_share_one_key(self):
+        self.cli(["connect", "codex", "--plugin", "antechamber"], environ=self.work())
+        first = self.held("codex", self.work())
+        self.assertEqual(self.cli(["connect", "codex", "--plugin", "scriptorium"], environ=self.work()), 0)
+        self.assertEqual(self.held("codex", self.work()), first)
+        self.assertIsNone(self.held("codex", {}))
+        self.assertEqual(len(self.reg().list_rooms(self.kc.get("owner"))), 1)
+        entry = json.loads(_read(self.paths.state))["apps"]
+        self.assertEqual([e["plugins"] for e in entry.values()], [["antechamber", "scriptorium"]])
+        self.assertEqual(self.cli(["disconnect", "codex", "--plugin", "antechamber"], environ=self.work()), 0)
+        self.assertEqual(self.held("codex", self.work()), first)           # scriptorium still uses it
+        self.assertEqual(self.cli(["disconnect", "codex", "--plugin", "scriptorium"], environ=self.work()), 0)
+        self.assertIsNone(self.held("codex", self.work()))
+
+    def test_the_call_record_names_the_badge_accepted_and_holds_no_secret(self):
+        self.cli(["connect", "codex", "--agent", "A", "--agent", "B"])
+        got, owner = self.held("codex", {}), self.kc.get("owner")
+        reg = self.reg()
+        reg.identify(got["key"], badge(got, "B"))
+        reg.identify(got["key"], badge(got, "A"), lenient=True)
+        reg.identify(got["key"], "ak_badge_unknown", lenient=True)          # accepted with no agent
+        self.assertIsNone(reg.identify(got["key"], "ak_badge_unknown"))     # refused: not recorded
+        calls = reg.list_calls(owner)
+        room = reg.list_rooms(owner)[0]
+        self.assertEqual([c["agent"] for c in calls[:3]], [None, aid(got, "A"), aid(got, "B")])
+        self.assertTrue(all(c["room"] == got["room"] and c["setup"] == room["setup"] for c in calls))
+        self.assertTrue(all(set(c) == {"room", "setup", "agent", "at"} for c in calls))
+        raw = _read(reg.calls_path)
+        for secret in (got["key"], owner, *got["badges"].values()):
+            self.assertNotIn(secret, raw)
+        self.assertEqual(stat.S_IMODE(os.stat(reg.calls_path).st_mode), 0o600)
+        with self.assertRaises(rooms.NotOwner):
+            reg.list_calls(got["key"])
+        status, body = self.http.get(LOCAL + "/antechamber/rooms/calls", headers={"Authorization": f"Bearer {owner}"})
+        self.assertEqual((status, body["calls"][0]["agent"]), (200, None))
+        self.assertEqual(self.http.get(LOCAL + "/antechamber/rooms/calls",
+                                       headers={"Authorization": f"Bearer {got['key']}"})[0], 403)
+
+    def test_an_existing_room_and_key_migrate_as_the_default_setup(self):
+        self.cli(["connect", "codex", "--agent", "A"])
+        got, owner = self.held("codex", {}), self.kc.get("owner")
+        default = connect.resolve_setup("codex", {}, self.home).id
+        # what a computer looked like before setups: no setup on the room, the key under room:codex, the old state
+        data = json.loads(_read(self.paths.rooms))
+        for r in data["rooms"].values():
+            r.pop("setup"), r.pop("default_setup")
+        _write(self.paths.rooms, json.dumps(data))
+        self.kc.delete(connect.key_name("codex", default))
+        self.kc.set("room:codex", json.dumps(got))
+        state = json.loads(_read(self.paths.state))
+        state["apps"] = {"codex": {"room": got["room"], "plugins": ["antechamber"]}}
+        _write(self.paths.state, json.dumps(state))
+        self.assertEqual(self.reg().identify(got["key"], badge(got, "A")).agent, "A")   # still works before
+        self.assertEqual(self.cli(["connect", "codex", "--plugin", "scriptorium"]), 0)
+        self.assertIsNone(self.kc.get("room:codex"))
+        self.assertEqual(self.held("codex", {}), got)                    # same key, now under the setup's name
+        listed = self.reg().list_rooms(owner)
+        self.assertEqual([(r["id"], r["setup"]) for r in listed], [(got["room"], default)])
+        self.assertEqual(self.reg().identify(got["key"], badge(got, "A")).agent, "A")
+        self.assertEqual(json.loads(_read(self.paths.state))["apps"]["codex"]["plugins"],
+                         ["antechamber", "scriptorium"])
+        self.assertEqual(self.cli(["connect", "codex"], environ=self.work()), 0)      # another setup: a new room
+        self.assertEqual(len(self.reg().list_rooms(owner)), 2)
+
+    def test_the_shared_key_warning_shows_only_for_two_or_more_agents(self):
+        self.cli(["connect", "claude-code"])
+        self.assertNotIn(connect.SHARED_KEY, self.text())
+        self.cli(["connect", "codex", "--agent", "A"])
+        self.assertNotIn(connect.SHARED_KEY, self.text())
+        self.cli(["connect", "codex", "--plugin", "scriptorium", "--agent", "B"])    # a second agent on one key
+        self.assertEqual(self.text().count(connect.SHARED_KEY), 1)
+        self.cli(["connect", "antigravity", "--agent", "C", "--agent", "D"])
+        self.assertEqual(self.text().count(connect.SHARED_KEY), 2)
+        self.assertIn("they can speak as each other", connect.SHARED_KEY)
+        marked = {r["app"]: r["shared_key"] for r in self.reg().list_rooms(self.kc.get("owner"))}
+        self.assertEqual(marked, {"claude-code": False, "codex": True, "antigravity": True})
+
+    def test_the_first_app_is_asked_once_about_private_facts(self):
+        self.assertEqual(self.setup(answers=["1", "local", "yes"]).connect("claude-code"), 0)
+        self.assertEqual(sum("May it see your private facts" in o for o in self.out), 1)
+        self.assertTrue(self.reg().identify(self.stored("claude-code")["key"]).private)
+        self.out.clear()
+        self.assertEqual(self.setup(answers=["", "unused"]).connect("codex"), 0)    # only the agent picker asks
+        self.assertFalse(any("May it see your private facts" in o for o in self.out))
+        self.assertFalse(self.reg().identify(self.stored("codex")["key"]).private)
+        home, world, http, kc = self.other_computer()                               # joined rooms start barred
+        self.assertEqual(self.cli(["connect", "codex", "--join", self.code("antigravity")], home=home, world=world,
+                                  http=http, kc=kc), 6)          # a code is for one app
+        self.assertEqual(self.cli(["connect", "antigravity", "--join", self.code("antigravity")], home=home,
+                                  world=world, http=http, kc=kc), 0)
+        self.assertFalse(self.reg().identify(self.stored("antigravity", kc)["key"]).private)
+        self.assertFalse(any("May it see your private facts" in o for o in self.out))
+
+    def test_without_a_prompt_the_first_app_stays_barred_and_is_told_the_line(self):
+        self.assertEqual(self.cli(["connect", "claude-code"]), 0)
+        room = self.stored("claude-code")["room"]
+        self.assertFalse(self.reg().identify(self.stored("claude-code")["key"]).private)
+        self.assertIn(f"antechamber room private {room} on", self.text())
+        self.assertEqual(self.cli(["room", "private", room, "on"]), 0)
+        self.assertTrue(self.reg().identify(self.stored("claude-code")["key"]).private)
+        self.assertEqual(self.cli(["room", "private", "Claude Code · " + json.loads(_read(self.paths.state))[
+            "computer_name"], "off"]), 0)                                         # by its name too
+        self.assertFalse(self.reg().identify(self.stored("claude-code")["key"]).private)
+        self.assertEqual(self.cli(["room", "private", "room_missing", "on"]), 2)
+        self.cli(["connect", "codex"])
+        self.assertNotIn(f"room private {self.stored('codex')['room']}", self.text())   # asked once: first app only
+        home, world, http, kc = self.other_computer()
+        self.assertEqual(self.cli(["room", "private", room, "on"], home=home, world=world, http=http, kc=kc), 4)
+
+    def test_join_sets_kind_and_computer_id_itself(self):
+        self.cli(["connect", "claude-code"])
+        self.give_https_address()
+        host = json.loads(_read(self.paths.rooms))["computer_id"]
+        owner = self.kc.get("owner")
+        code = self.reg().make_join_code(owner, "codex")["code"]
+        status, body = self.http.post(DESK + "/antechamber/rooms/join", {
+            "code": code, "app": "codex", "computer_id": host, "kind": "remote", "computer_name": "Laptop"})
+        self.assertEqual(status, 200)
+        self.assertEqual(body["room"]["kind"], "local")
+        self.assertNotEqual(body["room"]["computer_id"], host)
+        self.assertFalse(body["room"]["this_computer"])
+        # the laptop's second app (another setup of codex) joins with the key it holds: same computer, new room
+        home, world, http, kc = self.other_computer()
+        self.assertEqual(self.cli(["connect", "codex", "--join", self.code("codex")], home=home, world=world,
+                                  http=http, kc=kc), 0)
+        self.assertEqual(self.cli(["connect", "codex", "--join", self.code("codex")], home=home, world=world,
+                                  http=http, kc=kc, environ=self.work()), 0)
+        first, second = self.held("codex", {}, kc, home), self.held("codex", self.work(), kc, home)
+        by_id = {r["id"]: r for r in self.reg().list_rooms(owner)}
+        self.assertNotEqual(first["room"], second["room"])
+        self.assertEqual(by_id[first["room"]]["computer_id"], by_id[second["room"]]["computer_id"])
+        self.assertNotIn(by_id[first["room"]]["computer_id"], (host, body["room"]["computer_id"]))
+        self.assertEqual(self.cli(["connect", "codex", "--join", self.code("codex")], home=home, world=world,
+                                  http=http, kc=kc), 0)                       # its key is valid: code unused
+        self.assertIn("the code was not used", self.text())
+
+    def test_uninstall_on_a_joined_computer_leaves_first_and_removes_every_setup_key(self):
+        self.cli(["connect", "claude-code"])
+        home, world, http, kc = self.other_computer()
+        self.cli(["connect", "codex", "--join", self.code("codex")], home=home, world=world, http=http, kc=kc)
+        self.cli(["connect", "codex", "--join", self.code("codex")], home=home, world=world, http=http, kc=kc,
+                 environ=self.work())
+        keys = [self.held("codex", {}, kc, home)["key"], self.held("codex", self.work(), kc, home)["key"]]
+        self.world.running = False                                  # the engine is down: nothing is removed
+        self.assertEqual(self.cli(["uninstall"], home=home, world=world, http=http, kc=kc), 5)
+        self.assertIn("could not leave it", self.text())
+        self.assertEqual(len([n for n in kc.data if n.startswith("room:")]), 2)
+        self.world.running = True
+        self.out.clear()
+        self.assertEqual(self.cli(["uninstall"], home=home, world=world, http=http, kc=kc), 0)
+        self.assertEqual(self.text().count(f"Left the engine at {DESK}"), 2)
+        for key in keys:
+            self.assertIsNone(self.reg().identify(key))
+        self.assertEqual([r["app"] for r in self.reg().list_rooms(self.kc.get("owner"))], ["claude-code"])
+        self.assertEqual(kc.data, {})
+        self.assertTrue(self.world.running)                         # the host keeps its own room and service
+
+    def test_a_joined_room_from_before_setups_is_bound_in_the_engine(self):
+        self.cli(["connect", "claude-code"])
+        home, world, http, kc = self.other_computer()
+        self.cli(["connect", "codex", "--join", self.code("codex")], home=home, world=world, http=http, kc=kc)
+        default = connect.resolve_setup("codex", {}, home).id
+        got = self.held("codex", {}, kc, home)
+        data = json.loads(_read(self.paths.rooms))                  # the engine as it was before setups
+        data["rooms"][got["room"]].pop("setup"), data["rooms"][got["room"]].pop("default_setup")
+        _write(self.paths.rooms, json.dumps(data))
+        kc.delete(connect.key_name("codex", default))
+        kc.set("room:codex", json.dumps(got))
+        self.assertEqual(self.cli(["connect", "codex", "--plugin", "scriptorium"], home=home, world=world,
+                                  http=http, kc=kc), 0)
+        self.assertEqual(self.held("codex", {}, kc, home), got)
+        owner = self.kc.get("owner")
+        room = {r["id"]: r for r in self.reg().list_rooms(owner)}[got["room"]]
+        self.assertEqual(room["setup"], default)
+        self.reg().identify(got["key"])
+        self.assertEqual(self.reg().list_calls(owner)[0]["setup"], default)
+
+    def test_a_cancelled_key_never_splits_a_computer_across_two_ids(self):
+        self.cli(["connect", "claude-code"])
+        home, world, http, kc = self.other_computer()
+        self.cli(["connect", "codex", "--join", self.code("codex")], home=home, world=world, http=http, kc=kc)
+        self.cli(["connect", "codex", "--join", self.code("codex")], home=home, world=world, http=http, kc=kc,
+                 environ=self.work())
+        owner = self.kc.get("owner")
+        first, second = self.held("codex", {}, kc, home), self.held("codex", self.work(), kc, home)
+        self.reg().cancel_room_key(owner, first["room"])          # the first key held here is now refused
+        third = {"CODEX_HOME": os.path.join(self.tmp, "codex-third")}
+        self.assertEqual(self.cli(["connect", "codex", "--join", self.code("codex")], home=home, world=world,
+                                  http=http, kc=kc, environ=third), 0)
+        by_id = {r["id"]: r for r in self.reg().list_rooms(owner)}
+        self.assertEqual(by_id[self.held("codex", third, kc, home)["room"]]["computer_id"],
+                         by_id[second["room"]]["computer_id"])
+
+    def test_only_the_run_that_makes_the_owner_credential_asks_about_private_facts(self):
+        ASK = "May it see your private facts"
+        self.assertEqual(self.setup(answers=["1", "local", "no"]).connect("claude-code"), 0)
+        self.assertEqual(sum(ASK in o for o in self.out), 1)
+        first = self.stored("claude-code")["room"]
+        self.assertFalse(self.reg().identify(self.stored("claude-code")["key"]).private)
+        before = {k: v for k, v in json.loads(_read(self.paths.rooms)).items() if k not in ("rooms", "badges")}
+        self.out.clear()
+        owner = self.kc.get("owner")
+        self.assertEqual(self.setup(answers=["", "yes", "yes"]).connect("codex"), 0)      # a later app
+        self.reg().cancel_room_key(owner, self.stored("codex")["room"])                # a cancel
+        self.assertEqual(self.setup(answers=["yes", "yes"]).connect("claude-code"), 0)  # a reconnect
+        self.assertEqual(self.setup(answers=["yes", "yes"]).connect("claude-code", plugin="scriptorium"), 0)
+        self.assertFalse(any(ASK in o for o in self.out))
+        self.assertFalse(self.reg().identify(self.stored("claude-code")["key"]).private)
+        self.assertEqual(self.stored("claude-code")["room"], first)
+        after = {k: v for k, v in json.loads(_read(self.paths.rooms)).items() if k not in ("rooms", "badges")}
+        self.assertNotIn("first_private_asked", after)
+        self.assertEqual(set(after) - set(before), set())                  # nothing recorded about the question
+
+    def test_a_later_room_cancelled_never_affects_the_first_question(self):
+        self.assertEqual(self.setup(answers=["1", "local", "yes"]).connect("claude-code"), 0)
+        self.assertEqual(self.setup(answers=["", "yes"]).connect("codex"), 0)
+        self.reg().cancel_room_key(self.kc.get("owner"), self.stored("codex")["room"])
+        self.assertTrue(self.reg().identify(self.stored("claude-code")["key"]).private)
+
+    def test_a_reconnect_keeps_private_access_on_and_says_so(self):
+        self.assertEqual(self.setup(answers=["1", "local", "yes"]).connect("claude-code"), 0)
+        room = self.stored("claude-code")["room"]
+        self.out.clear()
+        self.assertEqual(self.setup(answers=["no", "no"]).connect("claude-code", plugin="scriptorium"), 0)
+        self.assertTrue(self.reg().identify(self.stored("claude-code")["key"]).private)
+        self.assertIn("It can see your private facts", self.text())
+        self.assertIn(f"antechamber room private {room} off", self.text())
+        self.assertNotIn("can't see your private facts", self.text())
+        self.cli(["room", "private", room, "off"])
+        self.out.clear()
+        self.assertEqual(self.cli(["connect", "claude-code"]), 0)
+        self.assertIn("can't see your private facts until you switch it on", self.text())
+
+    def test_a_lost_key_replaced_keeps_private_access_on_and_says_so(self):
+        self.assertEqual(self.setup(answers=["1", "local", "yes"]).connect("claude-code"), 0)
+        room = self.stored("claude-code")["room"]
+        self.kc.delete(kn("claude-code", self.home))                   # the key was lost from the keychain
+        self.out.clear()
+        self.assertEqual(self.cli(["connect", "claude-code"]), 0)
+        self.assertEqual(self.stored("claude-code")["room"], room)
+        self.assertTrue(self.reg().identify(self.stored("claude-code")["key"]).private)
+        self.assertIn(f"It can see your private facts. To switch that off: antechamber room private {room} off",
+                      self.text())
+        self.assertNotIn("can't see your private facts", self.text())
+
+    def test_a_joined_reconnect_reports_the_private_switch_as_it_is(self):
+        self.cli(["connect", "claude-code"])
+        home, world, http, kc = self.other_computer()
+        self.cli(["connect", "codex", "--join", self.code("codex")], home=home, world=world, http=http, kc=kc)
+        room = self.stored("codex", kc)["room"]
+        for on in (False, True):
+            self.cli(["room", "private", room, "on" if on else "off"])
+            for args in (["connect", "codex"], ["connect", "codex", "--join", self.code("codex")]):
+                self.out.clear()
+                self.assertEqual(self.cli(args, home=home, world=world, http=http, kc=kc), 0)
+                if on:
+                    self.assertIn(f"It can see your private facts. To switch that off: antechamber room private "
+                                  f"{room} off", self.text())
+                    self.assertNotIn("can't see your private facts", self.text())
+                else:
+                    self.assertIn(f"{connect.PRIVATE_OFF} To switch it on: antechamber room private {room} on",
+                                  self.text())
+
+    def test_the_already_connected_join_shows_the_shared_key_warning(self):
+        self.cli(["connect", "claude-code"])
+        self.cli(["connect", "antigravity", "--new-agent", "A", "--new-agent", "B"])
+        if "public_url" not in _read(self.paths.settings):
+            self.give_https_address()
+        self.assertEqual(self.cli(["engine", "code", "codex", "--agents", "A", "--agents", "B"]), 0)
+        code = re.search(r"Join code for .*: (\S+)", self.text()).group(1)
+        home, world, http, kc = self.other_computer()
+        self.assertEqual(self.cli(["connect", "codex", "--join", code], home=home, world=world, http=http, kc=kc), 0)
+        self.assertGreaterEqual(len(self.stored("codex", kc)["agents"]), 2)
+        self.out.clear()
+        self.assertEqual(self.cli(["connect", "codex", "--join", self.code("codex")], home=home, world=world,
+                                  http=http, kc=kc), 0)
+        self.assertIn("the code was not used", self.text())
+        self.assertIn(connect.SHARED_KEY, self.text())
+
+    def test_full_uninstall_leaves_no_call_history(self):
+        self.cli(["connect", "claude-code"])
+        reg = self.reg()
+        reg.identify(self.stored("claude-code")["key"])
+        self.assertTrue(os.path.exists(reg.calls_path))
+        self.assertEqual(self.cli(["uninstall"]), 0)
+        self.assertFalse(os.path.exists(reg.calls_path))
+
+    def test_a_room_key_binds_its_room_only_to_a_real_unused_setup_id(self):
+        self.cli(["connect", "claude-code"])
+        home, world, http, kc = self.other_computer()
+        self.cli(["connect", "codex", "--join", self.code("codex")], home=home, world=world, http=http, kc=kc)
+        self.cli(["connect", "codex", "--join", self.code("codex")], home=home, world=world, http=http, kc=kc,
+                 environ=self.work())
+        default = connect.resolve_setup("codex", {}, home).id
+        work = connect.resolve_setup("codex", self.work(), home).id
+        first, second = self.held("codex", {}, kc, home), self.held("codex", self.work(), kc, home)
+        data = json.loads(_read(self.paths.rooms))                  # the first room is from before setups
+        data["rooms"][first["room"]].pop("setup"), data["rooms"][first["room"]].pop("default_setup")
+        _write(self.paths.rooms, json.dumps(data))
+        auth = {"Authorization": f"Bearer {first['key']}"}
+        for bad in (first["key"], "setup_" + "x" * 16, "setup_" + "a" * 17, "anything printable", work):
+            status, _ = self.http.post(LOCAL + "/antechamber/rooms/setup", {"setup": bad}, headers=auth)
+            self.assertEqual(status, 400, bad)                     # a secret, not a hash, or another room's setup
+        owner = self.kc.get("owner")
+        with self.assertRaises(ValueError):
+            self.reg().adopt_setup(owner, first["room"], work)
+        room = {r["id"]: r for r in self.reg().list_rooms(owner)}[first["room"]]
+        self.assertEqual(room["setup"], "")
+        self.reg().identify(first["key"])
+        self.assertNotIn(first["key"], _read(self.reg().calls_path))
+        status, _ = self.http.post(LOCAL + "/antechamber/rooms/setup", {"setup": default}, headers=auth)
+        self.assertEqual(status, 200)
+        room = {r["id"]: r for r in self.reg().list_rooms(owner)}[first["room"]]
+        self.assertEqual(room["setup"], default)
+        self.assertNotEqual(second["room"], first["room"])
+
+    def test_a_call_waits_for_the_trim_and_every_kept_record_can_be_paged(self):
+        self.cli(["connect", "codex"])
+        got, owner = self.held("codex", {}), self.kc.get("owner")
+        reg = self.reg()
+        with reg._calls_locked():                                   # a trim in progress: the append waits for it
+            t = threading.Thread(target=reg.identify, args=(got["key"],))
+            t.start()
+            t.join(0.3)
+            self.assertTrue(t.is_alive())
+            self.assertEqual(reg._calls(), [])
+        t.join()
+        self.assertEqual(len(reg._calls()), 1)
+        for _ in range(249):
+            reg.identify(got["key"])
+        auth = {"Authorization": f"Bearer {owner}"}
+        status, page = self.http.get(LOCAL + "/antechamber/rooms/calls", headers=auth)
+        self.assertEqual((status, len(page["calls"]), page["total"], page["more"]), (200, 200, 250, True))
+        status, rest = self.http.get(LOCAL + "/antechamber/rooms/calls?offset=200&limit=100", headers=auth)
+        self.assertEqual((status, len(rest["calls"]), rest["more"]), (200, 50, False))
+        self.assertEqual(page["calls"] + rest["calls"], reg._calls()[::-1])
+
+
 class Removal(Case):
     def test_disconnect_keeps_key_while_another_plugin_uses_it(self):
         self.cli(["connect", "claude-code", "--plugin", "antechamber"])
@@ -1032,7 +1422,7 @@ class Removal(Case):
         cc, cx = self.stored("claude-code")["key"], self.stored("codex")["key"]
         self.assertEqual(self.cli(["disconnect", "claude-code", "--plugin", "antechamber"]), 0)
         self.assertIsNone(self.reg().identify(cc))
-        self.assertIsNone(self.kc.get("room:claude-code"))
+        self.assertIsNone(self.kc.get(kn("claude-code", self.home)))
         self.assertTrue(os.path.exists(plist))                 # codex still holds a key
         self.assertIsNotNone(self.reg().identify(cx))
         self.assertEqual(self.cli(["disconnect", "codex"]), 0)
@@ -1132,7 +1522,7 @@ class LastRoomShutdown(Case):
             self.assertTrue(release.wait(5))
 
         def redeem():
-            joined.append(self.reg().redeem_join_code(code, "c2", "laptop"))
+            joined.append(self.reg().redeem_join_code(code, "laptop"))
 
         stopper = threading.Thread(target=lambda: connect.remove_own_service_if_unused(
             self.home, run=lambda cmd: 127, system="darwin", sleep=hold), daemon=True)

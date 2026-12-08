@@ -1,10 +1,16 @@
 # Antechamber — Copyright (c) 2026 House of Solance. PolyForm Noncommercial 1.0.0. Required Notice: Copyright (c) 2026 House of Solance (https://github.com/SolanceLab)
-"""`antechamber connect`: one engine per person, one key per app.
+"""`antechamber connect`: one engine per person, one key per app setup.
 
     antechamber connect <app> [--join CODE] [--engine URL] [--agent NAME]... [--plugin NAME] [--local|--cloud]
     antechamber disconnect <app> [--plugin NAME]
     antechamber uninstall [--delete-notes [--yes]]
     antechamber engine code [app]
+    antechamber room private <room> on|off
+
+A setup is one app config folder: CLAUDE_CONFIG_DIR for Claude Code, CODEX_HOME for Codex, or the app's default
+folder when the variable is unset. connect reads it from the environment; each setup is its own room with its own key,
+kept in the keychain as room:<app>:<setup id>. Plugins in one setup share that key. A key kept under the older name
+room:<app> is moved to the default setup's name the first time connect sees it.
 
 A join code carries the engine's encrypted (https) address, CODE@https://host, so the second computer types nothing
 else. The engine itself listens on this computer only: a code is given out only when the engine has an https address
@@ -50,6 +56,48 @@ UNIT = "antechamber.service"
 ENGINE_DIR = os.path.dirname(os.path.abspath(__file__))
 LABEL = "org.solancelab.antechamber"
 SUGGESTED_MODEL = "qwen3-embedding:4b"
+# An app's config folder: (environment variable, default folder under home). Antigravity has no variable known
+# here, so it always uses its default folder (unchecked against Antigravity's own docs).
+SHARED_KEY = rooms.SHARED_KEY
+SETUP_FOLDERS = {"claude-code": ("CLAUDE_CONFIG_DIR", ".claude"), "codex": ("CODEX_HOME", ".codex"),
+                 "antigravity": (None, os.path.join(".gemini", "antigravity"))}
+
+
+class AppSetup:
+    """One app config folder: `id` (a hash of its resolved path), `default` (it is the app's default folder) and
+    `name` (the folder's last part, a label for a second setup's room)."""
+
+    def __init__(self, id, folder, default, name=""):
+        self.id, self.folder, self.default, self.name = id, folder, default, name
+
+    def __repr__(self):
+        return f"AppSetup({self.id!r}, default={self.default})"
+
+
+def _setup_hash(text):
+    return "setup_" + hashlib.sha256(text.encode()).hexdigest()[:16]
+
+
+def resolve_setup(app, environ, home):
+    """The setup connect runs in for `app`: CLAUDE_CONFIG_DIR / CODEX_HOME when set, else the app's default folder.
+    A remote room has no config folder: its one setup is named after the room."""
+    var, rel = SETUP_FOLDERS.get(app, (None, None))
+    if rel is None:
+        return AppSetup(_setup_hash(app), None, True)
+    default = os.path.realpath(os.path.join(home, rel))
+    given = str((environ or {}).get(var) or "").strip() if var else ""
+    folder = os.path.realpath(os.path.expanduser(given)) if given else default
+    return AppSetup(_setup_hash(folder), folder, folder == default, os.path.basename(folder.rstrip(os.sep)))
+
+
+def key_name(app, setup_id):
+    """The keychain name of one app setup's credentials."""
+    return f"room:{app}:{setup_id}"
+
+
+def entry_name(app, setup):
+    """The setup's line in engine.json's "apps": the app's own name for its default setup, app#setup id otherwise."""
+    return app if setup.default else f"{app}#{setup.id}"
 
 
 class Stop(Exception):
@@ -458,8 +506,9 @@ def cli_app(app, room_name=None):
 
 class Setup:
     def __init__(self, home, run=None, http=None, keychain=None, system=None, ask=None, say=print,
-                 sleep=time.sleep, uid=None, interactive=None, health_timeout=60.0, key_file=None):
+                 sleep=time.sleep, uid=None, interactive=None, health_timeout=60.0, key_file=None, environ=None):
         self.paths = Paths(home)
+        self.environ = os.environ if environ is None else environ
         self.system = system or sys.platform
         self.http = http or Http()
         self.say = say
@@ -652,24 +701,26 @@ class Setup:
         names for new agents. Neither given: the owner picks when asked, else one agent named after the app."""
         original = app
         app, kind, room_name = parse_app(app)
+        setup = self.setup_of(app)
         typed = cli_app(app, original.strip() if room_name else None)
         chosen = [a.strip() for a in agents if a and a.strip()] + \
                  [{"new": a.strip()} for a in new_agents if a and a.strip()]
         self._agents_given = bool(chosen)
+        self._owner_made = False      # F5: set only by the run that creates the owner credential
         agents = chosen or [{"default": app.split(":")[-1]}]   # never another room's agent of that name
         plugin = plugin or "antechamber"
         self.keys.check()
         with self._locked():
             state = self._state()
             if join:
-                return self._join(state, app, kind, room_name, join, engine, agents, plugin, typed)
+                return self._join(state, app, setup, room_name, join, engine, agents, plugin, typed)
             url = state.get("engine") or self.local_url(state)
             if state.get("role") == "joined":
-                if not self.keys.get(f"room:{app}"):
+                if not self._stored(app, setup, raw=True):
                     raise Stop(f"This computer joined an engine on another computer. To add {app_label(app)}, run "
                                f"antechamber engine code {typed} on that computer, then connect again here with --join "
                                "and the code.", 4)
-                return self._reuse(state, app, plugin, typed)
+                return self._reuse(state, app, setup, plugin, typed)
             owner = self.keys.get("owner")
             health = self.answers(url)
             here = self._engine_here(state)
@@ -694,7 +745,7 @@ class Setup:
                             "Type 1 or 2: ", {"1", "2"})
                         if pick == "2":
                             code = self.ask("Join code (the whole code from antechamber engine code): ").strip()
-                            return self._join(state, app, kind, room_name, code, engine, agents, plugin, typed)
+                            return self._join(state, app, setup, room_name, code, engine, agents, plugin, typed)
                     if where is None:
                         where = self._ask_choice("Run the engine on this computer (local) or in the cloud? "
                                                  "Type local or cloud: ", {"local", "cloud"}) if self.interactive else "local"
@@ -702,6 +753,7 @@ class Setup:
                         raise Stop("The cloud engine isn't available yet in this version. Run connect again and "
                                    "pick local.", 2)
                     owner = self._start_new_engine(state)
+                    self._owner_made = True
                     state = self._state()
             elif not owner:
                 raise Stop(f"An Antechamber engine is already running at {url}, but this computer doesn't hold its "
@@ -713,7 +765,16 @@ class Setup:
                 except (OSError, ValueError):
                     raise Stop("Could not reopen the engine's room registry. Check that it is readable and "
                                "writable, then run connect again.", 5) from None
-            return self._register(state, app, kind, room_name, agents, plugin, owner)
+            return self._register(state, app, setup, kind, room_name, agents, plugin, owner)
+
+    def setup_of(self, app):
+        """The app setup this connect, disconnect or join runs in (from the environment)."""
+        return resolve_setup(app, self.environ, self.paths.home)
+
+    def _say_shared(self, stored):
+        """The plain warning when one setup's key carries two or more agents."""
+        if len((stored or {}).get("agents") or {}) >= 2:
+            self.say(SHARED_KEY)
 
     def _ask_choice(self, prompt, options):
         for _ in range(3):
@@ -722,29 +783,55 @@ class Setup:
                 return got
         raise Stop("No choice made; nothing was changed.")
 
-    def _remember(self, state, app, room_id, plugin):
-        entry = state.setdefault("apps", {}).setdefault(app, {"room": room_id, "plugins": []})
-        entry["room"] = room_id
+    def _remember(self, state, app, setup, room_id, plugin):
+        entry = state.setdefault("apps", {}).setdefault(entry_name(app, setup), {"room": room_id, "plugins": []})
+        entry.update({"room": room_id, "app": app, "setup": setup.id, "key": key_name(app, setup.id)})
         if plugin not in entry["plugins"]:
             entry["plugins"].append(plugin)
         if self.key_file:
             state["key_file"] = self.key_file
         self._save(state)
 
-    def _stored(self, app):
-        raw = self.keys.get(f"room:{app}")
+    def _stored(self, app, setup, raw=False):
+        """This setup's credentials from the keychain. The default setup takes over a key kept under the older name
+        room:<app> (moved, then the old name is removed)."""
+        name = key_name(app, setup.id)
+        value = self.keys.get(name)
+        if not value and setup.default:
+            old = self.keys.get(f"room:{app}")
+            if old:
+                self.keys.set(name, old)
+                self.keys.delete(f"room:{app}")
+                value = old
+        if raw:
+            return value
         try:
-            data = json.loads(raw) if raw else None
+            data = json.loads(value) if value else None
         except ValueError:
             return None
         return data if isinstance(data, dict) and data.get("key") else None
+
+    @staticmethod
+    def _private_line(room_id, on):
+        """The room's actual private switch, with the command that flips it."""
+        if on:
+            return f"It can see your private facts. To switch that off: antechamber room private {room_id} off"
+        return f"{PRIVATE_OFF} To switch it on: antechamber room private {room_id} on"
+
+    def _say_private_now(self, stored):
+        """A reconnect reports the switch as the engine has it (an engine too old to say is left unmentioned)."""
+        me = getattr(self, "_me", None) or {}
+        if "private" in me:
+            self.say(self._private_line(me.get("room") or stored.get("room"), bool(me["private"])))
 
     def _key_status(self, stored):
         """"valid", "refused" (the engine no longer knows this key: it was cancelled) or "unknown" (no answer)."""
         url = (stored.get("engine") or "").rstrip("/")
         if not url:
             return "unknown"
-        status, _ = self.http.get(url + "/antechamber/rooms/me", headers={"Authorization": f"Bearer {stored['key']}"})
+        status, body = self.http.get(url + "/antechamber/rooms/me",
+                                     headers={"Authorization": f"Bearer {stored['key']}"})
+        self._me = body if status == 200 and isinstance(body, dict) else {}
         return "valid" if status == 200 else "refused" if status == 401 else "unknown"
 
     def _healthy_elsewhere(self, url, joining=False):
@@ -763,27 +850,40 @@ class Setup:
                     f"with antechamber engine code {typed} on the engine's computer, then run connect again here with "
                     "--join and the code.", 4)
 
-    def _reuse(self, state, app, plugin, typed):
-        stored = self._stored(app)
+    def _reuse(self, state, app, setup, plugin, typed):
+        stored = self._stored(app, setup)
         if not stored:
             raise self._disconnected(app, typed)
         status = self._key_status(stored)
         if status == "refused":
-            self.keys.delete(f"room:{app}")
+            self.keys.delete(key_name(app, setup.id))
             raise self._disconnected(app, typed)
         if status == "unknown":
             raise Stop(f"The engine at {stored.get('engine')} isn't answering. It runs on another computer, so connect "
                        "won't start one here. Check that the engine's computer is on, then run connect again; "
                        "nothing was changed.", 5)
         self._healthy_elsewhere((stored.get("engine") or "").rstrip("/"))
-        self._remember(state, app, stored.get("room"), plugin)
+        self._bind_setup(stored, setup)
+        self._remember(state, app, setup, stored.get("room"), plugin)
         self.say(f"{app_label(app)} already has its key on this computer; this plugin uses the same one.")
+        self._say_private_now(stored)
+        self._say_shared(stored)
         return 0
 
-    def _register(self, state, app, kind, room_name, agents, plugin, owner):
+    def _bind_setup(self, stored, setup):
+        """A joined room from before setups is bound in the engine to the setup it runs in (the owner's computer does
+        this through adopt_setup). An engine too old to know the route keeps the room as it is."""
+        if not setup.default:
+            return
+        url = (stored.get("engine") or "").rstrip("/")
+        self.http.post(url + "/antechamber/rooms/setup", {"setup": setup.id, "default_setup": True},
+                       headers={"Authorization": f"Bearer {stored['key']}"})
+
+    def _register(self, state, app, setup, kind, room_name, agents, plugin, owner):
         reg = rooms.Registry(self.paths.rooms)
         cid, cname = self._computer(state)
-        stored = self._stored(app)
+        where = {"setup": setup.id, "default_setup": setup.default, "setup_name": setup.name}
+        stored = self._stored(app, setup)
         if stored and reg.identify(stored["key"]) is not None:
             held = stored.get("agents") or {}
             # ids only: a bare name always goes to the engine, which reaches owner-origin agents only and refuses
@@ -796,30 +896,58 @@ class Setup:
                 if getattr(self, "_agents_given", True) else []
             if missing:
                 try:      # badges only for agents this room doesn't carry yet; the key stays
-                    got = reg.enrol(owner, app, cid, cname, kind=kind, agents=missing)
+                    got = reg.enrol(owner, app, cid, cname, kind=kind, agents=missing, **where)
                 except ValueError as e:
                     raise Stop(f"{e}. Nothing was changed.", 2) from None
                 if got["room"]["id"] == stored["room"] and got["badges"]:
                     stored.setdefault("badges", {}).update(got["badges"])
                     stored.setdefault("agents", {}).update(_agent_ids(got["agents"]))
-                    self.keys.set(f"room:{app}", json.dumps(stored))
-            self._remember(state, app, stored["room"], plugin)
-            self.say(f"{app_label(app)} already has its key on this computer; this plugin uses the same one.")
+                    self.keys.set(key_name(app, setup.id), json.dumps(stored))
+            if setup.default:      # a room from before setups is this app's default setup
+                with contextlib.suppress(ValueError):      # another room has it already: this one stays as it is
+                    reg.adopt_setup(owner, stored["room"], setup.id, True)
+            self._remember(state, app, setup, stored["room"], plugin)
+            room = reg.find_room(owner, stored["room"])      # its private switch is never changed here
+            self.say(f"{app_label(app)} already has its key on this computer; this plugin uses the same one. "
+                     + self._private_line(room["id"], room.get("private")))
+            self._say_shared(stored)
             return 0
         if not getattr(self, "_agents_given", True) and self.interactive:
             agents = self._pick_agents(reg, owner, app, agents)
         try:
-            got = reg.enrol(owner, app, cid, cname, kind=kind, name=room_name, agents=agents)
+            got = reg.enrol(owner, app, cid, cname, kind=kind, name=room_name, agents=agents, **where)
             if got["key"] is None:   # the room is here but its key was lost from the keychain: a new key replaces it
                 got = reg.rotate_room_key(owner, got["room"]["id"], agents)
         except ValueError as e:
             raise Stop(f"{e}. Nothing was changed.", 2) from None
-        self.keys.set(f"room:{app}", json.dumps({"key": got["key"], "badges": got["badges"],
-                                                 "agents": _agent_ids(got["agents"]), "room": got["room"]["id"],
-                                                 "engine": state.get("engine") or self.local_url(state)}))
-        self._remember(state, app, got["room"]["id"], plugin)
-        self.say(f"Connected {got['room']['name']}. Its key is saved in {self.keys.where}. {PRIVATE_OFF}")
+        stored = {"key": got["key"], "badges": got["badges"], "agents": _agent_ids(got["agents"]),
+                  "room": got["room"]["id"], "engine": state.get("engine") or self.local_url(state)}
+        self.keys.set(key_name(app, setup.id), json.dumps(stored))
+        self._remember(state, app, setup, got["room"]["id"], plugin)
+        room = got["room"]
+        said = f"Connected {room['name']}. Its key is saved in {self.keys.where}. "
+        if not self._ask_private(reg, owner, room, said):
+            # a new room starts off; a room whose lost key was replaced keeps its switch, reported as it is
+            self.say(said + (self._private_line(room["id"], True) if room.get("private") else PRIVATE_OFF))
+        self._say_shared(stored)
         return 0
+
+    def _ask_private(self, reg, owner, room, said):
+        """F5: asked exactly once, in the connect run that created the owner credential, for the room that run
+        created (no unless the owner says yes). Returns False for any other run (nothing is said then)."""
+        if not getattr(self, "_owner_made", False):
+            return False
+        self._owner_made = False
+        allowed = self.interactive and self.ask(
+            f"{room['name']} is the first app on this engine. May it see your private facts? "
+            "Type yes or no (no if unsure): ").strip().lower() in ("yes", "y")
+        if allowed:
+            reg.set_room_private(owner, room["id"], True)
+            self.say(f"{said}{room['name']} can see your private facts. To switch that off: "
+                     f"antechamber room private {room['id']} off")
+        else:
+            self.say(f"{said}{PRIVATE_OFF} To switch it on: antechamber room private {room['id']} on")
+        return True
 
     def _pick_agents(self, reg, owner, app, default):
         """The owner picks which agents this app carries: existing ones (one journal across every app they are in)
@@ -855,7 +983,7 @@ class Setup:
             self.say(f"Pick numbers from 1 to {len(existing)}, or type a new name.")
         raise Stop("No choice made; nothing was changed.")
 
-    def _join(self, state, app, kind, room_name, code, engine, agents, plugin, typed):
+    def _join(self, state, app, setup, room_name, code, engine, agents, plugin, typed):
         code, _, address = str(code or "").strip().partition("@")
         code, address = code.strip(), address.strip()
         if not code:
@@ -869,25 +997,31 @@ class Setup:
         if not _safe_address(url):
             raise Stop(f"{url} isn't an encrypted (https) address, so the code and the key would cross the network "
                        "in plain text. Use the https address from antechamber engine code; nothing was changed.", 5)
-        stored = self._stored(app)
+        stored = self._stored(app, setup)
         if stored:
             status = self._key_status(stored)
             if status == "valid":
                 self._healthy_elsewhere((stored.get("engine") or "").rstrip("/"))
-                self._remember(state, app, stored.get("room"), plugin)
+                self._bind_setup(stored, setup)
+                self._remember(state, app, setup, stored.get("room"), plugin)
                 self.say(f"{app_label(app)} is already connected on this computer; the code was not used.")
+                self._say_private_now(stored)
+                self._say_shared(stored)
                 return 0
             if status == "unknown":
                 raise Stop(f"{app_label(app)} already holds a key here, but its engine ({stored.get('engine')}) isn't "
                            "answering, so the code was not used. Check that the engine's computer is on, then try "
                            "again.", 5)
             self.say(f"The key {app_label(app)} held here was cancelled on the engine; using the code to connect again.")
-            self.keys.delete(f"room:{app}")
+            self.keys.delete(key_name(app, setup.id))
         self._healthy_elsewhere(url, joining=True)
-        cid, cname = self._computer(state)
+        _, cname = self._computer(state)
+        # the engine sets the room's kind and computer id itself; a key this computer already holds for that engine
+        # lets it put the new room on the same computer
         status, body = self.http.post(url + "/antechamber/rooms/join", {
-            "code": code, "app": app, "computer_id": cid, "computer_name": cname, "kind": kind, "name": room_name,
-            "agents": list(agents)})
+            "code": code, "app": app, "computer_name": cname, "name": room_name, "agents": list(agents),
+            "setup": setup.id, "default_setup": setup.default, "setup_name": setup.name,
+            "computer_key": self._held_keys(state, url)})
         if status != 200 or not isinstance(body, dict) or not body.get("key"):
             reason = (body or {}).get("error") if isinstance(body, dict) else None
             if reason == rooms.SHUTTING_DOWN:
@@ -895,15 +1029,46 @@ class Setup:
                            "and nothing was changed here.", 6)
             raise Stop(f"The engine refused the code ({reason or 'no answer'}). Nothing was changed. Get a new code "
                        f"with antechamber engine code {typed} on the engine's computer.", 6)
-        self.keys.set(f"room:{app}", json.dumps({"key": body["key"], "badges": body.get("badges") or {},
-                                                 "agents": _agent_ids(body.get("agents")),
-                                                 "room": body["room"]["id"], "engine": url}))
+        stored = {"key": body["key"], "badges": body.get("badges") or {}, "agents": _agent_ids(body.get("agents")),
+                  "room": body["room"]["id"], "engine": url}
+        self.keys.set(key_name(app, setup.id), json.dumps(stored))
         if state.get("role") != "host":
             state.update({"role": "joined", "engine": url})
-        self._remember(state, app, body["room"]["id"], plugin)
+        self._remember(state, app, setup, body["room"]["id"], plugin)
         self.say(f"Joined the engine at {url} as {body['room']['name']}. Its key is saved in {self.keys.where}. "
                  f"{PRIVATE_OFF}")
+        self._say_shared(stored)
         return 0
+
+    def _key_names(self, state):
+        """Every keychain name this computer may hold a room key under: each setup connect recorded, the older
+        room:<app> names, and each app's default setup."""
+        names = []
+        for name, entry in (state.get("apps") or {}).items():
+            app = (entry or {}).get("app") or name.split("#")[0]
+            names += [(entry or {}).get("key") or "", f"room:{app}",
+                      key_name(app, resolve_setup(app, {}, self.paths.home).id)]
+        for app in rooms.APP_NAMES:
+            names += [f"room:{app}", key_name(app, resolve_setup(app, {}, self.paths.home).id),
+                      key_name(app, self.setup_of(app).id)]
+        return list(dict.fromkeys(n for n in names if n))
+
+    def _held(self, name):
+        try:
+            data = json.loads(self.keys.get(name) or "null")
+        except ValueError:
+            return None
+        return data if isinstance(data, dict) and data.get("key") else None
+
+    def _held_keys(self, state, url):
+        """Every room key this computer holds for the engine at `url` (the engine uses the first one still valid,
+        so a cancelled one never splits this computer's setups across two computer ids)."""
+        keys = []
+        for name in self._key_names(state):
+            got = self._held(name)
+            if got and (got.get("engine") or "").rstrip("/") == url.rstrip("/") and got["key"] not in keys:
+                keys.append(got["key"])
+        return keys
 
     # ---- engine code
     def owner_read(self, query=None, store=None, item_id=None):
@@ -974,6 +1139,23 @@ class Setup:
         self.say("The new room can't see your private facts until you switch it on.")
         return 0
 
+    def room_private(self, ref, on):
+        """As the owner: switch one room's private access (by its id or its exact name)."""
+        owner = self.keys.get("owner")
+        if not owner or not os.path.exists(self.paths.rooms):
+            raise Stop("This computer doesn't hold the engine's owner credential. Run this on the computer where "
+                       "the engine was first set up.", 4)
+        reg = rooms.Registry(self.paths.rooms)
+        try:
+            room = reg.set_room_private(owner, reg.find_room(owner, ref)["id"], on)
+        except KeyError:
+            raise Stop(f"No room is named {ref}. Nothing was changed.", 2) from None
+        except ValueError as e:
+            raise Stop(f"{e}. Nothing was changed.", 2) from None
+        self.say(f"{room['name']} ({room['id']}) " + ("can now see your private facts." if on
+                                                       else "can't see your private facts now."))
+        return 0
+
     def _public_url(self):
         """The engine's https address for other computers ([service] public_url). Codes and keys never cross the
         network in plain text, so without one there is no code."""
@@ -991,9 +1173,10 @@ class Setup:
     # ---- disconnect and uninstall
     def disconnect(self, app, plugin=None):
         app, _, _ = parse_app(app)
+        setup = self.setup_of(app)
         with self._locked():
             state = self._state()
-            entry = (state.get("apps") or {}).get(app)
+            entry = (state.get("apps") or {}).get(entry_name(app, setup))
             if plugin and entry and plugin in entry["plugins"]:
                 entry["plugins"].remove(plugin)
                 if entry["plugins"]:
@@ -1001,7 +1184,7 @@ class Setup:
                     self.say(f"Removed {plugin}. {app_label(app)} keeps its key: "
                              f"{', '.join(entry['plugins'])} still uses it.")
                     return 0
-            stored = self._stored(app)
+            stored = self._stored(app, setup)
             if not stored and not entry:
                 self.say(f"{app_label(app)} isn't connected on this computer; nothing to do.")
                 return 0
@@ -1035,8 +1218,8 @@ class Setup:
                                "is on, or cancel it on the engine's Rooms page.", 5)
             else:
                 self.say(f"Removed {app_label(app)} from this computer. No key for it was stored here.")
-            self.keys.delete(f"room:{app}")
-            (state.get("apps") or {}).pop(app, None)
+            self.keys.delete(key_name(app, setup.id))
+            (state.get("apps") or {}).pop(entry_name(app, setup), None)
             if state.get("role") == "joined" and not state.get("apps"):
                 state.pop("role", None)            # nothing joined is left: a later connect offers start or join again
                 state.pop("engine", None)
@@ -1054,6 +1237,26 @@ class Setup:
                     self.say("Another app joined the engine meanwhile, so its background service keeps running.")
             return 0
 
+    def _leave_all(self, names):
+        """Each room key held here for an engine on another computer is cancelled there first (leave). If one can't
+        be, uninstall stops before removing anything, so no key is left working on an engine nobody can reach."""
+        for name in names:
+            got = self._held(name)
+            url = (got or {}).get("engine") or ""
+            if not got or not url or _loopback(url):
+                continue
+            url = url.rstrip("/")
+            status, reply = self.http.post(url + "/antechamber/rooms/leave", {},
+                                           headers={"Authorization": f"Bearer {got['key']}"})
+            if not _leave_ok(status):
+                why = ("didn't answer" if status is None else "is shutting down"
+                       if isinstance(reply, dict) and reply.get("error") == rooms.SHUTTING_DOWN
+                       else "couldn't save the change")
+                raise Stop(f"The engine at {url} {why}, so this computer could not leave it. Nothing was removed here. "
+                           "Run uninstall again when the engine's computer is on.", 5)
+            self.say(f"Left the engine at {url}." if status == 200 else
+                     f"A key held here was already cancelled on the engine at {url}.")
+
     def uninstall(self, delete_notes=False, yes=False):
         if delete_notes and not yes and not self.interactive:
             raise Stop("Deleting notes needs a confirmation: run antechamber uninstall --delete-notes --yes.")
@@ -1062,6 +1265,8 @@ class Setup:
                 raise Stop("Not confirmed; nothing was changed.")
         with self._locked():
             state = self._state()
+            names = self._key_names(state)
+            self._leave_all(names)          # a joined computer tells the engine first; nothing is removed if it can't
             removed = []
             # "closing" is set under the lock a join is redeemed under, whatever the registry holds (the owner asked
             # to remove everything): a join that finished first is removed with the rest; one waiting or arriving
@@ -1071,13 +1276,12 @@ class Setup:
                 if self.service and self.service.installed():
                     self.service.remove()
                     removed.append("the background service")
-                for path in (self.paths.rooms, rooms.Registry(self.paths.rooms).seal_secret_path):
+                reg = rooms.Registry(self.paths.rooms)
+                for path in (self.paths.rooms, reg.seal_secret_path, reg.calls_path):
                     with contextlib.suppress(FileNotFoundError):
                         os.unlink(path)
-            for app in list((state.get("apps") or {})):
-                self.keys.delete(f"room:{app}")
-            for app in rooms.APP_NAMES:
-                self.keys.delete(f"room:{app}")
+            for name in names:
+                self.keys.delete(name)
             self.keys.delete("owner")
             removed.append("the keys")
             if isinstance(self.keys, KeyFile):
@@ -1098,6 +1302,10 @@ class Setup:
         # connect.lock and rooms.json.lock are kept: a command already waiting on one holds that very file, and a
         # new file in its place would let the next command run beside it. They are empty.
         return 0
+
+
+def _leave_ok(status):
+    return status in (200, 401)          # 401: the engine no longer knows the key (already cancelled)
 
 
 def _agent_ids(agents):
@@ -1135,6 +1343,12 @@ def parser():
     r.add_argument("--store", help="search only this store (or, with --open, the item's store)")
     r.add_argument("--open", dest="open_id", metavar="ID", help="open one item in full")
     r.add_argument("--key-file", metavar="PATH", help="the key file, when keys are kept in a file")
+    rm = sub.add_parser("room", help="owner tasks for one room")
+    rsub = rm.add_subparsers(dest="rcmd", required=True)
+    rp = rsub.add_parser("private", help="switch whether a room may see your private facts")
+    rp.add_argument("room", help="the room's id or its exact name")
+    rp.add_argument("switch", choices=("on", "off"))
+    rp.add_argument("--key-file", metavar="PATH", help="the key file, when keys are kept in a file")
     e = sub.add_parser("engine", help="engine tasks")
     esub = e.add_subparsers(dest="ecmd", required=True)
     code = esub.add_parser("code", help="print a one-time join code for another computer")
@@ -1159,6 +1373,8 @@ def main(argv=None, **deps):
             return s.uninstall(delete_notes=args.delete_notes, yes=args.yes)
         if args.cmd == "read":
             return s.owner_read(args.query, store=args.store, item_id=args.open_id)
+        if args.cmd == "room":
+            return s.room_private(args.room, args.switch == "on")
         return s.engine_code(args.app, agents=args.agents)
     except Stop as e:
         (deps.get("say") or print)(str(e))

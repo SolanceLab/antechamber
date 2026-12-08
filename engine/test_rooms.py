@@ -20,9 +20,9 @@ import rooms
 from adapters import user_info
 from adapters.user_info import SEALED_MARKER, Visibility
 
-CONTRACT = {"id", "name", "app", "kind", "computer_id", "computer_name", "this_computer", "engine_location",
+CONTRACT = {"id", "name", "app", "kind", "setup", "computer_id", "computer_name", "this_computer", "engine_location",
             "tunnel", "created", "last_seen", "private"}
-LISTED = CONTRACT | {"agents"}        # listRooms also shows each room's agents by name and id
+LISTED = CONTRACT | {"agents", "shared_key"}   # listRooms also shows each room's agents and marks a shared key
 
 
 def badge(got, name):
@@ -271,13 +271,13 @@ class JoinCodes(RegistryCase):
         self.assertEqual(set(made), {"code", "command", "expires_at"})
         self.assertEqual(made["command"], f'connect antigravity --join {made["code"]}')
         self.assertEqual(rooms._parse(made["expires_at"]), self.clock.now + 15 * 60)
-        joined = self.reg.redeem_join_code(made["code"].lower(), "laptop", "Travel laptop", agents=["helper"])
+        joined = self.reg.redeem_join_code(made["code"].lower(), "Travel laptop", agents=["helper"])
         self.assertEqual(joined["room"]["app"], "antigravity")
         self.assertFalse(joined["room"]["private"])
         self.assertFalse(joined["room"]["this_computer"])
         self.assertEqual(self.reg.identify(joined["key"], badge(joined, "helper")).agent, "helper")
         with self.assertRaises(rooms.JoinRefused):
-            self.reg.redeem_join_code(made["code"], "laptop-2", "Second laptop")
+            self.reg.redeem_join_code(made["code"], "Second laptop")
         self.assertTrue(self.reg.is_owner(self.owner))        # joining never starts a second engine
         self.assertEqual(json.loads(self.path.read_text())["computer_id"], "desk")
 
@@ -286,11 +286,11 @@ class JoinCodes(RegistryCase):
         self.reg.set_room_private(self.owner, here["room"]["id"], True)
         made = self.reg.make_join_code(self.owner, "claude-code")
         with self.assertRaises(rooms.JoinRefused):
-            self.reg.redeem_join_code(made["code"], "desk", "Desk Mac", agents=["helper"])
+            self.reg.redeem_join_code(made["code"], "Desk Mac", agents=["helper"], computer_key=here["key"])
         caller = self.reg.identify(here["key"], badge(here, "helper"))   # the existing key and badge still work
         self.assertEqual((caller.room_id, caller.agent, caller.private), (here["room"]["id"], "helper", True))
         self.assertEqual(len(self.reg.list_rooms(self.owner)), 1)
-        joined = self.reg.redeem_join_code(made["code"], "laptop", "Travel laptop")   # unused, still good elsewhere
+        joined = self.reg.redeem_join_code(made["code"], "Travel laptop")   # unused, still good elsewhere
         self.assertNotEqual(joined["room"]["id"], here["room"]["id"])
         self.assertFalse(joined["room"]["private"])
         self.assertFalse(self.reg.identify(joined["key"]).private)
@@ -299,12 +299,12 @@ class JoinCodes(RegistryCase):
         old = self.reg.make_join_code(self.owner, "codex")
         new = self.reg.make_join_code(self.owner, "codex")
         with self.assertRaises(rooms.JoinRefused):
-            self.reg.redeem_join_code(old["code"], "laptop", "Travel laptop")
+            self.reg.redeem_join_code(old["code"], "Travel laptop")
         self.clock.now += 15 * 60
         with self.assertRaises(rooms.JoinRefused):
-            self.reg.redeem_join_code(new["code"], "laptop", "Travel laptop")
+            self.reg.redeem_join_code(new["code"], "Travel laptop")
         with self.assertRaises(rooms.JoinRefused):
-            self.reg.redeem_join_code("NOPE-NOPE-NOPE", "laptop", "Travel laptop")
+            self.reg.redeem_join_code("NOPE-NOPE-NOPE", "Travel laptop")
         self.assertEqual(self.reg.list_rooms(self.owner), [])
 
 
@@ -855,8 +855,8 @@ class Agents(RegistryCase):
         luca = self.agent_id(self.enrol(agents=["Luca"]), "Luca")
         made = self.reg.make_join_code(self.owner, "codex")
         with self.assertRaises(rooms.JoinRefused):                  # naming the real Luca's id is not enough
-            self.reg.redeem_join_code(made["code"], "laptop", "Laptop", agents=[luca])
-        joined = self.reg.redeem_join_code(made["code"], "laptop", "Laptop", agents=["Luca"])   # the code stayed good
+            self.reg.redeem_join_code(made["code"], "Laptop", agents=[luca])
+        joined = self.reg.redeem_join_code(made["code"], "Laptop", agents=["Luca"])   # the code stayed good
         self.assertNotEqual(self.agent_id(joined, "Luca"), luca)
         self.assertEqual(self.reg.identify(joined["key"], badge(joined, "Luca")).agent, "Luca")
         self.assertNotIn(luca, {a["id"] for a in joined["agents"]})
@@ -868,14 +868,14 @@ class Agents(RegistryCase):
         other = self.enrol(app="codex", agents=[{"new": "Luca"}])
         a, b = self.agent_id(cc, "Luca"), self.agent_id(other, "Luca")
         made = self.reg.make_join_code(self.owner, "antigravity", agents=[a, b])
-        joined = self.reg.redeem_join_code(made["code"], "laptop", "Laptop")
+        joined = self.reg.redeem_join_code(made["code"], "Laptop")
         self.assertEqual(set(joined["badges"]), {a, b})
         self.assertEqual({self.reg.identify(joined["key"], joined["badges"][i]).agent_id for i in (a, b)}, {a, b})
 
     def test_new_agent_in_a_join_is_kept_beside_the_codes_luca(self):
         luca = self.agent_id(self.enrol(agents=["Luca"]), "Luca")
         made = self.reg.make_join_code(self.owner, "codex", agents=["Luca"])
-        joined = self.reg.redeem_join_code(made["code"], "laptop", "Laptop", agents=[{"new": "Luca"}])
+        joined = self.reg.redeem_join_code(made["code"], "Laptop", agents=[{"new": "Luca"}])
         ids = {a["id"] for a in joined["agents"]}
         self.assertEqual(len(ids), 2)
         self.assertIn(luca, ids)
@@ -884,10 +884,10 @@ class Agents(RegistryCase):
     def test_bare_join_with_a_code_carrying_the_default_agent_makes_no_second_one(self):
         codex = self.agent_id(self.enrol(agents=["codex"]), "codex")
         made = self.reg.make_join_code(self.owner, "codex", agents=["codex"])
-        joined = self.reg.redeem_join_code(made["code"], "laptop", "Laptop", agents=[{"default": "codex"}])
+        joined = self.reg.redeem_join_code(made["code"], "Laptop", agents=[{"default": "codex"}])
         self.assertEqual(joined["agents"], [{"id": codex, "name": "codex"}])
         made = self.reg.make_join_code(self.owner, "antigravity", agents=["codex"])   # explicit --new-agent stays
-        joined = self.reg.redeem_join_code(made["code"], "phone", "Phone", agents=[{"new": "codex"}])
+        joined = self.reg.redeem_join_code(made["code"], "Phone", agents=[{"new": "codex"}])
         self.assertEqual(len({a["id"] for a in joined["agents"]}), 2)
 
     def test_default_agent_never_reaches_another_rooms_agent(self):
@@ -901,7 +901,7 @@ class Agents(RegistryCase):
         here = self.enrol(agents=["Luca", "Emilia"])
         luca, emilia = self.agent_id(here, "Luca"), self.agent_id(here, "Emilia")
         made = self.reg.make_join_code(self.owner, "codex", agents=["Luca"])
-        joined = self.reg.redeem_join_code(made["code"], "laptop", "Laptop", agents=["Luca", "Emilia", "scout"])
+        joined = self.reg.redeem_join_code(made["code"], "Laptop", agents=["Luca", "Emilia", "scout"])
         self.assertEqual(self.agent_id(joined, "Luca"), luca)
         self.assertEqual(rooms.writer(self.reg.identify(joined["key"], badge(joined, "Luca"))),
                          {"id": luca, "name": "Luca"})
@@ -910,7 +910,7 @@ class Agents(RegistryCase):
         with self.assertRaises(ValueError):
             self.reg.make_join_code(self.owner, "codex", agents=["Nobody"])
         by_id = self.reg.make_join_code(self.owner, "antigravity", agents=[luca])
-        self.assertEqual(self.agent_id(self.reg.redeem_join_code(by_id["code"], "phone", "Phone"), "Luca"), luca)
+        self.assertEqual(self.agent_id(self.reg.redeem_join_code(by_id["code"], "Phone"), "Luca"), luca)
 
     def test_binding_an_existing_agent_needs_the_owner(self):
         got = self.enrol(agents=["Luca"])
@@ -978,7 +978,7 @@ class Agents(RegistryCase):
 
     def join_impostor(self, name="Luca"):
         made = self.reg.make_join_code(self.owner, "codex")
-        joined = self.reg.redeem_join_code(made["code"], "laptop", "Laptop", agents=[name])
+        joined = self.reg.redeem_join_code(made["code"], "Laptop", agents=[name])
         return joined, self.agent_id(joined, name)
 
     def test_impostor_from_a_join_is_never_picked_by_name(self):
@@ -990,7 +990,7 @@ class Agents(RegistryCase):
         again = self.enrol(app="antigravity", agents=["Luca"])
         self.assertEqual(self.agent_id(again, "Luca"), luca)   # binds the real Luca, never the join one
         made = self.reg.make_join_code(self.owner, "codex", agents=["Luca"])
-        self.assertEqual(self.agent_id(self.reg.redeem_join_code(made["code"], "phone", "Phone"), "Luca"), luca)
+        self.assertEqual(self.agent_id(self.reg.redeem_join_code(made["code"], "Phone"), "Luca"), luca)
         new = self.reg.add_badge(self.owner, real["room"]["id"], "Luca")
         self.assertEqual(self.reg.identify(real["key"], new).agent_id, luca)
 
@@ -1004,10 +1004,10 @@ class Agents(RegistryCase):
         got = self.enrol(app="antigravity", agents=[impostor])
         self.assertEqual(self.agent_id(got, "Luca"), impostor)
         made = self.reg.make_join_code(self.owner, "codex", agents=[impostor])
-        self.assertEqual(self.agent_id(self.reg.redeem_join_code(made["code"], "phone", "Phone"), "Luca"), impostor)
+        self.assertEqual(self.agent_id(self.reg.redeem_join_code(made["code"], "Phone"), "Luca"), impostor)
         made = self.reg.make_join_code(self.owner, "codex")
         with self.assertRaises(rooms.JoinRefused):       # a joining room can't name it by id
-            self.reg.redeem_join_code(made["code"], "tablet", "Tablet", agents=[impostor])
+            self.reg.redeem_join_code(made["code"], "Tablet", agents=[impostor])
         for cred in (joined["key"], badge(joined, "Luca"), "", None, "ak_owner_wrong"):
             with self.subTest(cred=cred):
                 with self.assertRaises(rooms.NotOwner):
@@ -1043,9 +1043,10 @@ class Agents(RegistryCase):
 
     def test_join_agent_default_kept_on_reconnect_but_rotation_needs_its_id(self):
         made = self.reg.make_join_code(self.owner, "codex")
-        joined = self.reg.redeem_join_code(made["code"], "laptop", "Laptop", agents=[{"default": "Luca"}])
+        joined = self.reg.redeem_join_code(made["code"], "Laptop", agents=[{"default": "Luca"}])
         impostor = self.agent_id(joined, "Luca")
-        again = self.reg.enrol(self.owner, "codex", "laptop", "Laptop", agents=[{"default": "Luca"}])
+        again = self.reg.enrol(self.owner, "codex", joined["room"]["computer_id"], "Laptop",   # engine-issued id
+                               agents=[{"default": "Luca"}])
         self.assertEqual((again["key"], again["badges"]), (None, {}))      # the binding stays, nothing issued
         self.assertEqual(self.reg.identify(joined["key"], badge(joined, "Luca")).agent_id, impostor)
         with self.assertRaises(ValueError) as e:

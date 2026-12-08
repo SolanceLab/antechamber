@@ -1,7 +1,10 @@
 # Antechamber — Copyright (c) 2026 House of Solance. PolyForm Noncommercial 1.0.0. Required Notice: Copyright (c) 2026 House of Solance (https://github.com/SolanceLab)
 """The engine's room registry: who may call, as which agent, and who may see private facts.
 
-A room is one app on one computer (or one remote assistant). Each room has its own key; the engine keeps only a
+A room is one app setup on one computer (or one remote assistant): (app, computer, setup). A setup is one app config
+folder (CLAUDE_CONFIG_DIR, CODEX_HOME, or the app's default folder); its id is a hash of that folder's path, made by
+connect on the computer. Two setups of one app on one computer are two rooms with two keys; a room from before setups
+existed is that app's default setup. Each room has its own key; the engine keeps only a
 hash of it. An agent is an identity the engine issues: a random id ("agent_" + hex) with a display name. The name is
 only a label (two agents may share one); the id is the identity. A badge binds one room key to one agent id, never
 to a name: the writer of any write is the badge's agent, never a name sent in the request. One agent may hold
@@ -13,7 +16,9 @@ Management (list rooms, switch a room's private access, cancel a room, make a jo
 typed names) needs the owner credential. A room key is never an owner credential.
 
 Stored in one owner-only file (0600): [rooms] path in the settings file, else rooms.json beside it. Every call reads
-the file again, so a change made by the owner takes effect on a room's next call. Standard library only."""
+the file again, so a change made by the owner takes effect on a room's next call. Every accepted call is recorded as
+(room id, setup id, the accepted badge's agent id, time), never a secret, in rooms.json.calls.jsonl; the owner lists it.
+Standard library only."""
 import contextlib
 import datetime
 import hashlib
@@ -21,6 +26,7 @@ import hmac
 import json
 import logging
 import os
+import re
 import secrets
 import stat
 import tempfile
@@ -34,11 +40,15 @@ ROOM_KEY_PREFIX = "ak_room_"
 APP_NAMES = {"claude-code": "Claude Code", "codex": "Codex", "antigravity": "Antigravity"}
 _LOCK = threading.Lock()
 _SEAL_WARNED = set()
+SHARED_KEY = ("These agents share this app's key, so they can speak as each other. To keep them apart, give each its "
+              "own app setup.")
 SEEN_EVERY = 60            # seconds: last_seen is written at most this often per room
 _CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"   # no 0/O, 1/I/L
 CODE_MINUTES = 15
 OWNER_PREFIX = "ak_owner_"
 PROBES_PER_HOUR = 10
+_CALLS_LOCK = threading.Lock()
+CALLS_KEPT = 1000          # call records kept (the file is trimmed to this many when it grows past twice as many)
 log = logging.getLogger("antechamber.rooms")
 
 
@@ -78,6 +88,7 @@ class Caller:
 
     def __init__(self, room, agent=None, registry=None, agent_id=None):
         self.room_id = room["id"]
+        self.setup_id = room.get("setup") or ""
         self.app = room["app"]
         self.name = room["name"]
         self.private = bool(room["private"])
@@ -103,7 +114,7 @@ class OwnerCaller:
     sealed marker. Only Registry.owner_caller(cred) makes one."""
     is_owner = True
     private = True
-    room_id = app = agent = agent_id = None
+    room_id = setup_id = app = agent = agent_id = None
     name = "owner"
 
     def __init__(self, registry):
@@ -385,8 +396,16 @@ class Registry:
             raise NotOwner("owner credential required")
 
     # ---- rooms
-    def _find(self, data, app, computer_id):
-        return next((r for r in data["rooms"].values() if r["app"] == app and r["computer_id"] == computer_id), None)
+    def _find(self, data, app, computer_id, setup=None, default_setup=True):
+        """The room of (app, computer, setup), or None. A room from before setups (no setup recorded) is the app's
+        default setup: it is found for the default setup's id, and for no setup id at all."""
+        same = [r for r in data["rooms"].values() if r["app"] == app and r["computer_id"] == computer_id]
+        if setup:
+            hit = next((r for r in same if r.get("setup") == setup), None)
+            if hit is None and default_setup:
+                hit = next((r for r in same if not r.get("setup")), None)
+            return hit
+        return next((r for r in same if not r.get("setup") or r.get("default_setup")), None)
 
     def _resolve(self, data, spec, owner, prefer=(), keep=()):
         """The agent record one agent spec names, creating it when it is new.
@@ -426,10 +445,10 @@ class Registry:
         return _pick_by_name(data, name) or _new_agent(data, name, now, OWNER)
 
     def _register(self, data, app, computer_id, computer_name, kind, name, agents, rotate=False, owner=True,
-                  bound=()):
-        """One room per (app, computer). A new room gets a fresh key and badges, private access off.
+                  bound=(), setup=None, default_setup=True, setup_name=None):
+        """One room per (app, computer, setup). A new room gets a fresh key and badges, private access off.
 
-        Reconnecting (a second plugin, a reinstall or an upgrade on the same app and computer) keeps the room id,
+        Reconnecting (a second plugin, a reinstall or an upgrade in the same setup) keeps the room id,
         its grant and its key: `key` comes back None and the plugin reuses the key it already holds; badges are made
         only for agents that have none. `rotate=True` (the owner's explicit act) mints a new key and new badges for
         the agents named; the old key and every one of its badges stop working.
@@ -442,20 +461,29 @@ class Registry:
             raise ValueError("kind must be local or remote")
         if not app or not computer_id:
             raise ValueError("app and computer id are required")
-        room = self._find(data, app, computer_id)
+        setup = _setup_id(setup)
+        room = self._find(data, app, computer_id, setup, default_setup)
         if room is not None and room["kind"] != kind:
             raise ValueError(f"this app and computer already have a {room['kind']} room")
         fresh = room is None
         if fresh:
             label = APP_NAMES.get(app, app)
+            where = computer_name or computer_id
+            if setup and not default_setup and setup_name:
+                where = f"{where} · {str(setup_name).strip()[:40]}"
             room = {"id": "room_" + secrets.token_hex(8), "app": app, "kind": kind,
                     "computer_id": computer_id, "computer_name": computer_name or "",
                     "name": name or ((computer_name or f"{label} via tunnel") if kind == "remote"
-                                     else f"{label} · {computer_name or computer_id}"),
+                                     else f"{label} · {where}"),
                     "created": _iso(self.clock()), "last_seen": None, "private": False}
+            if not owner:
+                room["joined"] = True
+            data["room_seq"] = room["seq"] = int(data.get("room_seq") or 0) + 1     # creation order
             data["rooms"][room["id"]] = room
         elif name:
             room["name"] = name
+        if setup and not room.get("setup"):        # new, or a room from before setups: it is this setup now
+            room["setup"], room["default_setup"] = setup, bool(default_setup)
         key = None
         had = {b["agent"] for b in data["badges"].values() if b["room"] == room["id"]}   # before a rotation
         if fresh or rotate:
@@ -493,12 +521,63 @@ class Registry:
         data["badges"][_hash(badge)] = {"room": room_id, "agent": agent_id}
         return badge
 
-    def enrol(self, cred, app, computer_id, computer_name="", kind="local", name=None, agents=()):
-        """Register (or reconnect) this app's room with the owner credential. Returns {room, key, badges};
-        on a reconnect `key` is None (the existing key keeps working and is shared by every plugin on the app)."""
+    def enrol(self, cred, app, computer_id, computer_name="", kind="local", name=None, agents=(), setup=None,
+              default_setup=True, setup_name=None):
+        """Register (or reconnect) this app setup's room with the owner credential. Returns {room, key, badges};
+        on a reconnect `key` is None (the existing key keeps working and is shared by every plugin in the setup).
+        `setup` is the setup id (None: the app's default setup); `default_setup` says whether it is the app's default
+        folder (a room from before setups becomes that setup); `setup_name` labels a new room of another setup."""
         with self._edit() as data:
             self._owner(data, cred)
-            return self._register(data, app, computer_id, computer_name, kind, name, agents)
+            return self._register(data, app, computer_id, computer_name, kind, name, agents, setup=setup,
+                                  default_setup=default_setup, setup_name=setup_name)
+
+    def adopt_setup(self, cred, room_id, setup, default_setup=True):
+        """A room from before setups becomes the setup connect runs in (its key, badges and grant stay). A room that
+        already has a setup is left as it is."""
+        setup = _setup_id(setup)
+        with self._edit() as data:
+            self._owner(data, cred)
+            room = data["rooms"].get(room_id)
+            if room is not None and setup and not room.get("setup"):
+                _check_setup_free(data, room, setup)
+                room["setup"], room["default_setup"] = setup, bool(default_setup)
+
+    def adopt_own_setup(self, room_key, setup, default_setup=True):
+        """A room key binds its own room from before setups to the setup it runs in (a joined computer's upgrade;
+        the owner's computer uses adopt_setup). A room that already has a setup is left as it is. Returns the room
+        id, or None when the key is not valid."""
+        setup = _setup_id(setup)
+        if not isinstance(room_key, str) or not room_key:
+            return None
+        h = _hash(room_key)
+        with self._edit() as data:
+            _open(data)
+            room = next((r for r in data["rooms"].values() if secrets.compare_digest(r.get("key_hash", ""), h)), None)
+            if room is None:
+                return None
+            if setup and not room.get("setup"):
+                _check_setup_free(data, room, setup)
+                room["setup"], room["default_setup"] = setup, bool(default_setup)
+            return room["id"]
+
+    def find_room(self, cred, ref):
+        """The owner names a room by its id or its exact display name; one room, else KeyError (or ValueError when
+        several rooms have that name)."""
+        data = self._load()
+        if not data:
+            raise NotOwner("no owner credential yet")
+        self._owner(data, cred)
+        ref = str(ref or "").strip()
+        if ref in data["rooms"]:
+            return self._public(data, data["rooms"][ref])
+        same = [r for r in data["rooms"].values() if r["name"] == ref]
+        if len(same) > 1:
+            raise ValueError(f"more than one room is named {ref}: use its id ("
+                             + ", ".join(r["id"] for r in same) + ")")
+        if not same:
+            raise KeyError("no such room")
+        return self._public(data, same[0])
 
     def rotate_room_key(self, cred, room_id, agents=()):
         """A new key (and new badges for `agents`) for an existing room: the old key and all its badges stop working
@@ -510,7 +589,8 @@ class Registry:
             if room is None:
                 raise KeyError("no such room")
             return self._register(data, room["app"], room["computer_id"], room["computer_name"], room["kind"],
-                                  None, agents, rotate=True)
+                                  None, agents, rotate=True, setup=room.get("setup"),
+                                  default_setup=room.get("default_setup", True))
 
     def add_badge(self, cred, room_id, agent):
         """The owner gives one agent (an id, a name, or {"new": name}; see _resolve) a badge in a room."""
@@ -575,7 +655,77 @@ class Registry:
         now = self.clock()
         if room["last_seen"] is None or now - _parse(room["last_seen"]) >= SEEN_EVERY:
             self._seen(room["id"], now)
+        self._record_call(room, agent_id, now)
         return Caller(room, agent, self, agent_id)
+
+    # ---- the call record: (room id, setup id, accepted badge's agent id, time); never a key, badge or request
+    @property
+    def calls_path(self):
+        return self.path + ".calls.jsonl"
+
+    @contextlib.contextmanager
+    def _calls_locked(self):
+        """Appends and the trim share one lock (its own file, not the registry's), so a call appended while the
+        file is trimmed is never lost."""
+        with _CALLS_LOCK:
+            lock_fd = os.open(self.calls_path + ".lock", os.O_WRONLY | os.O_CREAT, 0o600)
+            try:
+                try:
+                    import fcntl
+                    fcntl.flock(lock_fd, fcntl.LOCK_EX)
+                except ImportError:
+                    pass
+                yield
+            finally:
+                os.close(lock_fd)
+
+    def _record_call(self, room, agent_id, now):
+        line = json.dumps({"room": room["id"], "setup": room.get("setup") or "", "agent": agent_id,
+                           "at": _iso(now)}, separators=(",", ":"), sort_keys=True) + "\n"
+        with contextlib.suppress(OSError), self._calls_locked():
+            fd = os.open(self.calls_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            try:
+                os.write(fd, line.encode())
+                size = os.fstat(fd).st_size
+            finally:
+                os.close(fd)
+            if size > 2 * CALLS_KEPT * len(line):
+                kept = self._calls()[-CALLS_KEPT:]
+                tmp = f"{self.calls_path}.{os.getpid()}.{threading.get_ident()}.tmp"
+                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    f.writelines(json.dumps(c, separators=(",", ":"), sort_keys=True) + "\n" for c in kept)
+                os.replace(tmp, self.calls_path)
+
+    def _calls(self):
+        out = []
+        try:
+            with open(self.calls_path, encoding="utf-8") as f:
+                for raw in f:
+                    with contextlib.suppress(ValueError):
+                        c = json.loads(raw)
+                        if isinstance(c, dict) and set(c) == {"room", "setup", "agent", "at"}:
+                            out.append(c)
+        except FileNotFoundError:
+            pass
+        return out
+
+    def list_calls(self, cred, room_id=None, limit=200, offset=0):
+        """The owner's view of accepted calls, newest first: [{room, setup, agent, at}] (agent None: no badge).
+        `offset` skips that many of the newest, so every kept record can be paged through."""
+        return self.page_calls(cred, room_id, limit, offset)["calls"]
+
+    def page_calls(self, cred, room_id=None, limit=200, offset=0):
+        """One page of list_calls: {calls, total, more} (total: records kept for that filter)."""
+        data = self._load()
+        if not data:
+            raise NotOwner("no owner credential yet")
+        self._owner(data, cred)
+        calls = [c for c in self._calls() if room_id is None or c["room"] == room_id][::-1]
+        limit = limit if type(limit) is int and limit > 0 else 200
+        offset = offset if type(offset) is int and offset > 0 else 0
+        page = calls[offset:offset + limit]
+        return {"calls": page, "total": len(calls), "more": offset + len(page) < len(calls)}
 
     def leave(self, room_key):
         """A room cancels its own key (its app was removed from that computer): the room, key and badges go, as with
@@ -613,6 +763,7 @@ class Registry:
     def _public(self, data, room):
         """The host contract for one room (listRooms); never the key hash."""
         return {"id": room["id"], "name": room["name"], "app": room["app"], "kind": room["kind"],
+                "setup": room.get("setup") or "",
                 "computer_id": room["computer_id"], "computer_name": room["computer_name"],
                 "this_computer": room["kind"] == "local" and room["computer_id"] == data.get("computer_id"),
                 "engine_location": "local", "tunnel": bool(C.get("remote", "host", "")),
@@ -627,12 +778,16 @@ class Registry:
     def list_rooms(self, cred):
         """listRooms(): this computer first, then other computers, then remote rooms; most recently seen first. Each
         room lists its agents by name, id and origin ("join": a joining room named it), so two agents with one name
-        are told apart."""
+        are told apart, and `shared_key` marks a room whose one key carries two or more agents."""
         data = self._load()
         if not data:
             raise NotOwner("no owner credential yet")
         self._owner(data, cred)
-        rooms = [dict(self._public(data, r), agents=self._room_agents(data, r["id"])) for r in data["rooms"].values()]
+        rooms = []
+        for r in data["rooms"].values():
+            agents = self._room_agents(data, r["id"])
+            # two or more agents on one key: each can speak as the others (SHARED_KEY says it to the person)
+            rooms.append(dict(self._public(data, r), agents=agents, shared_key=len(agents) >= 2))
         group = lambda r: 0 if r["this_computer"] else 1 if r["kind"] == "local" else 2
         rooms.sort(key=lambda r: (r["last_seen"] or "", r["created"]), reverse=True)
         return sorted(rooms, key=group)
@@ -650,8 +805,9 @@ class Registry:
         """cancelRoomKey(id): the room, its key and its badges are gone for good; notes it wrote are not touched."""
         with self._edit() as data:
             self._owner(data, cred)
-            if data["rooms"].pop(room_id, None) is None:
+            if room_id not in data["rooms"]:
                 raise KeyError("no such room")
+            data["rooms"].pop(room_id)
             data["badges"] = {h: b for h, b in data["badges"].items() if b["room"] != room_id}
             return {"cancelled": room_id, "rooms_left": len(data["rooms"])}
 
@@ -679,9 +835,13 @@ class Registry:
             data["codes"] = [{"hash": _hash(code), "app": app.strip(), "expires": expires, "agents": ids}]
         return {"code": code, "command": f"connect {app.strip()} --join {code}", "expires_at": _iso(expires)}
 
-    def redeem_join_code(self, code, computer_id, computer_name="", kind="local", name=None, agents=(), app=None):
-        """One new room for the code's app, private access off. A code never touches an existing room: if this app
-        on this computer is already connected, the join is refused (its key, badges and grant stay as they are).
+    def redeem_join_code(self, code, computer_name="", name=None, agents=(), app=None, setup=None,
+                         default_setup=True, setup_name=None, computer_key=None):
+        """One new room for the code's app, private access off. The engine sets the room's kind (from the code's app)
+        and its computer id, never the caller: a joining computer gets a new engine-issued id, or, when it shows a
+        valid room key it already holds (`computer_key`), that room's computer id. A code never touches an existing
+        room: if this app setup on that computer is already connected, the join is refused (its key, badges and
+        grant stay as they are).
         The room gets badges for exactly the agents the owner put in the code; every other name in `agents` becomes
         a NEW agent with its own id (a name never reaches an existing agent without the owner).
         `app`, when given, must be the code's app; a mismatch is refused and the code stays usable."""
@@ -694,11 +854,25 @@ class Registry:
             if app is not None and app != entry["app"]:
                 raise JoinRefused(f"this code is for {APP_NAMES.get(entry['app'], entry['app'])}, "
                                   f"not {APP_NAMES.get(app, app)}")
-            if self._find(data, entry["app"], computer_id) is not None:
+            kind = "local" if entry["app"] in APP_NAMES else "remote"
+            known = None
+            held = [computer_key] if isinstance(computer_key, str) else \
+                list(computer_key)[:50] if isinstance(computer_key, (list, tuple)) else []
+            for k in held:       # the first key still valid: a cancelled one is passed over
+                if not isinstance(k, str) or not k:
+                    continue
+                h = _hash(k)
+                known = next((r for r in data["rooms"].values()
+                              if secrets.compare_digest(r.get("key_hash", ""), h)), None)
+                if known is not None:
+                    break
+            computer_id = known["computer_id"] if known else "computer_" + secrets.token_hex(8)
+            if known and self._find(data, entry["app"], computer_id, _setup_id(setup), default_setup) is not None:
                 raise JoinRefused("this app on this computer is already connected; use the key it already has")
             data["codes"].remove(entry)
             return self._register(data, entry["app"], computer_id, computer_name, kind, name, agents, owner=False,
-                                  bound=entry.get("agents") or ())
+                                  bound=entry.get("agents") or (), setup=setup, default_setup=default_setup,
+                                  setup_name=setup_name)
 
     # ---- the read rule's state (access.py reads it once per request): shelf switches, May-read grants, claims
     def owner_caller(self, cred):
@@ -1023,6 +1197,30 @@ class Registry:
             data["legacy_names"], data["legacy_read"] = [], True
 
 
+_SETUP_RE = re.compile(r"setup_[0-9a-f]{16}")
+
+
+def _setup_id(setup):
+    """A setup id as connect makes it ("setup_" and 16 hex digits of a hash), or None. Anything else is refused."""
+    if setup is None or setup == "":
+        return None
+    if not isinstance(setup, str) or not _SETUP_RE.fullmatch(setup):
+        raise ValueError("invalid setup id")
+    return setup
+
+
+def _check_setup_free(data, room, setup):
+    """A room from before setups may take a setup only when no other room of its app and computer has it."""
+    if any(r is not room and r["app"] == room["app"] and r["computer_id"] == room["computer_id"]
+           and r.get("setup") == setup for r in data["rooms"].values()):
+        raise ValueError("another room already has this setup")
+
+
+def _joined(room):
+    """A room a join code made (its computer id was made by the engine at the join)."""
+    return bool(room.get("joined")) or str(room.get("computer_id", "")).startswith("computer_")
+
+
 def _parse(iso):
     try:
         return datetime.datetime.fromisoformat(iso).timestamp()
@@ -1076,7 +1274,7 @@ def _managed(fn):
             return h._send(403, {"error": "not a local request"})
         reg = default()
         cred = _bearer(h)
-        body = _body(h) if not qs else {}
+        body = _body(h) if not qs else {k: v[0] for k, v in (qs[0] or {}).items() if v}
         if body is None:
             return h._send(400, {"error": "bad request"})
         try:
@@ -1088,6 +1286,14 @@ def _managed(fn):
         except (KeyError, ValueError) as e:
             return h._send(400, {"error": str(e).strip("'")[:200]})
     return route
+
+
+def _count(value, default):
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        return default
+    return n if n >= 0 else default
 
 
 def _legacy(reg, cred, body):
@@ -1135,6 +1341,8 @@ ROUTES = {
     ("GET", "/antechamber/rooms/grants"): lambda reg, cred, body: {"grants": reg.list_grants(cred)},
     ("POST", "/antechamber/rooms/grants"): _set_grant,
     ("GET", "/antechamber/rooms/claims/refused"): lambda reg, cred, body: {"refused": reg.list_claim_refusals(cred)},
+    ("GET", "/antechamber/rooms/calls"): lambda reg, cred, body: reg.page_calls(
+        cred, body.get("room") or None, _count(body.get("limit"), 200), _count(body.get("offset"), 0)),
 }
 
 
@@ -1169,7 +1377,7 @@ def _claim(h):
 
 def _join(h):
     """POST /antechamber/rooms/join: a join code (not the owner credential) registers one new room. Local requests
-    only, like every route but /mcp."""
+    only, like every route but /mcp. The body's kind and computer_id are never read: the engine sets them."""
     if getattr(h, "remote_identity", None):
         return h._send(403, {"error": "not a local request"})
     body = _body(h)
@@ -1180,10 +1388,15 @@ def _join(h):
             isinstance(a, str) or (isinstance(a, dict) and len(a) == 1
                                    and isinstance(a.get("new", a.get("default")), str)) for a in agents):
         return h._send(400, {"error": "agents must be a list of names, {\"new\": name} or {\"default\": name}"})
+    setup = body.get("setup")
+    if setup is not None and not isinstance(setup, str):
+        return h._send(400, {"error": "invalid setup id"})
     try:
-        got = default().redeem_join_code(body.get("code"), str(body.get("computer_id") or ""),
-                                         str(body.get("computer_name") or ""), str(body.get("kind") or "local"),
-                                         body.get("name") or None, agents, app=body.get("app") or None)
+        got = default().redeem_join_code(body.get("code"), str(body.get("computer_name") or ""),
+                                         body.get("name") or None, agents, app=body.get("app") or None,
+                                         setup=setup or None, default_setup=body.get("default_setup") is not False,
+                                         setup_name=str(body.get("setup_name") or "") or None,
+                                         computer_key=body.get("computer_key") or None)
     except NotOwner:
         return h._send(403, {"error": "this engine has no owner yet"})
     except ShuttingDown:
@@ -1195,9 +1408,28 @@ def _join(h):
     return h._send(200, got)
 
 
+def _own_setup(h):
+    """POST /antechamber/rooms/setup {"setup": id, "default_setup": bool}: a room key binds its own room from
+    before setups to its setup (a joined computer's upgrade). 401 for a bad key. Local requests only."""
+    if getattr(h, "remote_identity", None):
+        return h._send(403, {"error": "not a local request"})
+    body = _body(h)
+    if body is None or not isinstance(body.get("setup"), str):
+        return h._send(400, {"error": "bad request"})
+    try:
+        got = default().adopt_own_setup(_bearer(h), body["setup"], body.get("default_setup") is not False)
+    except ShuttingDown:
+        return h._send(503, {"error": SHUTTING_DOWN})
+    except (KeyError, ValueError) as e:
+        return h._send(400, {"error": str(e).strip("'")[:200]})
+    if got is None:
+        return h._send(401, {"error": "unauthorized"})
+    return h._send(200, {"room": got})
+
+
 def _me(h, *qs):
-    """GET /antechamber/rooms/me: 200 with the room's id when the room key is valid, else 401. Lets an app tell a
-    cancelled key from an engine that is down."""
+    """GET /antechamber/rooms/me: 200 with the room's id, app and private switch when the room key is valid, else
+    401. Lets an app tell a cancelled key from an engine that is down, and say whether the room sees private facts."""
     if getattr(h, "remote_identity", None):
         return h._send(403, {"error": "not a local request"})
     try:
@@ -1206,7 +1438,7 @@ def _me(h, *qs):
         caller = None
     if caller is None:
         return h._send(401, {"error": "unauthorized"})
-    return h._send(200, {"room": caller.room_id, "app": caller.app})
+    return h._send(200, {"room": caller.room_id, "app": caller.app, "private": caller.private})
 
 
 def _last_room_left():
@@ -1243,4 +1475,5 @@ def register(service):
     service.add_post("/antechamber/rooms/join", _join)
     service.add_get("/antechamber/rooms/me", _me)
     service.add_post("/antechamber/rooms/leave", _leave)
+    service.add_post("/antechamber/rooms/setup", _own_setup)
     service.add_post("/antechamber/rooms/claim", _claim)
