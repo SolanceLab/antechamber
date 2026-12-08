@@ -236,7 +236,11 @@ class H(BaseHTTPRequestHandler):
             self._send(400, {"error": "malformed Host header"})
             return False
         if not local_request(self):
-            self._send(403, {"error": "not a local request"})
+            import rooms_ui
+            if rooms_ui.is_page_path(urllib.parse.urlparse(getattr(self, "path", "") or "").path):
+                self._send(404, {"error": "not found"})
+            else:
+                self._send(403, {"error": "not a local request"})
             return False
         return True
     def do_POST(self):
@@ -260,6 +264,14 @@ class H(BaseHTTPRequestHandler):
         b=json.dumps(obj).encode(); self.send_response(code)
         self.send_header("Content-Type","application/json"); self.send_header("Content-Length",str(len(b)))
         self.end_headers(); self.wfile.write(b)
+    def _send_bytes(self, code, body, content_type, headers=None):
+        self.send_response(code)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        for k, v in (headers or ()):
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(body)
 
 
 def load_extensions(specs=None):

@@ -464,13 +464,26 @@ class Registry:
                          "legacy_names": [], "legacy_read": False})
         return cred
 
-    def is_owner(self, cred):
+    def owner_hash(self):
         data = self._read()
-        return bool(data and isinstance(cred, str) and cred
-                    and secrets.compare_digest(_hash(cred), data.get("owner_hash") or ""))
+        return (data.get("owner_hash") or "") if data else ""
+
+    def _owner_ok(self, data, cred):
+        want = (data or {}).get("owner_hash") or ""
+        if not want:
+            return False
+        if isinstance(cred, str):
+            return bool(cred) and secrets.compare_digest(_hash(cred), want)
+        import rooms_ui
+        if isinstance(cred, rooms_ui.PageSession):
+            return bool(cred.owner_hash) and secrets.compare_digest(cred.owner_hash, want)
+        return False
+
+    def is_owner(self, cred):
+        return self._owner_ok(self._read(), cred)
 
     def _owner(self, data, cred):
-        if not (isinstance(cred, str) and cred and secrets.compare_digest(_hash(cred), data.get("owner_hash") or "")):
+        if not self._owner_ok(data, cred):
             raise NotOwner("owner credential required")
 
     # ---- rooms
@@ -855,6 +868,16 @@ class Registry:
         return sorted(({"id": i, "name": data["agents"][i]["name"], "origin": _origin(data["agents"][i])}
                        for i in ids if i in data["agents"]),
                       key=lambda a: (a["name"].lower(), a["id"]))
+
+    def engine_info(self, cred):
+        """Engine location, host computer name, tunnel flag and supported apps, for the Rooms page."""
+        data = self._load()
+        if not data:
+            raise NotOwner("no owner credential yet")
+        self._owner(data, cred)
+        return {"location": "local", "computer_name": data.get("computer_name") or "",
+                "tunnel": bool(C.get("remote", "host", "") or C.get("service", "public_url", "")),
+                "apps": [{"slug": k, "name": v} for k, v in APP_NAMES.items()]}
 
     def list_rooms(self, cred):
         """listRooms(): this computer first, then other computers, then remote rooms; most recently seen first. Each
@@ -1526,6 +1549,9 @@ def _managed(fn):
             return h._send(403, {"error": "not a local request"})
         reg = default()
         cred = _bearer(h)
+        if not cred:
+            import rooms_ui
+            cred = rooms_ui.session_owner(h, reg)
         body = _body(h) if not qs else {k: v[0] for k, v in (qs[0] or {}).items() if v}
         if body is None:
             return h._send(400, {"error": "bad request"})
@@ -1576,7 +1602,8 @@ def _set_grant(reg, cred, body):
 
 
 ROUTES = {
-    ("GET", "/antechamber/rooms"): lambda reg, cred, body: {"rooms": reg.list_rooms(cred)},
+    ("GET", "/antechamber/rooms"): lambda reg, cred, body: {"rooms": reg.list_rooms(cred),
+                                                            "engine": reg.engine_info(cred)},
     ("POST", "/antechamber/rooms/private"): lambda reg, cred, body: reg.set_room_private(cred, body.get("id"), body.get("on") is True),
     ("POST", "/antechamber/rooms/cancel"): lambda reg, cred, body: reg.cancel_room_key(cred, body.get("id")),
     ("POST", "/antechamber/rooms/code"): lambda reg, cred, body: reg.make_join_code(cred, body.get("app"),
@@ -1739,3 +1766,5 @@ def register(service):
     service.add_post("/antechamber/rooms/leave", _leave)
     service.add_post("/antechamber/rooms/setup", _own_setup)
     service.add_post("/antechamber/rooms/claim", _claim)
+    import rooms_ui
+    rooms_ui.register(service)

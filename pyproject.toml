@@ -22,7 +22,10 @@ packages = ["antechamber_launch", "antechamber_launch._engine", "antechamber_lau
 [tool.setuptools.package-dir]
 "antechamber_launch._engine" = "engine"
 
+[tool.setuptools.package-data]
+"antechamber_launch._engine" = ["rooms_page/*.html", "rooms_page/*.css", "rooms_page/*.js"]
+
 [tool.uv]
 # uv rebuilds a local checkout when one of these changes (https://docs.astral.sh/uv/concepts/cache/#dynamic-metadata).
 # A deleted file may not count as a change, so the pre-release plugin runs uvx with --no-cache instead.
-cache-keys = [{ file = "pyproject.toml" }, { file = "setup.py" }, { file = "**/*.py" }]
+cache-keys = [{ file = "pyproject.toml" }, { file = "setup.py" }, { file = "**/*.py" }, { file = "engine/rooms_page/*" }]

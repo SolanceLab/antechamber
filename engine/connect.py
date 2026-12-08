@@ -7,6 +7,7 @@
     antechamber uninstall [--delete-notes [--yes]]
     antechamber engine code [app]
     antechamber room private <room> on|off
+    antechamber rooms
 
 A setup is one app config folder: CLAUDE_CONFIG_DIR for Claude Code, CODEX_HOME for Codex, or the app's default
 folder when the variable is unset. connect reads it from the environment; each setup is its own room with its own key,
@@ -54,6 +55,7 @@ import types
 import urllib.error
 import urllib.request
 import uuid
+import webbrowser
 
 import rooms
 
@@ -640,7 +642,8 @@ def _channel_app(name):
 
 class Setup:
     def __init__(self, home, run=None, http=None, keychain=None, system=None, ask=None, say=print,
-                 sleep=time.sleep, uid=None, interactive=None, health_timeout=60.0, key_file=None, environ=None):
+                 sleep=time.sleep, uid=None, interactive=None, health_timeout=60.0, key_file=None, environ=None,
+                 open_url=None):
         self.paths = Paths(home)
         self.environ = os.environ if environ is None else environ
         self.system = system or sys.platform
@@ -648,6 +651,7 @@ class Setup:
         self.say = say
         self.ask = ask or input
         self.sleep = sleep
+        self.open_url = open_url or webbrowser.open
         self.interactive = sys.stdin.isatty() if interactive is None else interactive
         self.health_timeout = health_timeout
         run = run or _real_run
@@ -1456,6 +1460,29 @@ class Setup:
                                                        else "can't see your private facts now."))
         return 0
 
+    def open_rooms(self):
+        """Ask the local engine for a 5-minute single-use sign-in token and open the Rooms page in a browser.
+        The token goes in the URL fragment only and is never printed."""
+        owner = self.keys.get("owner")
+        if not owner or not os.path.exists(self.paths.rooms):
+            raise Stop("This computer doesn't hold the engine's owner credential. Run this on the computer where "
+                       "the engine was first set up.", 4)
+        url = self.local_url(self._state())
+        status, body = self.http.post(url + "/antechamber/rooms/page/token", {},
+                                      headers={"Authorization": f"Bearer {owner}"})
+        if status == 403:
+            raise Stop("The engine refused this computer's owner credential.", 4)
+        token = body.get("token") if status == 200 and isinstance(body, dict) else None
+        if not isinstance(token, str) or not token:
+            raise Stop("The engine on this computer didn't answer. Check it is running (antechamber connect sets it "
+                       "up), then try again.", 5)
+        page_url = f"{url}/antechamber/rooms/page"
+        opened = self.open_url(f"{page_url}#t={token}")
+        if opened is False:
+            raise Stop("Couldn't open a browser automatically. Run antechamber rooms in a desktop session.", 1)
+        self.say(f"Opened the Rooms page ({page_url}).")
+        return 0
+
     def _public_url(self):
         """The engine's https address for other computers ([service] public_url). Codes and keys never cross the
         network in plain text, so without one there is no code."""
@@ -1651,6 +1678,8 @@ def parser():
     rp.add_argument("room", help="the room's id or its exact name")
     rp.add_argument("switch", choices=("on", "off"))
     rp.add_argument("--key-file", metavar="PATH", help="the key file, when keys are kept in a file")
+    rmp = sub.add_parser("rooms", help="open the Rooms page in your browser")
+    rmp.add_argument("--key-file", metavar="PATH", help="the key file, when keys are kept in a file")
     e = sub.add_parser("engine", help="engine tasks")
     esub = e.add_subparsers(dest="ecmd", required=True)
     code = esub.add_parser("code", help="print a one-time join code for another computer")
@@ -1677,6 +1706,8 @@ def main(argv=None, **deps):
             return s.owner_read(args.query, store=args.store, item_id=args.open_id)
         if args.cmd == "room":
             return s.room_private(args.room, args.switch == "on")
+        if args.cmd == "rooms":
+            return s.open_rooms()
         return s.engine_code(args.app, agents=args.agents)
     except Stop as e:
         (deps.get("say") or print)(str(e))

@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="antechamber-csrf" content="">
+  <title>Rooms — Antechamber</title>
+  <link rel="stylesheet" href="/antechamber/rooms/page/rooms.css">
+</head>
+<body>
+  <div class="shell">
+    <header class="page-head">
+      <h1 class="page-title">Rooms</h1>
+      <div role="tablist" aria-label="Rooms views" class="tablist" id="view-tabs">
+        <button type="button" role="tab" id="tab-apps" class="tab" aria-selected="true" aria-controls="panel-apps" tabindex="0" data-tab="apps">Apps</button>
+        <button type="button" role="tab" id="tab-agents" class="tab" aria-selected="false" aria-controls="panel-agents" tabindex="-1" data-tab="agents">Agents</button>
+        <button type="button" role="tab" id="tab-shelves" class="tab" aria-selected="false" aria-controls="panel-shelves" tabindex="-1" data-tab="shelves">Shelves</button>
+      </div>
+    </header>
+    <p id="live-status" role="status" aria-live="polite" class="meta status-line" hidden></p>
+    <main id="main" class="main">
+      <div id="state-panel" class="view-stack" hidden></div>
+      <div id="panel-apps" role="tabpanel" aria-labelledby="tab-apps" class="view-stack"></div>
+      <div id="panel-agents" role="tabpanel" aria-labelledby="tab-agents" class="view-stack" hidden></div>
+      <div id="panel-shelves" role="tabpanel" aria-labelledby="tab-shelves" class="view-stack" hidden></div>
+    </main>
+  </div>
+  <script src="/antechamber/rooms/page/rooms.js" defer></script>
+</body>
+</html>
