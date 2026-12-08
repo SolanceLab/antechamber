@@ -218,25 +218,50 @@ def handle(msg, remote=False, channel=None, room=None):
     return _error(rid, -32601, f"method not found: {method}")
 
 
-def room_for_bearer(header, badge=None):
+def room_for_bearer(header, badge=None, lenient=False):
     """The rooms.Caller for a room key in `header` (Bearer ..., scheme case-insensitive), or None.
-    A badge from another room refuses."""
+    A badge from another room refuses (with `lenient`, it gives the room's Caller with no agent instead)."""
     token = rooms.bearer_token(header)
     if not token:
         return None
     try:
-        return rooms.default().identify(token, badge or None)
+        return rooms.default().identify(token, badge or None, lenient=lenient)
     except (OSError, ValueError):     # an unreadable registry admits no room (fail closed)
         return None
 
 
-def room_auth(header, badge=None):
+def badge_header(headers):
+    """The X-Antechamber-Badge value. A header field sent more than once gives every value, joined by commas, so a
+    request carrying several badges is never read as its first one (the strict paths refuse it; auto-recall reads
+    it as ambiguous: shared shelves only)."""
+    get_all = getattr(headers, "get_all", None)
+    values = get_all("X-Antechamber-Badge") if callable(get_all) else None
+    if values:
+        return ", ".join(str(v) for v in values)
+    return (headers or {}).get("X-Antechamber-Badge")
+
+
+def owner_reader(header, remote=False):
+    """(reader, refused) for the owner credential in `header`: the owner's reader (every item, siloed and private
+    included) on a local request. Not an owner credential: (None, False). A local request whose owner-shaped
+    credential is wrong: (None, True). A remote request never reads as the owner."""
+    token = rooms.bearer_token(header or "")
+    if remote or not token.startswith(rooms.OWNER_PREFIX):
+        return None, False
+    try:
+        return rooms.default().owner_caller(token), False
+    except (OSError, ValueError, rooms.NotOwner):
+        return None, True
+
+
+def room_auth(header, badge=None, lenient=False):
     """(room, refused) for one request. `refused` is True when the request tried to authenticate as a room and failed:
     a room key that is unknown or cancelled, or a badge that does not belong to the key's room. Such a request is
     refused at every door before dispatch; it never falls back to the legacy paths. Requests that carry no room
-    credential (the shared key, a channel key, no key) are left to the legacy rules."""
+    credential (the shared key, a channel key, no key) are left to the legacy rules. `lenient` (auto-recall): a
+    valid room key with a bad badge is that room with no agent (shared shelves only), never a refusal."""
     header = header or ""
-    room = room_for_bearer(header, badge)
+    room = room_for_bearer(header, badge, lenient)
     if room is not None:
         return room, False
     return None, bool(badge) or rooms.bearer_token(header).startswith(rooms.ROOM_KEY_PREFIX)
@@ -253,7 +278,9 @@ def _rooms_exist():
 def route_mcp(h):
     remote = bool(getattr(h, "remote_identity", None))
     header = h.headers.get("Authorization") or ""
-    room, refused = room_auth(header, h.headers.get("X-Antechamber-Badge"))
+    room, refused = owner_reader(header, remote)        # the owner's own read path (dashboard, command line)
+    if room is None and not refused:
+        room, refused = room_auth(header, badge_header(h.headers))
     if refused:      # a failed room key or badge, local or through the remote door: never the legacy paths
         return _reply(h, 401, {"error": "unauthorized"})
     keys = [] if room else channel_keys()

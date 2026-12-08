@@ -373,10 +373,14 @@ class Index:
                 total_sql = "SELECT COUNT(*) FROM passages"
                 frequency_sql = "SELECT COUNT(*) FROM terms WHERE term=?"
             else:
-                db.create_function("passage_visible", 2, visible)
-                total_sql = "SELECT COUNT(*) FROM passages WHERE passage_visible(id, metadata)"
+                # A callback marked `with_text` also gets each passage's text, title and section (the fields its
+                # terms came from), to judge them against its file now.
+                text = bool(getattr(visible, "with_text", False))
+                db.create_function("passage_visible", 5 if text else 2, visible)
+                extra = ", passages.text, passages.title, passages.section" if text else ""
+                total_sql = f"SELECT COUNT(*) FROM passages WHERE passage_visible(passages.id, passages.metadata{extra})"
                 frequency_sql = ("SELECT COUNT(*) FROM terms JOIN passages ON passages.id = terms.pid "
-                                 "WHERE term=? AND passage_visible(passages.id, passages.metadata)")
+                                 f"WHERE term=? AND passage_visible(passages.id, passages.metadata{extra})")
             total = db.execute(total_sql).fetchone()[0]
             frequencies = {term: db.execute(frequency_sql, (term,)).fetchone()[0] for term in terms}
         return total, frequencies

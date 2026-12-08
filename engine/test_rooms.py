@@ -753,7 +753,9 @@ class EnginePaths(unittest.TestCase):
         self.assertEqual(self.call(self.barred["key"], "recall", query="astrolabes")[0], 401)
         self.assertEqual(self.call(self.barred["key"], "recall", access="verified", query="astrolabes")[0], 401)
         self.assertEqual(self.route_recall(self.barred["key"])[0], 401)
-        self.assertEqual(self.route_recall(self.allowed["key"], badge=badge(self.barred, "helper"))[0], 401)
+        # auto-recall (plan R4): a valid room key with a cancelled room's badge reads shared shelves, with no error
+        code, out = self.route_recall(self.allowed["key"], badge=badge(self.barred, "helper"))
+        self.assertEqual((code, "error" in out), (200, False))
         self.assertIn("I keep a sunstone", self.text(self.allowed["key"], "recall", query="sunstone"))
         self.assertEqual([r["id"] for r in self.reg.list_rooms(self.owner)], [self.allowed["room"]["id"]])
         self.assertIn("I keep a sunstone", json.dumps(self.route_recall(self.allowed["key"], q="sunstone")[1]))

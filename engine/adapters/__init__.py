@@ -100,7 +100,37 @@ def load(cfg, embedder=None):
     if a.get("pgvector"):
         from . import pgvector
         out += pgvector.from_config(cfg, embedder)
+    link_derived(out)
     return out
+
+
+def _export_overlap(a, b):
+    """True when two configured export paths can share a source file: the same file or folder, one inside the
+    other (a folder and a file in it), or any export file the two read in common (links resolved)."""
+    import os
+    from .memories import export_files
+    ra, rb = os.path.realpath(a), os.path.realpath(b)
+    try:
+        if ra == rb or os.path.commonpath([ra, rb]) in (ra, rb):
+            return True
+    except ValueError:
+        pass
+    return bool({os.path.realpath(p) for p in export_files(a)} & {os.path.realpath(p) for p in export_files(b)})
+
+
+def link_derived(shelves):
+    """Chat notes made from a chat export are derived from every chats shelf whose export can hold one of the same
+    source files (a folder and a file in it count), beside any shelves they name in redundant_with: the read rule
+    holds them to each such shelf's switch. Chat notes with no export recorded cannot show where they came from, so
+    they are held to every chats shelf; a note whose quoted lines a siloed source cannot resolve is withheld."""
+    sources = [s for s in shelves if getattr(s, "export_path", None) and not hasattr(s, "derived_from")]
+    for s in shelves:
+        if not hasattr(s, "derived_from"):
+            continue
+        mine = getattr(s, "export_path", None)
+        for src in sources:
+            if src.name not in s.derived_from and (not mine or _export_overlap(mine, src.export_path)):
+                s.derived_from.append(src.name)
 
 
 def register_kinds(shelves, register_kind):

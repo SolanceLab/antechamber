@@ -218,13 +218,22 @@ class _NoUnsafeRedirect(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
+def _loopback(url):
+    import urllib.parse
+    return urllib.parse.urlsplit(url).hostname in ("127.0.0.1", "localhost", "::1")
+
+
 class Http:
     def __init__(self):
         self._open = urllib.request.build_opener(_NoUnsafeRedirect()).open
+        # This computer's engine (and Ollama) is reached directly: proxy settings never apply, so a key or a
+        # question sent over plain http to 127.0.0.1 can't go to a proxy that lacks a loopback exception.
+        self._direct = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoUnsafeRedirect()).open
 
     def _call(self, req, timeout):
+        opener = self._direct if _loopback(req.full_url) else self._open
         try:
-            with self._open(req, timeout=timeout) as r:
+            with opener(req, timeout=timeout) as r:
                 return r.status, json.loads(r.read() or b"null")
         except urllib.error.HTTPError as e:
             try:
@@ -897,6 +906,37 @@ class Setup:
         return 0
 
     # ---- engine code
+    def owner_read(self, query=None, store=None, item_id=None):
+        """As the owner: search (or open one item of) the engine on this computer, siloed and private items
+        included, through its local /mcp with the owner credential. Prints the answer; returns 0."""
+        if item_id and not store:
+            raise Stop("Name the store with --store to open an item.", 2)
+        if not item_id and not (query or "").strip():
+            raise Stop("Give a question to search for, or --open ID with --store.", 2)
+        owner = self.keys.get("owner")
+        if not owner:
+            raise Stop("This computer doesn't hold the engine's owner credential. Run this on the computer where "
+                       "the engine was first set up.", 4)
+        if item_id:
+            tool, arguments = "open_item", {"store": store, "id": item_id}
+        elif store:
+            tool, arguments = "search_store", {"store": store, "query": query}
+        else:
+            tool, arguments = "recall", {"query": query}
+        status, body = self.http.post(self.local_url(self._state()) + "/mcp",
+                                      {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                       "params": {"name": tool, "arguments": arguments}},
+                                      headers={"Authorization": f"Bearer {owner}"})
+        try:
+            text = body["result"]["content"][0]["text"] if status == 200 else None
+        except (KeyError, IndexError, TypeError):
+            text = None
+        if text is None:
+            raise Stop("The engine on this computer didn't answer. Check it is running (antechamber connect sets it "
+                       "up), then try again.", 5)
+        self.say(text)
+        return 0
+
     def engine_code(self, app="claude-code", agents=()):
         """A join code for `app` on another computer. `agents` are existing agents (ids or names) the owner gives the
         joining room; any other agent that room names becomes a new agent."""
@@ -1090,6 +1130,11 @@ def parser():
     u = sub.add_parser("uninstall", help="remove the engine's service, keys and settings (notes are kept)")
     u.add_argument("--delete-notes", action="store_true", help="also delete your notes")
     u.add_argument("--yes", action="store_true", help="confirm --delete-notes without being asked")
+    r = sub.add_parser("read", help="as the owner: search your engine, siloed and private items included")
+    r.add_argument("query", nargs="?", help="what to look for")
+    r.add_argument("--store", help="search only this store (or, with --open, the item's store)")
+    r.add_argument("--open", dest="open_id", metavar="ID", help="open one item in full")
+    r.add_argument("--key-file", metavar="PATH", help="the key file, when keys are kept in a file")
     e = sub.add_parser("engine", help="engine tasks")
     esub = e.add_subparsers(dest="ecmd", required=True)
     code = esub.add_parser("code", help="print a one-time join code for another computer")
@@ -1112,6 +1157,8 @@ def main(argv=None, **deps):
             return s.disconnect(args.app, plugin=args.plugin)
         if args.cmd == "uninstall":
             return s.uninstall(delete_notes=args.delete_notes, yes=args.yes)
+        if args.cmd == "read":
+            return s.owner_read(args.query, store=args.store, item_id=args.open_id)
         return s.engine_code(args.app, agents=args.agents)
     except Stop as e:
         (deps.get("say") or print)(str(e))

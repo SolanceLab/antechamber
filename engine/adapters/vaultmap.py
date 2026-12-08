@@ -25,6 +25,7 @@ same folder with the same vault-map.
 import hashlib
 import logging
 import os
+import re
 import threading
 import types
 
@@ -87,6 +88,48 @@ def to_items(results, iid, name):
     return out
 
 
+_HEADING = re.compile(r"^#{1,6}[ \t]+(.+?)[ \t#]*$")
+
+
+def sections_of(text):
+    """(heading or None, whole section text) for each part of a note, front matter aside; split at every heading."""
+    from .notes import front_matter
+    _, body = front_matter(text)
+    out, head, lines = [], None, []
+    for line in body.splitlines():
+        m = _HEADING.match(line)
+        if m:
+            out.append((head, "\n".join(lines)))
+            head, lines = m.group(1).strip(), []
+        else:
+            lines.append(line)
+    out.append((head, "\n".join(lines)))
+    return [(h, t.strip()) for h, t in out if t.strip()]
+
+
+def section_candidates(folder, open_rel, words):
+    """Items (id 'path#section', full section text, metadata.path) for every section holding any of `words`."""
+    want = set(words or ())
+    if not want:
+        return []
+    out = []
+    for dp, dirs, files in os.walk(folder):
+        dirs[:] = sorted(d for d in dirs if not d.startswith("."))
+        for f in sorted(files):
+            if f.startswith(".") or not f.endswith(".md"):
+                continue
+            rel = os.path.relpath(os.path.join(dp, f), folder).replace(os.sep, "/")
+            try:
+                text = open_rel(rel)
+            except ValueError:
+                continue
+            for head, body in sections_of(text):
+                if want & ix.words(body):
+                    out.append({"id": f"{rel}#{head or ''}", "text": body, "title": None, "section": head,
+                                "metadata": {"path": rel}})
+    return out
+
+
 def from_config(cfg, embedder=None):
     insts = ((cfg or {}).get("adapters") or {}).get("vaultmap") or []
     if not insts:
@@ -134,6 +177,14 @@ def from_config(cfg, embedder=None):
         from .notes import make_open_note
         shelf.open = make_open_note(
             folder, "**/*.md", 2_000_000, split=split_vault_id)   # read only by the MCP open_item tool
+        shelf.root, shelf.item_paths = folder, split_vault_id   # the read rule finds journals (pen/) by path
+        shelf.open_path = shelf.open.exact   # the read rule checks a hit against the exact file it came from
+
+        def candidates(words, folder=folder, open_rel=shelf.open_path):
+            """Every section of every note that holds any of `words`, whole (no ranking, score floor, snippet or
+            pool cap): the sealed marker's match set. Read from the files themselves, the same way an open reads."""
+            return section_candidates(folder, open_rel, words)
+        shelf.candidates = candidates
         if idx is not None:
             shelf.index = idx
         shelves.append(shelf)

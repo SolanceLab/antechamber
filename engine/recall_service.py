@@ -54,10 +54,15 @@ def route_recall(h, qs):
     headers = getattr(h, "headers", None) or {}
     auth = headers.get("Authorization")
     room, refused = None, False
-    badge = headers.get("X-Antechamber-Badge")
-    if auth or badge:
+    from mcp_http import badge_header, owner_reader
+    badge = badge_header(headers)      # every repeated badge field, so several badges always read as ambiguous
+    if auth:
+        room, refused = owner_reader(auth, bool(getattr(h, "remote_identity", None)))   # the owner reads everything
+    if room is None and not refused and (auth or badge):
         from mcp_http import room_auth
-        room, refused = room_auth(auth, badge)
+        # Auto-recall (the plugin's hook): a valid room key with a missing, unknown, revoked, other-room or
+        # ambiguous badge reads shared shelves only, answered like any recall, so nothing hints at what was withheld.
+        room, refused = room_auth(auth, badge, lenient=True)
     if refused:      # a failed room key or badge never falls back to the legacy (shared) recall, nor to a hook's answer
         return h._send(401, {"error": "unauthorized"})
     if room is None and C.get("service", "require_room_key", False) is True:

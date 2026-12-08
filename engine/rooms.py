@@ -37,6 +37,7 @@ _SEAL_WARNED = set()
 SEEN_EVERY = 60            # seconds: last_seen is written at most this often per room
 _CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"   # no 0/O, 1/I/L
 CODE_MINUTES = 15
+OWNER_PREFIX = "ak_owner_"
 PROBES_PER_HOUR = 10
 log = logging.getLogger("antechamber.rooms")
 
@@ -95,6 +96,32 @@ class Caller:
 
     def __repr__(self):
         return f"Caller({self.room_id!r}, agent={self.agent_id!r} {self.agent!r})"
+
+
+class OwnerCaller:
+    """The owner credential reading (dashboard or command line): every item, private ones included; never a
+    sealed marker. Only Registry.owner_caller(cred) makes one."""
+    is_owner = True
+    private = True
+    room_id = app = agent = agent_id = None
+    name = "owner"
+
+    def __init__(self, registry):
+        self._registry = registry
+
+    def spend_sealed_probe(self):
+        return False
+
+    def sealed_coin(self, words):
+        return None
+
+
+class ClaimRefused(PermissionError):
+    """Another agent already claimed this session in this room (and setup). The refusal is recorded."""
+
+
+SESSION_MAX = 200
+REFUSALS_KEPT = 200
 
 
 def writer(caller, requested=None):
@@ -339,7 +366,7 @@ class Registry:
     # ---- the owner credential (the enrolment credential)
     def create_owner(self, computer_id=None, computer_name=""):
         """Make the registry and its owner credential. Returns the credential once; only its hash is kept."""
-        cred = "ak_owner_" + secrets.token_urlsafe(32)
+        cred = OWNER_PREFIX + secrets.token_urlsafe(32)
         with _LOCK:
             if self._read() is not None:
                 raise FileExistsError("this engine already has an owner credential")
@@ -523,8 +550,10 @@ class Registry:
             agent["origin"] = OWNER
             return {"id": agent["id"], "name": agent["name"], "origin": OWNER}
 
-    def identify(self, room_key, badge=None):
-        """The Caller for a room key (and its badge), or None. A badge from another room refuses the call."""
+    def identify(self, room_key, badge=None, lenient=False):
+        """The Caller for a room key (and its badge), or None. A badge from another room refuses the call.
+        `lenient` (auto-recall): a missing, unknown, revoked, other-room or ambiguous badge (several in one header)
+        gives the room's Caller with no agent (shared shelves only) instead of refusing."""
         if not isinstance(room_key, str) or not room_key:
             return None
         data = self._load()
@@ -536,10 +565,13 @@ class Registry:
             return None
         agent = agent_id = None
         if badge:
-            b = data["badges"].get(_hash(badge))
+            b = None if (lenient and len(str(badge).replace(",", " ").split()) != 1) \
+                else data["badges"].get(_hash(str(badge).strip() if lenient else badge))
             if b is None or b["room"] != room["id"] or b["agent"] not in data["agents"]:
-                return None
-            agent_id, agent = b["agent"], data["agents"][b["agent"]]["name"]
+                if not lenient:
+                    return None
+            else:
+                agent_id, agent = b["agent"], data["agents"][b["agent"]]["name"]
         now = self.clock()
         if room["last_seen"] is None or now - _parse(room["last_seen"]) >= SEEN_EVERY:
             self._seen(room["id"], now)
@@ -668,6 +700,312 @@ class Registry:
             return self._register(data, entry["app"], computer_id, computer_name, kind, name, agents, owner=False,
                                   bound=entry.get("agents") or ())
 
+    # ---- the read rule's state (access.py reads it once per request): shelf switches, May-read grants, claims
+    def owner_caller(self, cred):
+        """The owner credential as a reader (access.can_read lets it read everything). NotOwner otherwise."""
+        data = self._read()
+        if not data:
+            raise NotOwner("no owner credential yet")
+        self._owner(data, cred)
+        return OwnerCaller(self)
+
+    def list_shelves(self, cred, shelves):
+        """Every configured shelf with its switch: [{name, siloed, journal}]. `shelves` are the shelf objects (or
+        names). A journal shelf (its folder is a pen folder) is always per agent: siloed True, journal True."""
+        import access
+        data = self._load()
+        if not data:
+            raise NotOwner("no owner credential yet")
+        self._owner(data, cred)
+        stored = data.get("shelves") or {}
+        out = []
+        for s in shelves:
+            name = getattr(s, "name", s)
+            journal = access.is_journal_shelf(s)
+            out.append({"name": name, "journal": journal,
+                        "siloed": journal or (stored.get(name) or {}).get("siloed") is True})
+        return out
+
+    def set_shelf_siloed(self, cred, name, on, shelves=None):
+        """The owner's switch for one shelf: siloed (split per agent by session claims) or shared (read by every
+        agent). Takes effect on the next read. `shelves`, when given, are the configured shelves: an unknown name is
+        refused, and so is a journal shelf (always per agent; it can never be shared)."""
+        import access
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("shelf name required")
+        name = name.strip()
+        found = None
+        if shelves is not None:
+            found = next((s for s in shelves if getattr(s, "name", s) == name), None)
+            if found is None:
+                raise KeyError("no such shelf")
+            if access.is_journal_shelf(found):
+                raise ValueError("a journal is always per agent; it cannot be changed")
+        with self._edit() as data:
+            self._owner(data, cred)
+            data.setdefault("shelves", {})[name] = {"siloed": bool(on)}
+        if on and found is not None and getattr(found, "export_path", None):
+            from adapters.memories import export_files
+            self.remember_siloed({name: [os.path.realpath(p) for p in export_files(found.export_path)]})
+        return {"name": name, "siloed": bool(on), "journal": False}
+
+    # ---- silo memory: which siloed shelf each export file belonged to, kept beside the registry (never in an
+    # index folder, so no rebuild clears it). A chat note drawn from a file whose remembered siloed shelf is no
+    # longer loaded is stamped unresolved, so it fails closed for everyone but the owner.
+    @property
+    def silo_memory_path(self):
+        return self.path + ".silo-memory.json"
+
+    def silo_memory(self):
+        """({real path of an export file: [siloed shelf ids it belonged to]}, lost). Lost when the file exists but
+        cannot be read: then no file can be trusted to have never been siloed."""
+        try:
+            fd = os.open(self.silo_memory_path, os.O_RDONLY | os.O_NOFOLLOW)
+            with os.fdopen(fd, encoding="utf-8") as f:
+                kept = json.load(f)
+        except FileNotFoundError:
+            return {}, False
+        except (OSError, ValueError):
+            return {}, True
+        if not isinstance(kept, dict) or not all(
+                isinstance(k, str) and isinstance(v, list) and all(isinstance(x, str) for x in v)
+                for k, v in kept.items()):
+            return {}, True
+        return kept, False
+
+    def _write_silo_memory(self, memory):
+        path = self.silo_memory_path
+        tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(memory, f, indent=1, sort_keys=True)
+            os.replace(tmp, path)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+            raise
+
+    @property
+    def silo_forgotten_path(self):
+        return self.path + ".silo-forgotten.json"
+
+    def silo_stamp(self):
+        """A stamp of the silo memory and the owner's forgets: it changes whenever either is written, so an index
+        and its reader re-check every note on the next refresh."""
+        out = []
+        for path in (self.silo_memory_path, self.silo_forgotten_path):
+            try:
+                st = os.stat(path, follow_symlinks=False)
+                out.append(f"{st.st_ino}:{st.st_size}:{st.st_mtime_ns}")
+            except FileNotFoundError:
+                out.append("-")
+            except OSError:
+                out.append("?")
+        return "|".join(out)
+
+    def forgotten_map(self):
+        """{shelf id the owner made the engine forget: [real paths that shelf has held since the forget]}. An
+        index's kept stamp naming a forgotten id is dropped at its next refresh unless that shelf holds the file
+        now or has held it since the forget; the forget never lapses for stamps from before it."""
+        try:
+            fd = os.open(self.silo_forgotten_path, os.O_RDONLY | os.O_NOFOLLOW)
+            with os.fdopen(fd, encoding="utf-8") as f:
+                kept = json.load(f)
+        except (OSError, ValueError):
+            return {}
+        if isinstance(kept, list):                       # the older form: ids only, nothing held since
+            return {x: [] for x in kept if isinstance(x, str)}
+        if not isinstance(kept, dict):
+            return {}
+        return {k: [f for f in v if isinstance(f, str)] for k, v in kept.items()
+                if isinstance(k, str) and isinstance(v, list)}
+
+    def forgotten_shelves(self):
+        """The shelf ids the owner made the engine forget."""
+        return set(self.forgotten_map())
+
+    def _write_forgotten(self, forgotten):
+        path = self.silo_forgotten_path
+        tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump({k: sorted(set(v)) for k, v in forgotten.items()}, f, sort_keys=True)
+            os.replace(tmp, path)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+            raise
+
+    def held_since_forget(self, files_by_shelf):
+        """Record, per file, that a forgotten shelf id holds these files now ({shelf id: [real paths]}), so their
+        stamps outlive a later removal; files the shelf held before the forget stay forgotten. Returns the map."""
+        forgotten = self.forgotten_map()
+        if not any(f not in forgotten[sid] for sid, files in files_by_shelf.items() if sid in forgotten
+                   for f in files):
+            return forgotten
+        with self.locked():
+            forgotten = self.forgotten_map()
+            changed = False
+            for sid, files in files_by_shelf.items():
+                if sid not in forgotten:
+                    continue
+                for f in files:
+                    if f not in forgotten[sid]:
+                        forgotten[sid].append(f)
+                        changed = True
+            if changed:
+                self._write_forgotten(forgotten)
+        return forgotten
+
+    def remember_files(self, shelf_id, files):
+        """Called with the exact files a chat shelf is about to index: when it is siloed now, record them in the
+        silo memory first. Raises OSError when they cannot be recorded, so they are not indexed unrecorded."""
+        if not files or shelf_id not in self.siloed_shelves():
+            return
+        self.remember_siloed({shelf_id: [os.path.realpath(p) for p in files]})
+
+    def remember_files_of(self, shelf_id, export_path):
+        """Called when a chat shelf loads: when it is siloed now, record its export files in the silo memory,
+        whether or not any chat notes are configured yet."""
+        if not export_path or shelf_id not in self.siloed_shelves():
+            return
+        from adapters.memories import export_files
+        self.remember_files(shelf_id, export_files(export_path))
+
+    def remember_siloed(self, files_by_shelf):
+        """Add {siloed shelf id: [real paths of its export files]} to the silo memory. Only ever adds. Raises
+        OSError when files are given and the memory cannot be read or written."""
+        self.held_since_forget(files_by_shelf)
+        if not any(files_by_shelf.values()):
+            return
+        with self.locked():
+            memory, lost = self.silo_memory()
+            if lost:
+                raise OSError("the silo memory cannot be read")   # left as it is, so every note stays withheld
+            changed = False
+            for sid, files in files_by_shelf.items():
+                for f in files:
+                    ids = memory.setdefault(f, [])
+                    if sid not in ids:
+                        ids.append(sid)
+                        changed = True
+            if changed:
+                self._write_silo_memory(memory)
+
+    def siloed_shelves(self):
+        """The shelf ids switched to siloed now (no credential: the engine's own read)."""
+        data = self._read()
+        shelves = (data or {}).get("shelves")
+        return {n for n, s in shelves.items() if isinstance(s, dict) and s.get("siloed") is True} \
+            if isinstance(shelves, dict) else set()
+
+    def forget_silo_memory(self, cred, shelf=None):
+        """The owner clears the silo memory: for one shelf id, or all of it (shelf None). Notes drawn from those
+        files are read by their current shelves again after the next refresh."""
+        data = self._load()
+        if not data:
+            raise NotOwner("no owner credential yet")
+        self._owner(data, cred)
+        if shelf is not None and (not isinstance(shelf, str) or not shelf.strip()):
+            raise ValueError("shelf name required")
+        with self.locked():
+            memory, _ = self.silo_memory()
+            if shelf is None:
+                gone = {x for ids in memory.values() for x in ids}
+                memory = {}
+            else:
+                gone = {shelf.strip()}
+                memory = {f: [x for x in ids if x != shelf.strip()] for f, ids in memory.items()}
+                memory = {f: ids for f, ids in memory.items() if ids}
+            self._write_silo_memory(memory)
+            if gone:                 # every index drops these ids from its kept stamps on its next refresh
+                forgotten = self.forgotten_map()
+                forgotten.update({sid: [] for sid in gone})      # a new forget covers everything held before it
+                self._write_forgotten(forgotten)
+        return {"forgotten": shelf if shelf is not None else "all"}
+
+    def list_grants(self, cred):
+        """May-read grants, one way: [{reader, of}] (reader may read the siloed items of `of`)."""
+        data = self._load()
+        if not data:
+            raise NotOwner("no owner credential yet")
+        self._owner(data, cred)
+        return [{"reader": g["reader"], "of": g["of"]} for g in data.get("grants") or ()]
+
+    def set_grant(self, cred, reader, of, on):
+        """The owner lets agent `reader` read agent `of`'s items on every siloed shelf (on), or takes it back
+        (off). One way only; never journals. Takes effect on the next read. Both are agent ids."""
+        with self._edit() as data:
+            self._owner(data, cred)
+            agents = data.get("agents") or {}
+            if reader not in agents or of not in agents:
+                raise KeyError("no such agent")
+            if reader == of:
+                raise ValueError("an agent already reads its own items")
+            grants = [g for g in data.get("grants") or () if not (g["reader"] == reader and g["of"] == of)]
+            if on:
+                grants.append({"reader": reader, "of": of, "created": _iso(self.clock())})
+            data["grants"] = grants
+        return {"reader": reader, "of": of, "on": bool(on)}
+
+    def badge_caller(self, cred, badge):
+        """With the owner credential: the Caller a badge stands for (its room and agent), or None."""
+        data = self._load()
+        if not data:
+            raise NotOwner("no owner credential yet")
+        self._owner(data, cred)
+        b = data["badges"].get(_hash(badge)) if isinstance(badge, str) and badge else None
+        if b is None or b["room"] not in data["rooms"] or b["agent"] not in data["agents"]:
+            return None
+        return Caller(data["rooms"][b["room"]], data["agents"][b["agent"]]["name"], self, b["agent"])
+
+    def claim_session(self, caller, session_id, setup_id=None):
+        """claimSession: the caller's badge claims a session, keyed (room id, setup id, session id). The first claim
+        binds it to the badge's agent; the same agent claiming again changes nothing; another agent's claim is
+        refused (ClaimRefused) and recorded. Returns {session, agent, bound} (bound False on a repeat)."""
+        if caller is None or not getattr(caller, "agent_id", None) or not getattr(caller, "room_id", None):
+            raise PermissionError("a claim needs a badge")
+        if not isinstance(session_id, str) or not session_id.strip() or len(session_id) > SESSION_MAX \
+                or not session_id.isprintable():
+            raise ValueError("session id required")
+        if setup_id is not None and (not isinstance(setup_id, str) or len(setup_id) > SESSION_MAX
+                                     or not setup_id.isprintable()):
+            raise ValueError("invalid setup id")
+        session_id, setup_id = session_id.strip(), (setup_id or "").strip()
+        refused = None
+        with self._edit() as data:
+            _open(data)
+            room, agent = caller.room_id, caller.agent_id
+            if room not in data["rooms"] or not any(b["room"] == room and b["agent"] == agent
+                                                    for b in data["badges"].values()):
+                raise PermissionError("this badge is no longer valid")
+            key = json.dumps([room, setup_id, session_id], separators=(",", ":"))
+            claims = data.setdefault("sessions", {})
+            got = claims.get(key)
+            now = _iso(self.clock())
+            if got is None:
+                claims[key] = {"room": room, "setup": setup_id, "session": session_id, "agent": agent, "at": now}
+                result = {"session": session_id, "agent": agent, "bound": True}
+            elif got["agent"] == agent:
+                result = {"session": session_id, "agent": agent, "bound": False}
+            else:
+                refusals = data.setdefault("claim_refusals", [])
+                refusals.append({"room": room, "setup": setup_id, "session": session_id, "agent": agent, "at": now})
+                del refusals[:-REFUSALS_KEPT]
+                refused = ClaimRefused("this session belongs to another agent")
+        if refused is not None:
+            raise refused
+        return result
+
+    def list_claim_refusals(self, cred):
+        data = self._load()
+        if not data:
+            raise NotOwner("no owner credential yet")
+        self._owner(data, cred)
+        return list(data.get("claim_refusals") or ())
+
     # ---- old typed names (allowed_channels): shown once, grant nothing, clearable
     def legacy_names(self, cred, read_old=None):
         """The typed names from the old Allowed list. `read_old()` is asked for them the first time only."""
@@ -762,6 +1100,23 @@ def _clear_legacy(reg, cred, body):
     return {"names": []}
 
 
+def _configured_shelves():
+    import antechamber_recall
+    return list(antechamber_recall.SHELVES.values())
+
+
+def _set_siloed(reg, cred, body):
+    if not isinstance(body.get("on"), bool):
+        raise ValueError("on must be true or false")
+    return reg.set_shelf_siloed(cred, body.get("name"), body["on"], _configured_shelves())
+
+
+def _set_grant(reg, cred, body):
+    if not isinstance(body.get("on"), bool):
+        raise ValueError("on must be true or false")
+    return reg.set_grant(cred, body.get("reader"), body.get("of"), body["on"])
+
+
 ROUTES = {
     ("GET", "/antechamber/rooms"): lambda reg, cred, body: {"rooms": reg.list_rooms(cred)},
     ("POST", "/antechamber/rooms/private"): lambda reg, cred, body: reg.set_room_private(cred, body.get("id"), body.get("on") is True),
@@ -772,7 +1127,44 @@ ROUTES = {
     ("POST", "/antechamber/rooms/agents/promote"): lambda reg, cred, body: reg.promote_agent(cred, body.get("id")),
     ("GET", "/antechamber/rooms/old-names"): _legacy,
     ("POST", "/antechamber/rooms/old-names/clear"): _clear_legacy,
+    ("GET", "/antechamber/rooms/shelves"): lambda reg, cred, body: {"shelves": reg.list_shelves(cred,
+                                                                                            _configured_shelves())},
+    ("POST", "/antechamber/rooms/shelves/siloed"): _set_siloed,
+    ("POST", "/antechamber/rooms/shelves/forget"): lambda reg, cred, body: reg.forget_silo_memory(cred,
+                                                                                               body.get("name")),
+    ("GET", "/antechamber/rooms/grants"): lambda reg, cred, body: {"grants": reg.list_grants(cred)},
+    ("POST", "/antechamber/rooms/grants"): _set_grant,
+    ("GET", "/antechamber/rooms/claims/refused"): lambda reg, cred, body: {"refused": reg.list_claim_refusals(cred)},
 }
+
+
+def _claim(h):
+    """POST /antechamber/rooms/claim {"session": id, "setup": id?}: the badge in X-Antechamber-Badge claims a session.
+    The bearer is the badge's room key, or the owner credential. 401 for a bad key or badge, 409 when another agent
+    already holds the session (recorded). Local requests only."""
+    if getattr(h, "remote_identity", None):
+        return h._send(403, {"error": "not a local request"})
+    body = _body(h)
+    if body is None:
+        return h._send(400, {"error": "bad request"})
+    reg, cred = default(), _bearer(h)
+    badge = (getattr(h, "headers", None) or {}).get("X-Antechamber-Badge") or ""
+    try:
+        caller = reg.badge_caller(cred, badge) if reg.is_owner(cred) else reg.identify(cred, badge)
+    except (OSError, ValueError, NotOwner):
+        caller = None
+    if caller is None or not badge or not caller.agent_id:
+        return h._send(401, {"error": "unauthorized"})
+    try:
+        return h._send(200, reg.claim_session(caller, body.get("session"), body.get("setup")))
+    except ClaimRefused as e:
+        return h._send(409, {"error": str(e)})
+    except ShuttingDown:
+        return h._send(503, {"error": SHUTTING_DOWN})
+    except PermissionError:
+        return h._send(401, {"error": "unauthorized"})
+    except (KeyError, ValueError) as e:
+        return h._send(400, {"error": str(e).strip("'")[:200]})
 
 
 def _join(h):
@@ -851,3 +1243,4 @@ def register(service):
     service.add_post("/antechamber/rooms/join", _join)
     service.add_get("/antechamber/rooms/me", _me)
     service.add_post("/antechamber/rooms/leave", _leave)
+    service.add_post("/antechamber/rooms/claim", _claim)

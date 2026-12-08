@@ -27,7 +27,7 @@ from .item import normalize_date
 
 log = logging.getLogger("antechamber.adapters")
 
-SPLITTER_VERSION = 1
+SPLITTER_VERSION = 3   # 2: front matter `session` and `private` kept (the read rule); 3: also `room`, `setup`, CRLF
 PASSAGE_CHARS = 500
 _NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 _DIRECTORY = getattr(os, "O_DIRECTORY", 0)
@@ -60,7 +60,7 @@ def glob_regex(pattern):
 
 def front_matter(text):
     """(fields, body): a leading '---' block's simple `key: value` lines, and the text after it."""
-    m = re.match(r"^---[ \t]*\n(.*?)\n---[ \t]*(?:\n|$)", text, re.S)
+    m = re.match(r"^---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|$)", text, re.S)
     if not m:
         return {}, text
     fields = {}
@@ -211,15 +211,36 @@ def make_reader(root, max_file_bytes, strict=False):
         date = normalize_date(fields.get("date")) or normalize_date(mtime)
         h1 = re.search(r"^#\s+(.+)$", body, re.M)
         title = fields.get("title") or (h1.group(1).strip() if h1 else os.path.splitext(os.path.basename(rel))[0])
+        meta = read_rule_fields(fields)
         out, used = [], set()
         for n, (head, txt) in enumerate(passages(body)):
             pid = rel + "#" + hashlib.sha256((head + "\n" + txt).encode()).hexdigest()[:12]
             if pid in used:
                 pid += f"-{n}"
             used.add(pid)
-            out.append({"id": pid, "text": txt, "date": date, "source": rel, "title": title, "section": head or None})
+            out.append({"id": pid, "text": txt, "date": date, "source": rel, "title": title, "section": head or None,
+                        "metadata": dict(meta)})
         return out
     return read
+
+
+def read_rule_fields(fields):
+    """What the read rule (engine/access.py) takes from a note's front matter: its session (`session` or
+    `session_id`), the scope a live record was written in (`room`, `setup`: the session's claim key), and an
+    explicit `private: true|false`."""
+    meta = {}
+    session = fields.get("session") or fields.get("session_id")
+    if session:
+        meta["session"] = session
+    for key in ("room", "setup"):
+        if fields.get(key):
+            meta[key] = fields[key]
+    flag = str(fields.get("private") or "").strip().lower()
+    if flag in ("true", "yes"):
+        meta["private"] = True
+    elif flag in ("false", "no"):
+        meta["private"] = False
+    return meta
 
 
 def make_open_note(root, pattern, max_bytes, split=None):
@@ -260,6 +281,7 @@ def make_open_note(root, pattern, max_bytes, split=None):
         if not sep or not re.fullmatch(r"[0-9a-f]{12}(-\d+)?", digest):
             raise ValueError("not an openable id")
         return open_rel(rel)
+    open_note.exact = open_rel    # one relative path, exactly: the file a search hit came from
     return open_note
 
 
@@ -298,6 +320,7 @@ def from_config(cfg, embedder=None):
         shelf = ix.local_shelf(iid, index, embedder, lambda r, i=iid, n=name: ix.row_item(i, r, n),
                                int(inst.get("limit", 20)))
         shelf.open = make_open_note(root, pattern, mfb)   # read only by the MCP open_item tool
+        shelf.root = root                                 # the read rule finds journals (pen/) by path
         shelves.append(shelf)
     return shelves
 

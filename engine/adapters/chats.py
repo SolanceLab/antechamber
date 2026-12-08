@@ -268,11 +268,27 @@ def make_open(index):
     return open_thread
 
 
+def _remember_silo(silo, iid, path):
+    """When shelf `iid` is siloed now, record its export files in the engine's silo memory (kept outside every
+    index folder), on load and on each refresh, so a later rebuild never lifts its silo."""
+    if silo is None:
+        return
+    try:
+        silo.remember_files_of(iid, path)
+    except (OSError, ValueError):
+        log.warning("chats %s: the silo memory could not be updated", iid)
+
+
 def from_config(cfg, embedder=None):
     """[[adapters.chats]] tables -> one shelf each. `embedder` overrides the [embedder] table (tests, demos)."""
     insts = ((cfg or {}).get("adapters") or {}).get("chats") or []
     if not insts:
         return []
+    try:
+        import rooms
+        silo = rooms.default()           # the silo memory lives beside the room registry, never in an index folder
+    except ImportError:
+        silo = None
     base = base_dir_of(cfg)
     if embedder is None:
         embedder = embedders.shared(cfg)
@@ -290,10 +306,18 @@ def from_config(cfg, embedder=None):
         mx = int(inst.get("max_export_bytes", 500_000_000))
         fp = {"adapter": "chats", "path": path, "format": fmt, "max_export_bytes": mx, "reader": READER_VERSION,
               "part_chars": PART_CHARS}
-        index = ix.Index(ix.index_path(cfg, iid, base), fp, embedder, lambda p=path, m=mx: scan(p, m),
+        _remember_silo(silo, iid, path)
+
+        def candidates(p=path, m=mx, i=iid):
+            found = scan(p, m)
+            if silo is not None:             # the same files, recorded first; a failure stops this refresh
+                silo.remember_files(i, list(found))
+            return found
+        index = ix.Index(ix.index_path(cfg, iid, base), fp, embedder, candidates,
                          make_reader(fmt, mx), max_passages=int(inst.get("max_passages", 2_000_000)), max_bytes=mx,
                          opener=open_nofollow)
         shelf = ix.local_shelf(iid, index, embedder, make_to_item(iid, name, index), int(inst.get("limit", 20)))
         shelf.open_visible = shelf.open = make_open(index)
+        shelf.export_path = path
         shelves.append(shelf)
     return shelves

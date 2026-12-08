@@ -54,7 +54,7 @@ from .notes import base_dir_of, resolve
 
 log = logging.getLogger("antechamber.adapters")
 
-READER_VERSION = 4   # 4: a source line id missing from the memory's own conversation is found across the export
+READER_VERSION = 8   # 8: a file the engine's silo memory ties to a siloed shelf that no longer holds it is unresolved;  7: each export file a memory came from records the source shelf ids it belonged to when built;  6: 6: each memory records, per export file, whether its conversation and which quoted lines came from it; 5: each memory records the export files it came from (the read rule);  4: a source line id missing from the memory's own conversation is found across the export
 
 
 def scan(folder, max_bytes):
@@ -102,10 +102,11 @@ def export_stamp(path):
     return "\n".join(parts)
 
 
-def export_lines(path, max_bytes, problems=None):
+def export_lines(path, max_bytes, problems=None, origins=None):
     """{conversation id: {line id: (sender, text)}} from a Claude-format export file or folder; {} when absent.
     When two export files hold the same conversation, the first file (by name) wins. `problems` (a list), when given,
-    collects why any file or conversation was not fully read, and every line id seen twice inside one conversation."""
+    collects why any file or conversation was not fully read, and every line id seen twice inside one conversation.
+    `origins` (a dict), when given, receives {conversation id: the real path of the file it was read from}."""
     out = {}
     files = export_files(path)
     for p in files:
@@ -129,6 +130,8 @@ def export_lines(path, max_bytes, problems=None):
                 problems.append(("unread-file", p))
             continue
         out.update(got)
+        if origins is not None:
+            origins.update((tid, os.path.realpath(p)) for tid in got)
     return out
 
 
@@ -136,26 +139,134 @@ def _num(v):
     return v if isinstance(v, (int, float)) and not isinstance(v, bool) else None
 
 
-def make_reader(export_path, max_bytes):
-    cache = {"key": None, "lines": {}, "anywhere": {}}
+def _shelves_of(sources):
+    """{real path of an export file: [ids of the source shelves (chats) holding it]}, as the files resolve now."""
+    out = {}
+    for sid, path in sources:
+        for p in export_files(path) if path else ():
+            out.setdefault(os.path.realpath(p), []).append(sid)
+    return out
+
+
+def _remembered_shelves(stamps_path, now, forgotten=None):
+    """Merge `now` ({real path: [shelf ids]}) into the shelf stamps kept at `stamps_path` across rebuilds, and save
+    the union: a source shelf that once held an export file stays on it after the shelf leaves the configuration,
+    so a rebuilt note still names it (and the read rule withholds it while that shelf is gone). Returns
+    (merged stamps, lost): lost when kept stamps exist but cannot be read, so no file's shelves can be trusted.
+    `forgotten`: {shelf id the owner made the engine forget: files it has held since}; a kept stamp naming one is
+    dropped unless that shelf holds the file now or has held it since the forget."""
+    if not stamps_path:
+        return now, False
+    forgotten = forgotten or {}
+    kept, lost = {}, False
+    try:
+        with open_nofollow(stamps_path) as f:
+            kept = json.load(f)
+        if not isinstance(kept, dict) or not all(
+                isinstance(k, str) and isinstance(v, list) and all(isinstance(x, str) for x in v)
+                for k, v in kept.items()):
+            kept, lost = {}, True
+    except FileNotFoundError:
+        kept = {}
+    except (OSError, ValueError):
+        kept, lost = {}, True
+    merged = {f: [x for x in ids if x not in forgotten or x in now.get(f, ()) or f in forgotten[x]]
+              for f, ids in kept.items()}
+    merged = {f: ids for f, ids in merged.items() if ids}
+    for f, ids in now.items():
+        merged[f] = list(dict.fromkeys(merged.get(f, []) + list(ids)))
+    if merged != kept and not lost:
+        d = os.path.dirname(os.path.abspath(stamps_path)) or "."
+        try:
+            os.makedirs(d, mode=0o700, exist_ok=True)
+            tmp = f"{stamps_path}.{os.getpid()}.tmp"
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(merged, f, sort_keys=True)
+            os.replace(tmp, stamps_path)
+        except OSError:
+            lost = True                                  # not kept: a later rebuild could not recover them
+    return merged, lost
+
+
+def _silo_forgotten(silo, now):
+    """{shelf id the owner forgot: set of files it has held since}. The files a forgotten id holds now are recorded
+    per file, so the forget still drops every stamp from before it."""
+    if silo is None:
+        return {}
+    by_shelf = {}
+    for f, ids in now.items():
+        for x in ids:
+            by_shelf.setdefault(x, []).append(f)
+    try:
+        forgotten = silo.held_since_forget(by_shelf)
+    except OSError:
+        forgotten = silo.forgotten_map()
+    return {x: set(files) for x, files in forgotten.items()}
+
+
+def _silo_stamp(silo):
+    if silo is None:
+        return ""
+    try:
+        return silo.silo_stamp()
+    except OSError:
+        return "?"
+
+
+def _silo_memory(silo, sources, now):
+    """Record, in the engine's silo memory (`silo`: the room registry, kept outside every index folder), the export
+    files of each source shelf that is siloed now; then return (that memory, lost). Lost when the memory cannot be
+    read, or a siloed shelf's files could not be recorded: then no file can be trusted to have never been siloed."""
+    if silo is None:
+        return {}, False
+    lost = False
+    try:
+        siloed = silo.siloed_shelves()
+    except (OSError, ValueError):
+        siloed = set()
+    mine = {sid: [f for f, ids in now.items() if sid in ids] for sid, _ in sources if sid in siloed}
+    try:
+        silo.remember_siloed(mine)
+    except OSError:
+        lost = any(mine.values())
+    memory, unreadable = silo.silo_memory()
+    return memory, lost or unreadable
+
+
+def make_reader(export_path, max_bytes, sources=(), stamps_path=None, silo=None):
+    """`sources`: (shelf id, configured export path) of each source shelf this one repeats; every export file a
+    memory came from records which of them held it when the memory was built (the read rule's anchor).
+    `stamps_path`: where those shelf stamps are kept across rebuilds (a removed source shelf stays named).
+    `silo`: the engine's silo memory (the room registry); a file it remembers on a siloed shelf that does not hold
+    it now (the shelf removed or repointed) makes every memory drawn from that file unresolved."""
+    cache = {"key": None, "lines": {}, "anywhere": {}, "origins": {}, "line_conv": {}, "shelves": {},
+             "now": {}, "silo": {}, "lost": False}
 
     def _load():
         key = export_stamp(export_path) if export_path else None
+        key = None if key is None else key + "\n" + "\n".join(f"{sid}|{export_stamp(p) if p else ''}"
+                                                               for sid, p in sources) + "\n" + _silo_stamp(silo)
         if key != cache["key"]:
-            problems = []
-            lines = export_lines(export_path, max_bytes, problems)
-            anywhere, seen_twice = {}, {mid for kind, mid in problems if kind == "repeated-id"}
+            problems, origins = [], {}
+            lines = export_lines(export_path, max_bytes, problems, origins)
+            anywhere, line_conv, seen_twice = {}, {}, {mid for kind, mid in problems if kind == "repeated-id"}
             if any(kind != "repeated-id" for kind, _ in problems):
                 anywhere = {}       # part of the export was not read: uniqueness cannot be proven, so no fallback
             else:
-                for conv in lines.values():
+                for tid, conv in lines.items():
                     for lid, val in conv.items():
                         if lid in anywhere:
                             seen_twice.add(lid)
-                        anywhere[lid] = val
+                        anywhere[lid], line_conv[lid] = val, tid
                 for lid in seen_twice:                   # an id used twice anywhere is never guessed
                     anywhere.pop(lid, None)
-            cache["key"], cache["lines"], cache["anywhere"] = key, lines, anywhere
+                    line_conv.pop(lid, None)
+            now = _shelves_of(sources)
+            shelves, lost = _remembered_shelves(stamps_path, now, _silo_forgotten(silo, now))
+            silo_mem, silo_lost = _silo_memory(silo, sources, now)
+            cache.update(key=key, lines=lines, anywhere=anywhere, origins=origins, line_conv=line_conv,
+                         shelves=shelves, now=now, silo=silo_mem, lost=lost or silo_lost)
 
     def lines_for(conv_id):
         _load()
@@ -172,6 +283,43 @@ def make_reader(export_path, max_bytes):
         if cid in cache["lines"]:
             return None
         return cache["anywhere"].get(lid)
+
+    def provenance(cid, ids):
+        """(export files a memory came from, unresolved). Files: {real path: {"own": whether its conversation is
+        in that file, "lines": the quoted line ids read from that file}}, so the read rule checks each file's shelf
+        only against what that file gave. Unresolved when its conversation is not in the export and it quotes no
+        line, or when a quoted line cannot be found: then no export file can be ruled out."""
+        _load()
+        files, unresolved = {}, False
+
+        def put(f, lid=None, own=False):
+            nonlocal unresolved
+            if not f:
+                unresolved = True
+                return
+            if set(cache["silo"].get(f, ())) - set(cache["now"].get(f, ())):
+                unresolved = True            # a siloed shelf held this file and no longer does: fail closed
+            entry = files.setdefault(f, {"own": False, "lines": [], "shelves": list(cache["shelves"].get(f, []))})
+            entry["own"] = entry["own"] or own
+            if lid is not None and lid not in entry["lines"]:
+                entry["lines"].append(lid)
+
+        in_export = cid in cache["lines"]
+        if in_export:
+            put(cache["origins"].get(cid), own=True)
+        elif not ids:
+            unresolved = True
+        for lid in ids:
+            if in_export:
+                if lid in cache["lines"][cid]:
+                    put(cache["origins"].get(cid), lid)
+                else:
+                    unresolved = True
+            elif lid in cache["line_conv"]:
+                put(cache["origins"].get(cache["line_conv"][lid]), lid)
+            else:
+                unresolved = True
+        return {f: files[f] for f in sorted(files)}, unresolved or cache["lost"]
 
     def read(path):
         with open_nofollow(path) as f:
@@ -206,6 +354,8 @@ def make_reader(export_path, max_bytes):
                     "emotions": emotions, "source_line_ids": ids,
                     "lines": [{"id": i, "sender": v[0], "message": v[1]} for i in ids
                               for v in [line(cid, known, i)] if v is not None]}
+            if export_path:
+                meta["source_files"], meta["source_unresolved"] = provenance(cid, ids)
             date = m.get("source_session_date") or doc.get("session_date")
             yield {"id": mid, "text": text, "date": normalize_date(date if isinstance(date, str) else None),
                    "source": title, "title": title, "thread": cid, "pos": n, "metadata": meta}
@@ -216,20 +366,24 @@ class MemoryIndex(ix.Index):
     """An Index whose change check also covers the export: a memory file counts as changed when the export it
     takes its source lines from changes, so a winning memory never shows stale lines."""
 
-    def __init__(self, *args, export_path=None, **kwargs):
+    def __init__(self, *args, export_path=None, silo=None, **kwargs):
         super().__init__(*args, **kwargs)
         self.export_path = export_path
+        self.silo = silo
 
     def _sha(self, path, stats):
         sha = super()._sha(path, stats)
         if sha is None or not self.export_path:
             return sha
-        return hashlib.sha256(f"{sha}\n{export_stamp(self.export_path)}".encode()).hexdigest()
+        # the silo memory and the owner's forgets count too: a change to either re-checks every note's provenance
+        stamp = f"{sha}\n{export_stamp(self.export_path)}\n{_silo_stamp(self.silo)}"
+        return hashlib.sha256(stamp.encode()).hexdigest()
 
 
 def make_to_item(iid, name):
     def to_item(r):
         it = ix.row_item(iid, r, name)
+        it["thread"] = r.get("thread")                  # the conversation (session) the memory was drawn from
         lines = (it.get("metadata") or {}).get("lines") or []
         if lines:
             it["lines"] = [{"id": ln.get("id"), "sender": ln.get("sender"), "message": ln.get("message"), "hit": True}
@@ -264,12 +418,22 @@ def from_config(cfg, embedder=None):
     """[[adapters.chatnotes]] tables -> one shelf each. `embedder` overrides the [embedder] table (tests, demos)."""
     from . import normalize_adapters
 
-    insts = normalize_adapters((cfg or {}).get("adapters") or {}).get("chatnotes") or []
+    every = normalize_adapters((cfg or {}).get("adapters") or {})
+    insts = every.get("chatnotes") or []
     if not insts:
         return []
     base = base_dir_of(cfg)
+    chat_paths = {}                       # every chats shelf a note could be drawn from (the read rule links them)
+    for c in every.get("chats") or []:
+        if isinstance(c.get("id"), str) and c.get("path"):
+            chat_paths[c["id"]] = resolve(base, c["path"])
     if embedder is None:
         embedder = embedders.shared(cfg)
+    try:
+        import rooms
+        silo = rooms.default()           # the silo memory lives beside the room registry, never in an index folder
+    except ImportError:
+        silo = None
     shelves = []
     for inst in insts:
         iid, name = ix.instance_ids(inst, "chatnotes")
@@ -284,15 +448,19 @@ def from_config(cfg, embedder=None):
         red = inst.get("redundant_with") or []
         if not isinstance(red, list) or not all(isinstance(x, str) for x in red):
             raise embedders.ConfigError(f"[[adapters.chatnotes]] {iid}: redundant_with must be a list of adapter ids")
+        sources = sorted(chat_paths.items())
         mx = int(inst.get("max_file_bytes", 50_000_000))
         mex = int(inst.get("max_export_bytes", 500_000_000))
         fp = {"adapter": "memories", "folder": folder, "export": export, "reader": READER_VERSION,
-              "max_file_bytes": mx, "max_export_bytes": mex}
-        index = MemoryIndex(ix.index_path(cfg, iid, base), fp, embedder, lambda d=folder, m=mx: scan(d, m),
-                            make_reader(export, mex), max_passages=int(inst.get("max_passages", 5000)),
-                            max_bytes=mx, opener=open_nofollow, export_path=export)
+              "max_file_bytes": mx, "max_export_bytes": mex, "sources": [list(x) for x in sources]}
+        ipath = ix.index_path(cfg, iid, base)
+        index = MemoryIndex(ipath, fp, embedder, lambda d=folder, m=mx: scan(d, m),
+                            make_reader(export, mex, sources, ipath + ".shelves.json", silo), max_passages=int(inst.get("max_passages", 5000)),
+                            max_bytes=mx, opener=open_nofollow, export_path=export, silo=silo)
         shelf = ix.local_shelf(iid, index, embedder, make_to_item(iid, name), int(inst.get("limit", 20)))
         shelf.open_visible = shelf.open = make_open(index)
         shelf.redundant_with = list(red)   # declared for seating; recall does not act on it yet
+        shelf.export_path = export
+        shelf.derived_from = list(red)     # the read rule: these memories are as strict as the shelves they repeat
         shelves.append(shelf)
     return shelves
