@@ -1,0 +1,23 @@
+{
+  "antechamber": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "command -v python3 >/dev/null 2>&1 && python3 ./hooks/update_check.py --app antigravity https://raw.githubusercontent.com/SolanceLab/antechamber/main/plugin/.antigravity-plugin/plugin.json antechamber || true",
+        "timeout": 10
+      },
+      {
+        "type": "command",
+        "command": "command -v uvx >/dev/null 2>&1 && uvx --from git+https://github.com/SolanceLab/antechamber@v1.5.0 antechamber-hook claim --app antigravity || true",
+        "timeout": 10
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "command -v uvx >/dev/null 2>&1 && uvx --from git+https://github.com/SolanceLab/antechamber@v1.5.0 antechamber-hook recall --app antigravity || true",
+        "timeout": 3
+      }
+    ]
+  }
+}

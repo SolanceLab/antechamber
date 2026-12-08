@@ -11,6 +11,7 @@ edits, generate again into a new folder. OUT_DIR must be new or empty (nothing h
     python3 tools/prerelease_plugin.py OUT_DIR [--source PATH_OR_URL] [--offline] [--find-links DIR]
     claude plugin marketplace add OUT_DIR && claude plugin install antechamber@antechamber-prerelease
     codex plugin marketplace add OUT_DIR && codex plugin add antechamber@antechamber-prerelease
+    agy plugin install OUT_DIR/plugin
 
 --offline (needs uv and a source folder) takes dependencies only from uv's cache, never the network.
 --find-links DIR takes every build and runtime dependency from the wheels in DIR and never asks a package index.

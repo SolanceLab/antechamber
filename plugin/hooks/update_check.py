@@ -13,9 +13,10 @@ cached (24 h when good, 1 h when the fetch failed) so most sessions send nothing
 
 Off switch: set the environment variable PLUGIN_UPDATE_CHECK=0 (no network, no output).
 
-Usage: update_check.py <plugin_json_or_marketplace_json_raw_url> <marketplace_name>
-Prints one JSON line {"systemMessage": "..."} when a newer version exists,
-otherwise nothing. Always exits 0.
+Usage: update_check.py [--app antigravity] <plugin_json_or_marketplace_json_raw_url> <marketplace_name>
+Prints one JSON line {"systemMessage": "..."} (or Antigravity's strict
+{"injectSteps": [{"systemMessage": {"systemMessage": "..."}}]} with --app antigravity)
+when a newer version exists, otherwise nothing. Always exits 0.
 """
 import json
 import os
@@ -75,9 +76,14 @@ def fetch(url):
     return json.loads(body.decode("utf-8"))
 
 
-def read_own_plugin(script_path, env):
-    root = env.get("CLAUDE_PLUGIN_ROOT") or os.path.dirname(os.path.dirname(os.path.abspath(script_path)))
-    with open(os.path.join(root, ".claude-plugin", "plugin.json"), encoding="utf-8") as f:
+def read_own_plugin(script_path, env, app=None):
+    root = (env.get("PLUGIN_ROOT") if app == "antigravity" else env.get("CLAUDE_PLUGIN_ROOT")) \
+        or os.path.dirname(os.path.dirname(os.path.abspath(script_path)))
+    rel = (".antigravity-plugin", "plugin.json") if app == "antigravity" else (".claude-plugin", "plugin.json")
+    path = os.path.join(root, *rel)
+    if app == "antigravity" and not os.path.isfile(path):
+        path = os.path.join(root, ".claude-plugin", "plugin.json")
+    with open(path, encoding="utf-8") as f:
         data = json.load(f)
     name, version = data.get("name"), data.get("version")
     if not isinstance(name, str) or not name or not valid_version(version):
@@ -85,8 +91,9 @@ def read_own_plugin(script_path, env):
     return name, version
 
 
-def cache_path(name, env):
-    base = env.get("CLAUDE_PLUGIN_DATA") or os.path.join(os.path.expanduser("~"), ".config", name)
+def cache_path(name, env, app=None):
+    base = (env.get("PLUGIN_DATA") if app == "antigravity" else env.get("CLAUDE_PLUGIN_DATA")) \
+        or os.path.join(os.path.expanduser("~"), ".config", name)
     return os.path.join(base, "latest.json")
 
 
@@ -126,11 +133,18 @@ def lookup_latest(url, name):
 
 
 def run(argv, env, script_path, out):
-    if env.get("PLUGIN_UPDATE_CHECK") == "0" or len(argv) < 2:
+    if env.get("PLUGIN_UPDATE_CHECK") == "0":
         return
-    url, marketplace = argv[0], argv[1]
-    name, current = read_own_plugin(script_path, env)
-    path, now = cache_path(name, env), time.time()
+    args = list(argv)
+    app = None
+    if len(args) >= 2 and args[0] == "--app":
+        app = args[1]
+        args = args[2:]
+    if len(args) < 2:
+        return
+    url, marketplace = args[0], args[1]
+    name, current = read_own_plugin(script_path, env, app=app)
+    path, now = cache_path(name, env, app=app), time.time()
     cached = load_cache(path, url, now)
     if cached is not None:
         latest = cached["version"]
@@ -141,10 +155,15 @@ def run(argv, env, script_path, out):
             latest = None
         save_cache(path, url, latest, now)
     if latest and is_newer(latest, current):
-        msg = ("%s %s is out (you have %s). Update: claude plugin update %s@%s, then restart. "
-               "Or turn on auto-update once: /plugin > Marketplaces > %s > Enable auto-update."
-               % (name, latest, current, name, marketplace, marketplace))
-        out.write(json.dumps({"systemMessage": msg}) + "\n")  # ensure_ascii keeps it ASCII
+        if app == "antigravity":
+            msg = "%s %s is out (you have %s). Update the plugin from the repo, then restart." % (name, latest, current)
+            payload = {"injectSteps": [{"systemMessage": {"systemMessage": msg}}]}
+        else:
+            msg = ("%s %s is out (you have %s). Update: claude plugin update %s@%s, then restart. "
+                   "Or turn on auto-update once: /plugin > Marketplaces > %s > Enable auto-update."
+                   % (name, latest, current, name, marketplace, marketplace))
+            payload = {"systemMessage": msg}
+        out.write(json.dumps(payload) + "\n")  # ensure_ascii keeps it ASCII
 
 
 def main():

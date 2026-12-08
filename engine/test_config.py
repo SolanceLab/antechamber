@@ -82,7 +82,9 @@ class Versions(unittest.TestCase):
         self.assertEqual([p["version"] for p in market["plugins"]], [want])
         self.assertEqual(claude["version"], want)
         self.assertEqual(read("plugin", ".codex-plugin", "plugin.json")["version"], want)
-        for servers in (claude["mcpServers"], read("plugin", ".mcp.json")["mcpServers"]):
+        self.assertEqual(read("plugin", ".antigravity-plugin", "plugin.json")["version"], want)
+        for servers in (claude["mcpServers"], read("plugin", ".mcp.json")["mcpServers"],
+                        read("plugin", "mcp_config.json")["mcpServers"]):
             args = servers["antechamber"]["args"]
             self.assertEqual(args[args.index("--from") + 1],
                              f"git+https://github.com/SolanceLab/antechamber@v{want}")

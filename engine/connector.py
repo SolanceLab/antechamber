@@ -36,7 +36,7 @@ PROMPT_CAP = 2000
 RECALL_LIMIT = 5
 STDIN_CAP = 1_000_000
 FORWARD_SECONDS = 120.0    # one forwarded MCP message
-APPS = ("claude-code", "codex")
+APPS = ("claude-code", "codex", "antigravity")
 CLAIM_WAIT = 5.0           # how long the claim hook waits for a service it started
 START_WAIT = 10.0          # seconds to wait for the engine after starting its service
 CLAIM_SECONDS = 8.0        # the whole claim hook, starting the service included
@@ -143,7 +143,7 @@ def resolve(environ=None, home=None, keys=None, app=None):
     app = detect_app(environ, app)
     if app is None:
         return Connection("claude-code", problem=(
-            "Antechamber can't tell which app started it. Set ANTECHAMBER_APP to claude-code or codex."))
+            "Antechamber can't tell which app started it. Set ANTECHAMBER_APP to claude-code, codex, or antigravity."))
     paths = K.Paths(home)
     state = _state(paths)
     setup = K.resolve_setup(app, environ, home)
@@ -349,12 +349,38 @@ def _send_claim(conn, http, home, sid, deadline):
     return status
 
 
+def _is_antigravity_turn_start(event):
+    """True when an Antigravity PreInvocation payload is the first model call of a turn (invocationNum == 0)."""
+    if not isinstance(event, dict):
+        return False
+    ev_name = event.get("hookEventName")
+    if ev_name and ev_name != "PreInvocation":
+        return False
+    inv = event.get("invocationNum")
+    return type(inv) is int and inv == 0
+
+
+def _recall_output(app, event, text):
+    """Hook stdout object for one recall result: strict PreInvocation injectSteps for Antigravity,
+    hookSpecificOutput for Claude Code and Codex."""
+    if app == "antigravity":
+        return {"injectSteps": [{"systemMessage": {"systemMessage": text}}]}
+    return {"hookSpecificOutput": {"hookEventName": (event or {}).get("hook_event_name") or "UserPromptSubmit",
+                                   "additionalContext": text}}
+
+
 def claim(event, conn, http, home, run=None, system=None, sleep=time.sleep, deadline=None):
     """SessionStart: claims the session in the engine with the badge the setup rules choose. Prints nothing and keeps
     no state here; the result only goes to the hook log. The engine alone decides what a badge may read. With the
     engine down it starts the service, waits briefly and tries once more."""
     deadline = deadline or time.monotonic() + CLAIM_SECONDS
-    sid = str((event or {}).get("session_id") or "").strip()
+    if conn.app == "antigravity":
+        ev_name = (event or {}).get("hookEventName")
+        if ev_name and ev_name != "SessionStart":
+            return
+        sid = str((event or {}).get("conversationId") or "").strip()
+    else:
+        sid = str((event or {}).get("session_id") or "").strip()
     if conn.problem or not sid:
         return
     if not conn.badge:
@@ -368,9 +394,14 @@ def claim(event, conn, http, home, run=None, system=None, sleep=time.sleep, dead
 
 
 def recall_context(event, conn, http, home, deadline=None):
-    """UserPromptSubmit: the extra context for this prompt, or None. Never raises."""
+    """UserPromptSubmit / PreInvocation: the extra context for this prompt, or None. Never raises."""
     deadline = deadline or time.monotonic() + HOOK_SECONDS
-    prompt = str((event or {}).get("prompt") or "").strip()[:PROMPT_CAP]
+    if conn.app == "antigravity":
+        if not _is_antigravity_turn_start(event):
+            return None
+        prompt = str((event or {}).get("lastUserInput") or "").strip()[:PROMPT_CAP]
+    else:
+        prompt = str((event or {}).get("prompt") or "").strip()[:PROMPT_CAP]
     if conn.problem or not prompt:
         return None
     q = urllib.parse.urlencode({"q": prompt, "limit": RECALL_LIMIT})
@@ -422,7 +453,7 @@ def hook(argv=None, environ=None, home=None, keys=None, http=None, stdin=None, s
     if what == "recall" and str(environ.get("ANTECHAMBER_AUTO_RECALL", "")).strip() == "0":
         return 0
     if what not in ("claim", "recall"):
-        print("usage: antechamber-hook claim|recall [--app claude-code|codex]", file=sys.stderr)
+        print("usage: antechamber-hook claim|recall [--app claude-code|codex|antigravity]", file=sys.stderr)
         return 0
     limit = HOOK_SECONDS if what == "recall" else CLAIM_SECONDS
     deadline = time.monotonic() + limit
@@ -431,6 +462,8 @@ def hook(argv=None, environ=None, home=None, keys=None, http=None, stdin=None, s
     def work():
         try:
             event = _read_event(stdin)
+            if what == "recall" and detect_app(environ, app) == "antigravity" and not _is_antigravity_turn_start(event):
+                return
             conn = resolve(environ, home, keys, app)
             web = http or K.Http()
             if what == "claim":
@@ -438,8 +471,7 @@ def hook(argv=None, environ=None, home=None, keys=None, http=None, stdin=None, s
                 return
             text = recall_context(event, conn, web, home, deadline)
             if text:
-                box["out"] = {"hookSpecificOutput": {"hookEventName": event.get("hook_event_name") or "UserPromptSubmit",
-                                                     "additionalContext": text}}
+                box["out"] = _recall_output(conn.app, event, text)
         except Exception as e:            # a hook never stops the app
             _hook_log(home, f"{what} failed: {type(e).__name__}")
 

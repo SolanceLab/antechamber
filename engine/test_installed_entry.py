@@ -245,7 +245,8 @@ class InstalledEntry(unittest.TestCase):
     def test_manifests_pin_the_plugin_version(self):
         version = manifest(".claude-plugin", "plugin.json")["version"]
         texts = [json.dumps(manifest(*f)) for f in ((".claude-plugin", "plugin.json"), (".codex-plugin", "plugin.json"),
-                                                     (".mcp.json",), ("hooks", "hooks.json"))]
+                                                     (".antigravity-plugin", "plugin.json"), (".mcp.json",),
+                                                     ("mcp_config.json",), ("hooks", "hooks.json"), ("hooks.json",))]
         pins = {v for t in texts for v in PIN.findall(t)}
         self.assertEqual(pins, {version})           # the release step moves every pin with the version
 
@@ -279,17 +280,22 @@ class InstalledEntry(unittest.TestCase):
         read = reader(plugin)
         self.assertEqual(read(".claude-plugin", "plugin.json")["version"],
                          manifest(".claude-plugin", "plugin.json")["version"])
+        self.assertEqual(read(".antigravity-plugin", "plugin.json")["version"],
+                         manifest(".antigravity-plugin", "plugin.json")["version"])
         texts = [json.dumps(read(*f)) for f in ((".claude-plugin", "plugin.json"), (".codex-plugin", "plugin.json"),
-                                                 (".mcp.json",), ("hooks", "hooks.json"))]
+                                                 (".antigravity-plugin", "plugin.json"), (".mcp.json",),
+                                                 ("mcp_config.json",), ("hooks", "hooks.json"), ("hooks.json",))]
         self.assertEqual([t for t in texts if PIN.search(t) or "uvx --" in t], [])   # no release pin, no install step
         servers = {"claude-code": read(".claude-plugin", "plugin.json")["mcpServers"]["antechamber"],
-                   "codex": read(".mcp.json")["mcpServers"]["antechamber"]}
+                   "codex": read(".mcp.json")["mcpServers"]["antechamber"],
+                   "antigravity": read("mcp_config.json")["mcpServers"]["antechamber"]}
         hooks = {"claude-code": read("hooks", "hooks.json")["hooks"],
-                 "codex": read(".codex-plugin", "plugin.json")["hooks"]["hooks"]}
+                 "codex": read(".codex-plugin", "plugin.json")["hooks"]["hooks"],
+                 "antigravity": read("hooks.json")["antechamber"]}
         engine = Engine()
         self.addCleanup(engine.close)
         base = {"PATH": "/usr/bin:/bin", "TMPDIR": self.tmp}        # no uv, no uvx on the path
-        for app in ("claude-code", "codex"):
+        for app in ("claude-code", "codex", "antigravity"):
             home = self.connected_home(app, engine)
             env = {**base, "HOME": home}
             server = servers[app]
@@ -299,19 +305,29 @@ class InstalledEntry(unittest.TestCase):
             lines = [json.loads(line) for line in p.stdout.splitlines() if line.strip()]
             self.assertEqual(lines[0]["result"], {"forwarded": "initialize"}, p.stderr)
             self.assertIn(("/mcp", f"Bearer ak_{app}", f"badge_{app}"), engine.seen)
-            for event, what in (("SessionStart", "claim"), ("UserPromptSubmit", "recall")):
-                group = [h for g in hooks[app][event] for h in g["hooks"] if "antechamber-hook" in h["command"]]
+            events = (("SessionStart", "claim"), ("PreInvocation", "recall")) if app == "antigravity" \
+                else (("SessionStart", "claim"), ("UserPromptSubmit", "recall"))
+            for event, what in events:
+                if app == "antigravity":
+                    group = [h for h in hooks[app][event] if "antechamber-hook" in h["command"]]
+                    payload = {"conversationId": f"s-{app}", "invocationNum": 0, "lastUserInput": "zebra",
+                               "hookEventName": event}
+                else:
+                    group = [h for g in hooks[app][event] for h in g["hooks"] if "antechamber-hook" in h["command"]]
+                    payload = {"session_id": f"s-{app}", "prompt": "zebra"}
                 self.assertEqual(len(group), 1, group)
                 began = time.monotonic()
                 p = subprocess.run(["sh", "-c", group[0]["command"]], env=env, cwd=tempfile.mkdtemp(dir=self.tmp),
-                                   capture_output=True, text=True, timeout=30,
-                                   input=json.dumps({"session_id": f"s-{app}", "prompt": "zebra"}))
+                                   capture_output=True, text=True, timeout=30, input=json.dumps(payload))
                 took = time.monotonic() - began
                 self.assertEqual(p.returncode, 0, p.stderr)
                 path = "/antechamber/rooms/claim" if what == "claim" else "/antechamber/recall"
                 self.assertIn((path, f"Bearer ak_{app}", f"badge_{app}"), engine.seen, (app, what, p.stderr))
                 if what == "recall":
                     self.assertIn("zebra plan", p.stdout)
+                    if app == "antigravity":
+                        obj = json.loads(p.stdout)
+                        self.assertEqual(set(obj.keys()), {"injectSteps"})
                     self.assertLess(took, group[0]["timeout"])        # inside the hook's own deadline
         # a source edit: generating again picks it up; the earlier build is unchanged
         init = os.path.join(self.tmp, "src", "antechamber_launch", "__init__.py")
@@ -383,11 +399,11 @@ class PrereleaseFolder(unittest.TestCase):
         plugin = self.gen.write(os.path.join(tmp, "out"), "/src dir")
         self.assertEqual(self.built, ["/src dir"])
         bin_dir = os.path.join(tmp, "out", "env", "bin")
-        for parts in ((".claude-plugin", "plugin.json"), (".mcp.json",)):
+        for parts in ((".claude-plugin", "plugin.json"), (".mcp.json",), ("mcp_config.json",)):
             with open(os.path.join(plugin, *parts)) as f:
                 server = json.load(f)["mcpServers"]["antechamber"]
             self.assertEqual((server["command"], server["args"]), (os.path.join(bin_dir, "antechamber-mcp"), []))
-        for parts in (("hooks", "hooks.json"), (".codex-plugin", "plugin.json")):
+        for parts in (("hooks", "hooks.json"), (".codex-plugin", "plugin.json"), ("hooks.json",)):
             with open(os.path.join(plugin, *parts)) as f:
                 raw = json.dumps(json.load(f))
             self.assertEqual(raw.count(json.dumps(shlex.quote(os.path.join(bin_dir, "antechamber-hook")))[1:-1]), 2)

@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "antechamber": {
+      "command": "uvx",
+      "args": [
+        "--from",
+        "git+https://github.com/SolanceLab/antechamber@v1.5.0",
+        "antechamber-mcp"
+      ],
+      "env": {
+        "ANTECHAMBER_APP": "antigravity"
+      }
+    }
+  }
+}

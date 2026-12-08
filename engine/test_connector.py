@@ -477,6 +477,194 @@ class PluginFiles(unittest.TestCase):
         desc = self.read(".claude-plugin", "plugin.json")["description"]
         self.assertIn(X.run_command(["connect", "claude-code"]), desc)
 
+    def test_antigravity_plugin_manifest_server_and_hooks(self):
+        codex = self.read(".codex-plugin", "plugin.json")
+        agy = self.read(".antigravity-plugin", "plugin.json")
+        for field in ("name", "version", "description", "author", "license", "skills"):
+            self.assertEqual(agy[field], codex[field], field)
+        server = self.read("mcp_config.json")["mcpServers"]["antechamber"]
+        self.assertEqual(server["command"], "uvx")
+        self.assertEqual(server["args"], [
+            "--from", f"git+https://github.com/SolanceLab/antechamber@v{agy['version']}", "antechamber-mcp",
+        ])
+        self.assertEqual(server["env"]["ANTECHAMBER_APP"], "antigravity")
+        hooks = self.read("hooks.json")
+        self.assertIn("antechamber", hooks)
+        spec = hooks["antechamber"]
+        self.assertIsInstance(spec["SessionStart"], list)
+        self.assertIsInstance(spec["PreInvocation"], list)
+        self.assertTrue(all("command" in h and "hooks" not in h for h in spec["SessionStart"]))
+        self.assertTrue(all("command" in h and "hooks" not in h for h in spec["PreInvocation"]))
+        start = json.dumps(spec["SessionStart"])
+        self.assertIn("update_check.py", start)
+        self.assertIn("--app antigravity", start)
+        self.assertIn("antechamber-hook claim --app antigravity", start)
+        pre = spec["PreInvocation"]
+        self.assertEqual(len(pre), 1)
+        self.assertIn("antechamber-hook recall --app antigravity", pre[0]["command"])
+        self.assertLessEqual(pre[0]["timeout"], 3)
+
+    def test_each_manifest_loads_only_its_own_hooks_and_servers(self):
+        # Claude Code: inline mcpServers in .claude-plugin/plugin.json + hooks/hooks.json; never root hooks.json or mcp_config.json
+        claude = self.read(".claude-plugin", "plugin.json")
+        self.assertIsInstance(claude["mcpServers"], dict)
+        self.assertEqual(claude["mcpServers"]["antechamber"]["env"]["ANTECHAMBER_APP"], "claude-code")
+        self.assertNotIn("hooks", claude)
+        claude_hooks = json.dumps(self.read("hooks", "hooks.json"))
+        self.assertIn("--app claude-code", claude_hooks)
+        self.assertNotIn("--app codex", claude_hooks)
+        self.assertNotIn("--app antigravity", claude_hooks)
+
+        # Codex: ./.mcp.json for mcpServers + inline hooks in .codex-plugin/plugin.json; never root hooks.json or mcp_config.json
+        codex = self.read(".codex-plugin", "plugin.json")
+        self.assertEqual(codex["mcpServers"], "./.mcp.json")
+        self.assertEqual(self.read(".mcp.json")["mcpServers"]["antechamber"]["env"]["ANTECHAMBER_APP"], "codex")
+        self.assertIsInstance(codex["hooks"], dict)
+        codex_hooks = json.dumps(codex["hooks"])
+        self.assertIn("--app codex", codex_hooks)
+        self.assertNotIn("--app claude-code", codex_hooks)
+        self.assertNotIn("--app antigravity", codex_hooks)
+
+        # Antigravity: root mcp_config.json + root hooks.json (native plugin does not load .mcp.json or hooks/hooks.json)
+        agy = self.read(".antigravity-plugin", "plugin.json")
+        self.assertNotIn("mcpServers", agy)
+        self.assertNotIn("hooks", agy)
+        self.assertEqual(self.read("mcp_config.json")["mcpServers"]["antechamber"]["env"]["ANTECHAMBER_APP"], "antigravity")
+        agy_hooks = json.dumps(self.read("hooks.json"))
+        self.assertIn("--app antigravity", agy_hooks)
+        self.assertNotIn("--app claude-code", agy_hooks)
+        self.assertNotIn("--app codex", agy_hooks)
+
+
+class AntigravityHooks(Base):
+    def setUp(self):
+        super().setUp()
+        self.agy_setup = K.resolve_setup("antigravity", {}, self.home)
+
+    def agy_keys(self, **kw):
+        return self.keys_for(app="antigravity", **kw)
+
+    def hook(self, what, event, environ=None, keys=None, http=None, app="antigravity"):
+        out = io.StringIO()
+        code = X.hook([what, "--app", app], environ=environ or {}, home=self.home,
+                      keys=keys if keys is not None else self.agy_keys(), http=http,
+                      stdin=io.StringIO(json.dumps(event)), stdout=out)
+        self.assertEqual(code, 0)
+        return out.getvalue()
+
+    def test_detect_app_and_resolve_antigravity(self):
+        self.assertEqual(X.detect_app({"ANTECHAMBER_APP": "antigravity"}), "antigravity")
+        self.assertEqual(X.detect_app({}, "antigravity"), "antigravity")
+        conn = X.resolve({"ANTECHAMBER_APP": "antigravity"}, self.home, self.agy_keys(key="ak_agy"))
+        self.assertEqual(conn.app, "antigravity")
+        self.assertEqual(conn.setup.id, self.agy_setup.id)
+        self.assertEqual(conn.key, "ak_agy")
+
+    def test_claim_reads_conversation_id(self):
+        said = self.hook("claim", {"conversationId": "conv-42", "hookEventName": "SessionStart"})
+        self.assertEqual(said, "")
+        claims = [s for s in self.engine.seen if s["path"] == "/antechamber/rooms/claim"]
+        self.assertEqual(len(claims), 1)
+        self.assertEqual(json.loads(claims[0]["body"]), {"session": "conv-42", "setup": self.agy_setup.id})
+        self.assertEqual(claims[0]["headers"]["Authorization"], "Bearer ak_room_test")
+        self.assertEqual(claims[0]["headers"]["X-Antechamber-Badge"], "badge_a")
+        # snake_case session_id alone is ignored for Antigravity
+        self.engine.seen.clear()
+        self.assertEqual(self.hook("claim", {"session_id": "s-ignored"}), "")
+        self.assertEqual(self.engine.seen, [])
+
+    def test_recall_acts_only_on_invocation_num_zero_and_prints_strict_inject_steps(self):
+        raw = self.hook("recall", {"conversationId": "conv-42", "invocationNum": 0,
+                                   "lastUserInput": "the zebra plan", "hookEventName": "PreInvocation"})
+        said = json.loads(raw)
+        self.assertEqual(set(said.keys()), {"injectSteps"})
+        self.assertEqual(len(said["injectSteps"]), 1)
+        self.assertEqual(set(said["injectSteps"][0].keys()), {"systemMessage"})
+        self.assertEqual(set(said["injectSteps"][0]["systemMessage"].keys()), {"systemMessage"})
+        self.assertIn("zebra plan", said["injectSteps"][0]["systemMessage"]["systemMessage"])
+        get = [s for s in self.engine.seen if s["path"].startswith("/antechamber/recall")][0]
+        self.assertIn("q=the+zebra+plan", get["path"])
+        self.assertEqual(get["headers"]["X-Antechamber-Badge"], "badge_a")
+
+        # invocationNum != 0, missing, bool, string, or wrong hookEventName: nothing printed, no keychain or HTTP
+        for event in (
+            {"invocationNum": 1, "lastUserInput": "zebra", "hookEventName": "PreInvocation"},
+            {"invocationNum": 2, "lastUserInput": "zebra", "hookEventName": "PreInvocation"},
+            {"lastUserInput": "zebra", "hookEventName": "PreInvocation"},
+            {"invocationNum": False, "lastUserInput": "zebra", "hookEventName": "PreInvocation"},
+            {"invocationNum": "0", "lastUserInput": "zebra", "hookEventName": "PreInvocation"},
+            {"invocationNum": 0, "lastUserInput": "zebra", "hookEventName": "PostInvocation"},
+        ):
+            self.engine.seen.clear()
+            keys = self.agy_keys()
+            self.assertEqual(self.hook("recall", event, keys=keys), "", event)
+            self.assertEqual(self.engine.seen, [], event)
+            self.assertEqual(keys.asked, [], event)
+
+    def test_recall_prints_nothing_when_off_empty_or_on_timeout(self):
+        ev = {"invocationNum": 0, "lastUserInput": "zebra", "hookEventName": "PreInvocation"}
+        # off switch
+        keys = Keys()
+        self.assertEqual(self.hook("recall", ev, {"ANTECHAMBER_AUTO_RECALL": "0"}, keys=keys), "")
+        self.assertEqual(self.engine.seen, [])
+        self.assertEqual(keys.asked, [])
+        # empty prompt
+        self.assertEqual(self.hook("recall", {"invocationNum": 0, "lastUserInput": "   "}), "")
+        self.assertEqual(self.engine.seen, [])
+        # empty engine result (no winners, no sealed)
+        class EmptyHttp:
+            def get(self, url, timeout=2, headers=None):
+                return 200, {"winners": []}
+        self.assertEqual(self.hook("recall", ev, http=EmptyHttp()), "")
+        # timeout
+        self.engine.delay = 1.0
+        old = X.HOOK_SECONDS
+        X.HOOK_SECONDS = 0.2
+        try:
+            self.assertEqual(self.hook("recall", ev), "")
+        finally:
+            X.HOOK_SECONDS = old
+
+    def test_claude_and_codex_hook_output_unchanged(self):
+        for app in ("claude-code", "codex"):
+            keys = self.keys_for(app=app)
+            raw = self.hook("recall", {"prompt": "the zebra plan", "hook_event_name": "UserPromptSubmit"},
+                            keys=keys, app=app)
+            said = json.loads(raw)
+            self.assertEqual(set(said.keys()), {"hookSpecificOutput"})
+            self.assertEqual(said["hookSpecificOutput"]["hookEventName"], "UserPromptSubmit")
+            self.assertIn("zebra plan", said["hookSpecificOutput"]["additionalContext"])
+
+    def test_antigravity_update_check_outputs_strict_inject_steps(self):
+        import importlib.util
+        script = os.path.join(ROOT, "plugin", "hooks", "update_check.py")
+        spec = importlib.util.spec_from_file_location("update_check_test", script)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        cache_dir = tempfile.mkdtemp(dir=self.home)
+        env = {"PLUGIN_ROOT": os.path.join(ROOT, "plugin"), "PLUGIN_DATA": cache_dir}
+        out = io.StringIO()
+        with patch.object(mod, "lookup_latest", return_value="9.9.9"):
+            mod.run(["--app", "antigravity", "https://example.invalid/plugin.json", "antechamber"], env, script, out)
+        said = json.loads(out.getvalue())
+        self.assertEqual(set(said.keys()), {"injectSteps"})
+        self.assertEqual(len(said["injectSteps"]), 1)
+        self.assertEqual(set(said["injectSteps"][0].keys()), {"systemMessage"})
+        self.assertEqual(set(said["injectSteps"][0]["systemMessage"].keys()), {"systemMessage"})
+        self.assertIn("9.9.9", said["injectSteps"][0]["systemMessage"]["systemMessage"])
+        # off switch prints nothing
+        out_off = io.StringIO()
+        with patch.object(mod, "lookup_latest", return_value="9.9.9"):
+            mod.run(["--app", "antigravity", "https://example.invalid/plugin.json", "antechamber"],
+                    {**env, "PLUGIN_UPDATE_CHECK": "0"}, script, out_off)
+        self.assertEqual(out_off.getvalue(), "")
+        # Claude Code 2-arg call keeps {"systemMessage": "..."}
+        out_cc = io.StringIO()
+        cc_env = {"CLAUDE_PLUGIN_ROOT": os.path.join(ROOT, "plugin"), "CLAUDE_PLUGIN_DATA": tempfile.mkdtemp(dir=self.home)}
+        with patch.object(mod, "lookup_latest", return_value="9.9.9"):
+            mod.run(["https://example.invalid/plugin.json", "antechamber"], cc_env, script, out_cc)
+        self.assertEqual(set(json.loads(out_cc.getvalue()).keys()), {"systemMessage"})
+
 
 class PinnedCommands(unittest.TestCase):
     def test_run_command_pins_package_version_and_quotes_args(self):
