@@ -22,7 +22,7 @@ from adapters.user_info import SEALED_MARKER, Visibility
 
 CONTRACT = {"id", "name", "app", "kind", "setup", "computer_id", "computer_name", "this_computer", "engine_location",
             "tunnel", "created", "last_seen", "private"}
-LISTED = CONTRACT | {"agents", "shared_key"}   # listRooms also shows each room's agents and marks a shared key
+LISTED = CONTRACT | {"agents", "shared_key", "reconnect_command"}   # listRooms also shows each room's agents, shared key and reconnect line
 
 
 def badge(got, name):
@@ -241,6 +241,9 @@ class Contract(RegistryCase):
         self.assertEqual([r["this_computer"] for r in listed], [True, False, False])
         self.assertEqual({r["engine_location"] for r in listed}, {"local"})
         self.assertEqual(listed[2]["name"], "Phone via tunnel")
+        self.assertEqual(listed[0]["reconnect_command"], rooms.run_command(["connect", "claude-code"]))
+        self.assertEqual(listed[2]["reconnect_command"], rooms.run_command(["connect", "Phone via tunnel"]))
+        self.assertIn("'Phone via tunnel'", listed[2]["reconnect_command"])
         self.assertIsNone(listed[1]["last_seen"])          # "Not seen yet"
         self.reg.identify(laptop["key"])
         seen = {r["id"]: r for r in self.reg.list_rooms(self.owner)}
@@ -294,7 +297,8 @@ class JoinCodes(RegistryCase):
     def test_code_joins_once_with_private_access_off(self):
         made = self.reg.make_join_code(self.owner, "antigravity")
         self.assertEqual(set(made), {"code", "command", "expires_at"})
-        self.assertEqual(made["command"], f'uvx antechamber connect antigravity --join {made["code"]}')
+        self.assertEqual(made["command"], rooms.run_command(["connect", "antigravity", "--join", made["code"]]))
+        self.assertIn("uvx --from git+https://github.com/SolanceLab/antechamber@v", made["command"])
         self.assertEqual(rooms._parse(made["expires_at"]), self.clock.now + 15 * 60)
         joined = self.reg.redeem_join_code(made["code"].lower(), "Travel laptop", agents=["helper"])
         self.assertEqual(joined["room"]["app"], "antigravity")

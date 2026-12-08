@@ -57,7 +57,7 @@ class Stdio(unittest.TestCase):
         p, a = self.run_server([rpc(1, "initialize", protocolVersion="2025-06-18"), rpc(2, "tools/list"),
                                 call(3, "recall", query="zebra")])
         self.assertEqual([t["name"] for t in a[2]["result"]["tools"]], ["antechamber_status"])
-        self.assertIn("uvx antechamber connect claude-code", a[3]["result"]["content"][0]["text"])
+        self.assertIn(K.run_command(["connect", "claude-code"]), a[3]["result"]["content"][0]["text"])
         self.assertNotIn("setup_stores", json.dumps(a))
         self.assertEqual(self.files(), before)            # no index, no settings, no notes: nothing was started
 

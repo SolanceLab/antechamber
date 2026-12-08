@@ -558,7 +558,7 @@ class Join(Case):
         self.assertEqual(http.get(DESK + "/health"), (None, None))       # the engine listens on this computer only
         code = self.code("codex")
         self.assertTrue(code.endswith("@" + DESK), code)                  # the code carries the engine's https address
-        self.assertIn(f"antechamber connect codex --join {code}", self.text())
+        self.assertIn(connect.run_command(["connect", "codex", "--join", code]), self.text())
         self.assertNotIn("--engine", self.text())
         self.assertEqual(self.cli(["connect", "codex", "--join", code], home=home, world=world, http=http, kc=kc), 0)
         self.assertEqual(world.installs, 0)
@@ -1002,19 +1002,19 @@ class Join(Case):
         self.cli(["connect", "claude-code"])
         name = "Phone via tunnel " + "x" * 70 + " one"
         ticket = self.code(name)
-        self.assertIn(f"antechamber connect '{name}' --join {ticket}", self.text())
+        self.assertIn(connect.run_command(["connect", name, "--join", ticket]), self.text())
         self.assertNotIn("connect remote:", self.text())
         home, world, http, kc = self.other_computer()
         wrong = "WRONG@" + ticket.split("@", 1)[1]
         self.assertEqual(self.cli(["connect", name, "--join", wrong], home=home, world=world, http=http, kc=kc), 6)
-        self.assertIn(f"antechamber engine code '{name}'", self.out[-1])
+        self.assertIn(connect.run_command(["engine", "code", name]), self.out[-1])
         self.assertEqual(connect.main(["connect", name, "--join", ticket], home=home, run=world.run,
                                       http=http, keychain=kc, system="darwin", say=self.out.append,
                                       sleep=lambda s: None, uid=501, interactive=False, health_timeout=1), 0)
         self.assertIsNotNone(self.stored(connect.parse_app(name)[0], kc))
         other_name = name + " two"
         self.assertEqual(self.cli(["connect", other_name], home=home, world=world, http=http, kc=kc), 4)
-        self.assertIn(f"antechamber engine code '{other_name}'", self.out[-1])
+        self.assertIn(connect.run_command(["engine", "code", other_name]), self.out[-1])
 
     def test_engine_code_needs_the_owner_credential(self):
         self.assertEqual(self.cli(["engine", "code"]), 4)
@@ -1308,7 +1308,7 @@ class Setups(Case):
         self.assertEqual(self.cli(["connect", "claude-code"]), 0)
         self.assertEqual(self.stored("claude-code")["room"], room)
         self.assertTrue(self.reg().identify(self.stored("claude-code")["key"]).private)
-        self.assertIn(f"It can see your private facts. To switch that off: antechamber room private {room} off",
+        self.assertIn(f"It can see your private facts. To switch that off: {connect.run_command(['room', 'private', room, 'off'])}",
                       self.text())
         self.assertNotIn("can't see your private facts", self.text())
 
@@ -1323,12 +1323,12 @@ class Setups(Case):
                 self.out.clear()
                 self.assertEqual(self.cli(args, home=home, world=world, http=http, kc=kc), 0)
                 if on:
-                    self.assertIn(f"It can see your private facts. To switch that off: antechamber room private "
-                                  f"{room} off", self.text())
+                    self.assertIn(f"It can see your private facts. To switch that off: "
+                                  f"{connect.run_command(['room', 'private', room, 'off'])}", self.text())
                     self.assertNotIn("can't see your private facts", self.text())
                 else:
-                    self.assertIn(f"{connect.PRIVATE_OFF} To switch it on: antechamber room private {room} on",
-                                  self.text())
+                    self.assertIn(f"{connect.PRIVATE_OFF} To switch it on: "
+                                  f"{connect.run_command(['room', 'private', room, 'on'])}", self.text())
 
     def test_the_already_connected_join_shows_the_shared_key_warning(self):
         self.cli(["connect", "claude-code"])

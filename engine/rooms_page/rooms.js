@@ -79,18 +79,19 @@
     return APP_LABELS[slug] || slug;
   }
 
-  function cliApp(room) {
-    const raw = String((room && room.app) || "").trim();
-    if ((room && room.kind === "remote") || raw.startsWith("remote:")) {
-      const name = String((room && room.name) || raw).trim();
-      return /[\s"'\\$`]/.test(name) ? `'${name.replace(/'/g, "'\\''")}'` : name;
-    }
-    return raw;
-  }
-
   function getCsrf() {
     const el = document.querySelector('meta[name="antechamber-csrf"]');
     return el ? (el.getAttribute("content") || "") : "";
+  }
+
+  function getRoomsCommand() {
+    const el = document.querySelector('meta[name="antechamber-rooms-command"]');
+    return el ? (el.getAttribute("content") || "").trim() : "";
+  }
+
+  function signedOutText(lead, tail) {
+    const cmd = getRoomsCommand();
+    return cmd ? `${lead} Run ${cmd} on this computer ${tail}` : `${lead} Open Rooms again from this computer's terminal.`;
   }
 
   function setCsrf(value) {
@@ -204,8 +205,10 @@
       return false;
     }
     st.signedOut = true;
-    st.signedOutMessage =
-      "This sign-in link has expired or was already used. Run antechamber rooms on this computer to open a new one.";
+    st.signedOutMessage = signedOutText(
+      "This sign-in link has expired or was already used.",
+      "to open a new one."
+    );
     st.loading = false;
     render();
     return false;
@@ -246,8 +249,10 @@
       st.loading = false;
       if (err && err.kind === "auth") {
         st.signedOut = true;
-        st.signedOutMessage =
-          "Your Rooms session has ended or wasn't opened from the terminal. Run antechamber rooms on this computer to open it.";
+        st.signedOutMessage = signedOutText(
+          "Your Rooms session has ended or wasn't opened from the terminal.",
+          "to open it."
+        );
       } else {
         st.engineDown = true;
       }
@@ -333,14 +338,13 @@
     const isCancelConfirm = st.confirmCancel === room.id;
     const lastOnHere =
       room.this_computer && st.rooms.filter((r) => r.this_computer).length === 1;
-    const cmdApp = cliApp(room);
     const computerLabel =
       room.computer_name ||
       (room.this_computer ? st.engine.computer_name || "this computer" : "that computer");
     const cancelBodyHtml =
       `${esc(appDisplay(room.app))} will stop reaching your notes at once: no searching, no recall, no new notes from it. ` +
-      `Notes it already wrote stay. To use it again, run <code class="code-inline">uvx antechamber connect ${esc(
-        cmdApp
+      `Notes it already wrote stay. To use it again, run <code class="code-inline">${esc(
+        room.reconnect_command || ""
       )}</code> on ${esc(computerLabel)}; it gets a new key and you choose its agents again.` +
       (lastOnHere
         ? " This is the last app on this computer. The engine keeps running. To stop it, uninstall."
@@ -661,8 +665,7 @@
       panel.hidden = false;
       panel.innerHTML = `<section class="panel">
         <p role="alert" class="meta">${esc(
-          st.signedOutMessage ||
-            "Your Rooms session has ended. Run antechamber rooms on this computer to open it."
+          st.signedOutMessage || signedOutText("Your Rooms session has ended.", "to open it.")
         )}</p>
       </section>`;
       Object.values(panels).forEach((p) => {
@@ -715,8 +718,7 @@
   function handleActionError(err) {
     if (err && err.kind === "auth") {
       st.signedOut = true;
-      st.signedOutMessage =
-        "Your Rooms session has ended. Run antechamber rooms on this computer to open it again.";
+      st.signedOutMessage = signedOutText("Your Rooms session has ended.", "to open it again.");
       render();
     } else if (err && err.kind === "network") {
       st.engineDown = true;
@@ -898,15 +900,9 @@
       render();
       try {
         const made = await api("POST", "/antechamber/rooms/code", { app: st.codeApp });
-        const rawCmd = String(made.command || "").trim();
-        const command = rawCmd.startsWith("uvx antechamber ")
-          ? rawCmd
-          : rawCmd.startsWith("connect ")
-            ? `uvx antechamber ${rawCmd}`
-            : `uvx antechamber connect ${st.codeApp} --join ${made.code}`;
         st.code = {
           code: made.code,
-          command,
+          command: String(made.command || "").trim(),
           expires_at: made.expires_at,
           expired: false,
         };

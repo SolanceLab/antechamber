@@ -4,15 +4,19 @@ on 127.0.0.1, never the real keychain, service manager or network."""
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import tomllib
 import unittest
+from unittest.mock import patch
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import cli_cmd
 import connect as K
 import connector as X
 
@@ -147,7 +151,8 @@ class Forwarder(Base):
     def test_not_connected_says_how_and_exposes_one_tool(self):
         env = {"ANTECHAMBER_APP": "codex"}
         out, err = self.run_mcp([INIT, LIST, CALL], env, Keys())
-        want = "Antechamber is not connected in this app yet. Run once in a terminal: uvx antechamber connect codex"
+        want = f"Antechamber is not connected in this app yet. Run once in a terminal: {X.run_command(['connect', 'codex'])}"
+        self.assertIn(f"uvx --from git+https://github.com/SolanceLab/antechamber@v{cli_cmd.package_version()} antechamber connect codex", want)
         self.assertEqual(err.splitlines()[0], "antechamber: " + want)
         self.assertIn("result", out[0])
         self.assertEqual([t["name"] for t in out[1]["result"]["tools"]], ["antechamber_status"])
@@ -158,6 +163,7 @@ class Forwarder(Base):
         self.engine.status["/mcp"] = 401
         out, _ = self.run_mcp([CALL], {"ANTECHAMBER_APP": "claude-code"}, self.keys_for())
         self.assertIn("disconnected", out[0]["result"]["content"][0]["text"])
+        self.assertIn(X.run_command(["connect", "claude-code"]), out[0]["result"]["content"][0]["text"])
         self.assertTrue(out[0]["result"]["isError"])
 
     def test_engine_down_starts_the_installed_service_and_waits(self):
@@ -171,12 +177,14 @@ class Forwarder(Base):
         out, err = self.run_mcp([CALL], env, self.keys_for(), run=lambda cmd: ran.append(cmd) or 0)
         self.assertTrue(ran and ran[0][:2] == ["launchctl", "kickstart"], ran)
         self.assertIn("isn't answering", out[0]["result"]["content"][0]["text"])
+        self.assertIn(X.run_command(["connect", "claude-code"]), out[0]["result"]["content"][0]["text"])
         self.assertIn(url.rsplit(":", 1)[0], err)
 
     def test_engine_down_without_service_runs_nothing(self):
         self.engine.close()
         out, _ = self.run_mcp([CALL], {"ANTECHAMBER_APP": "claude-code"}, self.keys_for())
         self.assertIn("isn't answering", out[0]["result"]["content"][0]["text"])
+        self.assertIn(X.run_command(["connect", "claude-code"]), out[0]["result"]["content"][0]["text"])
 
 
     def test_note_is_said_once_and_no_badge_header_is_sent(self):
@@ -466,6 +474,48 @@ class PluginFiles(unittest.TestCase):
         self.assertIn("CODEX_HOME", server["env_vars"])
         claude = self.read(".claude-plugin", "plugin.json")["mcpServers"]["antechamber"]
         self.assertEqual(claude["env"]["ANTECHAMBER_APP"], "claude-code")
+        desc = self.read(".claude-plugin", "plugin.json")["description"]
+        self.assertIn(X.run_command(["connect", "claude-code"]), desc)
+
+
+class PinnedCommands(unittest.TestCase):
+    def test_run_command_pins_package_version_and_quotes_args(self):
+        with open(os.path.join(ROOT, "pyproject.toml"), "rb") as f:
+            ver = tomllib.load(f)["project"]["version"]
+        self.assertEqual(cli_cmd.package_version(), ver)
+        self.assertEqual(
+            cli_cmd.run_command(["connect", "codex"]),
+            f"uvx --from git+https://github.com/SolanceLab/antechamber@v{ver} antechamber connect codex",
+        )
+        self.assertEqual(
+            cli_cmd.run_command(["connect", "Phone via tunnel"]),
+            f"uvx --from git+https://github.com/SolanceLab/antechamber@v{ver} antechamber connect 'Phone via tunnel'",
+        )
+        with patch("importlib.metadata.version", return_value="9.8.7"):
+            self.assertEqual(
+                cli_cmd.run_command(["connect", "claude-code"]),
+                "uvx --from git+https://github.com/SolanceLab/antechamber@v9.8.7 antechamber connect claude-code",
+            )
+
+    def test_no_file_outside_tests_contains_unpinned_uvx_antechamber(self):
+        skip_dirs = {".git", "build", "__pycache__", ".venv", ".pytest_cache", "tests"}
+        bad = []
+        pattern = re.compile(r"\buvx\s+antechamber\b")
+        for dirpath, dirnames, filenames in os.walk(ROOT):
+            dirnames[:] = [d for d in dirnames if d not in skip_dirs and not d.endswith(".egg-info")]
+            rel_dir = os.path.relpath(dirpath, ROOT)
+            for name in filenames:
+                if rel_dir == "engine" and name.startswith("test_"):
+                    continue
+                path = os.path.join(dirpath, name)
+                try:
+                    with open(path, encoding="utf-8") as f:
+                        text = f.read()
+                except (OSError, UnicodeDecodeError):
+                    continue
+                if pattern.search(text):
+                    bad.append(os.path.relpath(path, ROOT))
+        self.assertEqual(bad, [], f"unpinned `uvx antechamber` found in: {bad}")
 
 
 if __name__ == "__main__":

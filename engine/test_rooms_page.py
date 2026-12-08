@@ -141,6 +141,7 @@ class LocalOnlyServing(RoomsPageCase):
         self.assertEqual(anon["status"], 200)
         html_anon = anon["body"].decode("utf-8")
         self.assertIn('<meta name="antechamber-csrf" content="">', html_anon)
+        self.assertIn(f'<meta name="antechamber-rooms-command" content="{rooms.run_command(["rooms"])}">', html_anon)
         # Authenticated GET (reload): populates CSRF meta, still contains zero keys/tokens/cookies
         authed = _dispatch("GET", "/antechamber/rooms/page", headers={"Cookie": cookie})
         self.assertEqual(authed["status"], 200)
@@ -256,6 +257,7 @@ class PageActionsUseExistingOwnerRoutes(RoomsPageCase):
         body = json.loads(r["body"])
         self.assertEqual(len(body["rooms"]), 1)
         self.assertTrue(body["rooms"][0]["shared_key"])
+        self.assertEqual(body["rooms"][0]["reconnect_command"], rooms.run_command(["connect", "claude-code"]))
         self.assertEqual(body["engine"]["computer_name"], "Desk Mac")
 
         # 2. Switch private access on & off
@@ -269,7 +271,7 @@ class PageActionsUseExistingOwnerRoutes(RoomsPageCase):
         self.assertEqual(r["status"], 200)
         code_obj = json.loads(r["body"])
         self.assertEqual(set(code_obj), {"code", "command", "expires_at"})
-        self.assertEqual(code_obj["command"], f'uvx antechamber connect antigravity --join {code_obj["code"]}')
+        self.assertEqual(code_obj["command"], rooms.run_command(["connect", "antigravity", "--join", code_obj["code"]]))
         joined = self.reg.redeem_join_code(code_obj["code"], "Travel laptop", agents=["Pip"])
         pip_id = joined["agents"][0]["id"]
 
@@ -469,7 +471,16 @@ class StaticPageChecks(unittest.TestCase):
         self.assertIn("Computer:", js)
         self.assertIn("Connected", js)
         self.assertIn("Last seen", js)
-        self.assertIn("uvx antechamber connect", js)
+        # Page source builds no commands itself; it renders what the engine sends
+        self.assertNotIn("uvx", js)
+        self.assertNotIn("uvx", html)
+        self.assertNotIn("antechamber connect", js)
+        self.assertNotIn("antechamber rooms", js)
+        self.assertNotIn("--join", js)
+        self.assertNotIn("cliApp", js)
+        self.assertIn("room.reconnect_command", js)
+        self.assertIn("made.command", js)
+        self.assertIn('name="antechamber-rooms-command"', html)
         self.assertNotIn("connect it again and it gets a new key", js)
         self.assertIn("it gets a new key and you choose its agents again.", js)
         self.assertIn("No rooms are connected.", js)

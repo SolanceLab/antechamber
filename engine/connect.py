@@ -57,6 +57,7 @@ import urllib.request
 import uuid
 import webbrowser
 
+from cli_cmd import run_command
 import rooms
 
 KEYCHAIN_SERVICE = "antechamber"
@@ -847,7 +848,7 @@ class Setup:
         service = self._need_service()
         self.say(f"The engine on this computer {why}; restarting it.")
         if not os.path.exists(self.paths.settings):
-            raise Stop(f"The engine's settings file is missing ({self.paths.settings}). Run antechamber uninstall, "
+            raise Stop(f"The engine's settings file is missing ({self.paths.settings}). Run {run_command(['uninstall'])}, "
                        "then connect again; your notes are kept.")
         if service.installed():
             service.restart()
@@ -872,7 +873,7 @@ class Setup:
         original = app
         app, kind, room_name = parse_app(app)
         setup = self.setup_of(app)
-        typed = cli_app(app, original.strip() if room_name else None)
+        raw_app = original.strip() if room_name else app
         chosen = [a.strip() for a in agents if a and a.strip()] + \
                  [{"new": a.strip()} for a in new_agents if a and a.strip()]
         self._agents_given = bool(chosen)
@@ -883,14 +884,14 @@ class Setup:
         with self._locked():
             state = self._state()
             if join:
-                return self._join(state, app, setup, room_name, join, engine, agents, plugin, typed)
+                return self._join(state, app, setup, room_name, join, engine, agents, plugin, raw_app)
             url = state.get("engine") or self.local_url(state)
             if state.get("role") == "joined":
                 if not self._stored(app, setup, raw=True):
                     raise Stop(f"This computer joined an engine on another computer. To add {app_label(app)}, run "
-                               f"antechamber engine code {typed} on that computer, then connect again here with --join "
+                               f"{run_command(['engine', 'code', raw_app])} on that computer, then connect again here with --join "
                                "and the code.", 4)
-                return self._reuse(state, app, setup, plugin, typed)
+                return self._reuse(state, app, setup, plugin, raw_app)
             owner = self.keys.get("owner")
             health = self.answers(url)
             here = self._engine_here(state)
@@ -904,7 +905,7 @@ class Setup:
                 raise Stop(OLD_SERVICE.format(url=url), 4)
             if here and not owner:
                 raise Stop(f"The engine on this computer is set up, but its owner credential is missing from "
-                           f"{self.keys.where}, so no app can be added. Run antechamber uninstall (your notes are "
+                           f"{self.keys.where}, so no app can be added. Run {run_command(['uninstall'])} (your notes are "
                            "kept), then connect again.", 4)
             if health is None or health.get("ok") is not True:
                 if here:
@@ -912,7 +913,7 @@ class Setup:
                 elif health is not None:
                     raise Stop(f"An Antechamber engine is already running at {url}, but this computer doesn't hold "
                                "its owner credential, so it can't add a key here. Get a join code from the computer "
-                               "that set it up (antechamber engine code), then run connect again with --join and the "
+                               f"that set it up ({run_command(['engine', 'code'])}), then run connect again with --join and the "
                                "code.", 4)
                 else:
                     if not owner and self.interactive and where is None:
@@ -922,8 +923,8 @@ class Setup:
                             "  2  Join an engine you already run on another computer, with a code from it\n"
                             "Type 1 or 2: ", {"1", "2"})
                         if pick == "2":
-                            code = self.ask("Join code (the whole code from antechamber engine code): ").strip()
-                            return self._join(state, app, setup, room_name, code, engine, agents, plugin, typed)
+                            code = self.ask(f"Join code (the whole code from {run_command(['engine', 'code'])}): ").strip()
+                            return self._join(state, app, setup, room_name, code, engine, agents, plugin, raw_app)
                     if where is None:
                         where = self._ask_choice("Run the engine on this computer (local) or in the cloud? "
                                                  "Type local or cloud: ", {"local", "cloud"}) if self.interactive else "local"
@@ -936,7 +937,7 @@ class Setup:
             elif not owner:
                 raise Stop(f"An Antechamber engine is already running at {url}, but this computer doesn't hold its "
                            "owner credential, so it can't add a key here. Get a join code from the computer that "
-                           "set it up (antechamber engine code), then run connect again with --join and the code.", 4)
+                           f"set it up ({run_command(['engine', 'code'])}), then run connect again with --join and the code.", 4)
             if here:
                 try:
                     rooms.Registry(self.paths.rooms).reopen(owner)
@@ -1119,8 +1120,8 @@ class Setup:
     def _private_line(room_id, on):
         """The room's actual private switch, with the command that flips it."""
         if on:
-            return f"It can see your private facts. To switch that off: antechamber room private {room_id} off"
-        return f"{PRIVATE_OFF} To switch it on: antechamber room private {room_id} on"
+            return f"It can see your private facts. To switch that off: {run_command(['room', 'private', room_id, 'off'])}"
+        return f"{PRIVATE_OFF} To switch it on: {run_command(['room', 'private', room_id, 'on'])}"
 
     def _say_private_now(self, stored):
         """A reconnect reports the switch as the engine has it (an engine too old to say is left unmentioned)."""
@@ -1149,9 +1150,9 @@ class Setup:
             raise Stop(f"The engine at {url} answers but isn't ready (it may still be reading notes, or its settings "
                        "need fixing on its own computer). Nothing was changed; try again in a few minutes.", 5)
 
-    def _disconnected(self, app, typed):
+    def _disconnected(self, app, raw_app):
         return Stop(f"{app_label(app)} was disconnected from the engine, so its key no longer works. Get a new code "
-                    f"with antechamber engine code {typed} on the engine's computer, then run connect again here with "
+                    f"with {run_command(['engine', 'code', raw_app])} on the engine's computer, then run connect again here with "
                     "--join and the code.", 4)
 
     def _reuse(self, state, app, setup, plugin, typed):
@@ -1248,9 +1249,9 @@ class Setup:
         if allowed:
             reg.set_room_private(owner, room["id"], True)
             self.say(f"{said}{room['name']} can see your private facts. To switch that off: "
-                     f"antechamber room private {room['id']} off")
+                     f"{run_command(['room', 'private', room['id'], 'off'])}")
         else:
-            self.say(f"{said}{PRIVATE_OFF} To switch it on: antechamber room private {room['id']} on")
+            self.say(f"{said}{PRIVATE_OFF} To switch it on: {run_command(['room', 'private', room['id'], 'on'])}")
         return True
 
     def _pick_agents(self, reg, owner, app, default):
@@ -1287,7 +1288,7 @@ class Setup:
             self.say(f"Pick numbers from 1 to {len(existing)}, or type a new name.")
         raise Stop("No choice made; nothing was changed.")
 
-    def _join(self, state, app, setup, room_name, code, engine, agents, plugin, typed):
+    def _join(self, state, app, setup, room_name, code, engine, agents, plugin, raw_app):
         code, _, address = str(code or "").strip().partition("@")
         code, address = code.strip(), address.strip()
         if not code:
@@ -1296,11 +1297,11 @@ class Setup:
             address = "https://" + address
         url = (engine or address or (state.get("engine") if state.get("role") else "") or "").rstrip("/")
         if not url:
-            raise Stop("This code has no engine address. Use the whole code printed by antechamber engine code "
+            raise Stop(f"This code has no engine address. Use the whole code printed by {run_command(['engine', 'code'])} "
                        "(it ends with @ and the engine's address); nothing was changed.", 5)
         if not _safe_address(url):
             raise Stop(f"{url} isn't an encrypted (https) address, so the code and the key would cross the network "
-                       "in plain text. Use the https address from antechamber engine code; nothing was changed.", 5)
+                       f"in plain text. Use the https address from {run_command(['engine', 'code'])}; nothing was changed.", 5)
         stored = self._stored(app, setup)
         if stored:
             status = self._key_status(stored)
@@ -1332,7 +1333,7 @@ class Setup:
                 raise Stop(f"The engine at {url} is shutting down, so it can't take a new app. The code was not used "
                            "and nothing was changed here.", 6)
             raise Stop(f"The engine refused the code ({reason or 'no answer'}). Nothing was changed. Get a new code "
-                       f"with antechamber engine code {typed} on the engine's computer.", 6)
+                       f"with {run_command(['engine', 'code', raw_app])} on the engine's computer.", 6)
         stored = {"key": body["key"], "badges": body.get("badges") or {}, "agents": _agent_ids(body.get("agents")),
                   "room": body["room"]["id"], "engine": url}
         self.keys.set(key_name(app, setup.id), json.dumps(stored))
@@ -1401,7 +1402,7 @@ class Setup:
         except (KeyError, IndexError, TypeError):
             text = None
         if text is None:
-            raise Stop("The engine on this computer didn't answer. Check it is running (antechamber connect sets it "
+            raise Stop(f"The engine on this computer didn't answer. Check it is running ({run_command(['connect'])} sets it "
                        "up), then try again.", 5)
         self.say(text)
         return 0
@@ -1412,7 +1413,7 @@ class Setup:
         agents = [a.strip() for part in agents for a in str(part).split(",") if a.strip()]
         original = app
         app, _, room_name = parse_app(app)
-        typed = cli_app(app, original.strip() if room_name else None)
+        raw_app = original.strip() if room_name else app
         self.keys.check()
         owner = self.keys.get("owner")
         if not owner or not os.path.exists(self.paths.rooms):
@@ -1423,7 +1424,7 @@ class Setup:
             url = self.local_url(state)
             health = self.answers(url)
             if not (self.service and self.service.installed()) or health is None:
-                raise Stop(f"The engine isn't running on this computer. Run antechamber connect {typed} here first, then "
+                raise Stop(f"The engine isn't running on this computer. Run {run_command(['connect', raw_app])} here first, then "
                            "ask for a code again.", 5)
             address = self._public_url()
             reg = rooms.Registry(self.paths.rooms)
@@ -1439,7 +1440,7 @@ class Setup:
         if carried:
             self.say("The new room carries " + ", ".join(f"{a['name']} ({a['id']})" for a in carried) +
                      ". Any other agent it names starts new, with its own journal.")
-        self.say(f"On the other computer, run: antechamber connect {typed} --join {ticket}")
+        self.say(f"On the other computer, run: {run_command(['connect', raw_app, '--join', ticket])}")
         self.say("The new room can't see your private facts until you switch it on.")
         return 0
 
@@ -1474,12 +1475,12 @@ class Setup:
             raise Stop("The engine refused this computer's owner credential.", 4)
         token = body.get("token") if status == 200 and isinstance(body, dict) else None
         if not isinstance(token, str) or not token:
-            raise Stop("The engine on this computer didn't answer. Check it is running (antechamber connect sets it "
+            raise Stop(f"The engine on this computer didn't answer. Check it is running ({run_command(['connect'])} sets it "
                        "up), then try again.", 5)
         page_url = f"{url}/antechamber/rooms/page"
         opened = self.open_url(f"{page_url}#t={token}")
         if opened is False:
-            raise Stop("Couldn't open a browser automatically. Run antechamber rooms in a desktop session.", 1)
+            raise Stop(f"Couldn't open a browser automatically. Run {run_command(['rooms'])} in a desktop session.", 1)
         self.say(f"Opened the Rooms page ({page_url}).")
         return 0
 
@@ -1558,7 +1559,7 @@ class Setup:
                         self.service.remove()
                 if stop:
                     self.say("That was the engine's last key, so its background service was stopped and removed. "
-                             f"Your notes are still in {self.paths.notes}; run antechamber uninstall to remove the "
+                             f"Your notes are still in {self.paths.notes}; run {run_command(['uninstall'])} to remove the "
                              "settings too.")
                 else:
                     self.say("Another app joined the engine meanwhile, so its background service keeps running.")
@@ -1586,7 +1587,7 @@ class Setup:
 
     def uninstall(self, delete_notes=False, yes=False):
         if delete_notes and not yes and not self.interactive:
-            raise Stop("Deleting notes needs a confirmation: run antechamber uninstall --delete-notes --yes.")
+            raise Stop(f"Deleting notes needs a confirmation: run {run_command(['uninstall', '--delete-notes', '--yes'])}.")
         if delete_notes and not yes:
             if self.ask(f"This deletes every note in {self.paths.notes} for good. Type delete to go on: ").strip() != "delete":
                 raise Stop("Not confirmed; nothing was changed.")
@@ -1625,7 +1626,7 @@ class Setup:
                 self.say(f"Deleted the notes in {self.paths.notes}.")
             elif os.path.isdir(self.paths.notes):
                 self.say(f"Your notes are kept in {self.paths.notes}. To delete them too, run: "
-                         "antechamber uninstall --delete-notes")
+                         f"{run_command(['uninstall', '--delete-notes'])}")
         # connect.lock and rooms.json.lock are kept: a command already waiting on one holds that very file, and a
         # new file in its place would let the next command run beside it. They are empty.
         return 0

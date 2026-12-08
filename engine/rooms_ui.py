@@ -15,12 +15,14 @@ Sign-in flow:
    No token or key ever appears in a URL query, a log line or the page HTML.
 Standard library only."""
 import hashlib
+import html as _html
 import json
 import os
 import secrets
 import threading
 import time
 
+from cli_cmd import run_command
 import remote_access
 import rooms
 
@@ -30,6 +32,7 @@ SESSION_PREFIX = "ak_psess_"
 TOKEN_PREFIX = "ak_ptok_"
 PAGE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "rooms_page")
 SESSION_TTL = 12 * 3600       # 12 hours
+_ROOMS_CMD_META = '<meta name="antechamber-rooms-command" content="">'
 CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "
        "base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
 COOKIE_NAME = "antechamber_rooms"
@@ -222,6 +225,8 @@ def _serve_html(h, qs):
             csrf = ""
     if csrf:
         raw = raw.replace(_CSRF_META, f'<meta name="antechamber-csrf" content="{csrf}">', 1)
+    rooms_cmd = _html.escape(run_command(["rooms"]), quote=True)
+    raw = raw.replace(_ROOMS_CMD_META, f'<meta name="antechamber-rooms-command" content="{rooms_cmd}">', 1)
     headers = (
         ("Cache-Control", "no-store"),
         ("X-Content-Type-Options", "nosniff"),

@@ -184,11 +184,12 @@ class InstalledEntry(unittest.TestCase):
             p, _ = self.run_exe(self.home(), [flag])
             self.assertEqual(p.returncode, 0, p.stderr)
             self.assertIn("usage: antechamber-mcp", p.stdout)
+            self.assertIn(K.run_command(["connect", "claude-code"]), p.stdout)
 
     def test_handshake_before_connect_says_how_to_connect(self):
         p, out = self.run_exe(self.home(), messages=[INIT, RECALL])
         self.assertIn("result", out[0], p.stderr)
-        self.assertIn("uvx antechamber connect claude-code", json.dumps(out[1]))
+        self.assertIn(K.run_command(["connect", "claude-code"]), json.dumps(out[1]))
         self.assertIn("not connected in this app yet", p.stderr.splitlines()[0])
 
     def test_service_config_is_never_read(self):

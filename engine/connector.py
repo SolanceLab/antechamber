@@ -27,13 +27,12 @@ import threading
 import time
 import urllib.parse
 
+from cli_cmd import run_command
 import connect as K
 
 PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
 HOOK_SECONDS = 3.0         # the whole recall hook, keychain included
 PROMPT_CAP = 2000
-DOWN = ("The Antechamber engine on this computer isn't answering. Run once in a terminal: "
-        "uvx antechamber connect {app}")
 RECALL_LIMIT = 5
 STDIN_CAP = 1_000_000
 FORWARD_SECONDS = 120.0    # one forwarded MCP message
@@ -44,11 +43,18 @@ CLAIM_SECONDS = 8.0        # the whole claim hook, starting the service included
 STATUS_TOOL = {"name": "antechamber_status",
                "description": "Antechamber is not connected in this app yet. Call this to see how to connect it.",
                "inputSchema": {"type": "object", "properties": {}}}
-DISCONNECTED = "This app was disconnected from Antechamber. Run once in a terminal: uvx antechamber connect {app}"
+
+
+def down_message(app):
+    return f"The Antechamber engine on this computer isn't answering. Run once in a terminal: {run_command(['connect', app])}"
+
+
+def disconnected_message(app):
+    return f"This app was disconnected from Antechamber. Run once in a terminal: {run_command(['connect', app])}"
 
 
 def not_connected(app):
-    return f"Antechamber is not connected in this app yet. Run once in a terminal: uvx antechamber connect {app}"
+    return f"Antechamber is not connected in this app yet. Run once in a terminal: {run_command(['connect', app])}"
 
 
 def detect_app(environ, hint=None):
@@ -271,9 +277,9 @@ class Forwarder:
             return None
         app = self.conn.app
         if status == 401:
-            text = DISCONNECTED.format(app=app)
+            text = disconnected_message(app)
         elif status is None:
-            text = DOWN.format(app=app)
+            text = down_message(app)
         else:
             text = f"The Antechamber engine answered {status}."
         self.log(text)
@@ -312,7 +318,7 @@ def main(environ=None, home=None, keys=None, http=None, run=None, system=None, s
         if conn.note:
             log(conn.note)
         if not ensure_engine(conn, http, home, run, system, sleep):
-            log(DOWN.format(app=conn.app))
+            log(down_message(conn.app))
     Forwarder(conn, http, home, run, system, sleep, log).serve(stdin, stdout)
 
 

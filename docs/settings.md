@@ -2,7 +2,7 @@
 
 [← back to the README](../README.md)
 
-The service reads one settings file: `~/.config/antechamber/config.toml` (the plugin uses `plugin.toml` beside it), or wherever `$ANTECHAMBER_CONFIG` points. Start from [antechamber.example.toml](../antechamber.example.toml).
+The service reads one settings file: `~/.config/antechamber/config.toml` (the plugin uses `plugin.toml` beside it), or wherever `$ANTECHAMBER_CONFIG` points. Start from [antechamber.example.toml](../antechamber.example.toml). To run the `antechamber` commands below on a clean machine, install the command once with `uv tool install git+https://github.com/SolanceLab/antechamber@v1.5.0` (or run them with `uvx --from git+https://github.com/SolanceLab/antechamber@v1.5.0 antechamber …`).
 
 | Section | What it sets |
 |---|---|

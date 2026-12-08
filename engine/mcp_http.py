@@ -13,6 +13,7 @@ Standard library only."""
 import json
 import os
 
+from cli_cmd import run_command
 import config as C
 import antechamber_recall
 import remote_access
@@ -68,7 +69,8 @@ OPEN_ITEM = {
 TOOLS = [TOOL, SEARCH_STORE, OPEN_ITEM]
 
 
-RETIRED = "a room key is required: run antechamber connect (the shared key and channel keys were retired)"
+def _retired_message():
+    return f"a room key is required: run {run_command(['connect'])} (the shared key and channel keys were retired)"
 
 
 def format_winners(out):
@@ -265,8 +267,8 @@ def route_mcp(h):
         # no room key and no owner credential: the retired shared key, a channel key, a verified Access identity on
         # its own, or nothing at all. Refused at every door; an engine with no registry yet says how to set one up.
         if not remote and not _rooms_exist():
-            return _reply(h, 503, {"error": "MCP is off: run antechamber connect to make a room key"})
-        return _reply(h, 401, {"error": RETIRED if header.strip() else "unauthorized"})
+            return _reply(h, 503, {"error": f"MCP is off: run {run_command(['connect'])} to make a room key"})
+        return _reply(h, 401, {"error": _retired_message() if header.strip() else "unauthorized"})
     try:
         size = int(h.headers.get("Content-Length") or 0)
         if size < 0:
