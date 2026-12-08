@@ -13,6 +13,7 @@ import threading
 import time
 import tomllib
 import unittest
+import urllib.parse
 from unittest.mock import patch
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -170,9 +171,8 @@ class Forwarder(Base):
         env = {"ANTECHAMBER_APP": "claude-code"}
         url = self.engine.url
         self.engine.close()               # nothing answers at the stored address
-        svc = K.Launchd(K.Paths(self.home), None, 501)
-        os.makedirs(os.path.dirname(svc.file))
-        open(svc.file, "w").close()
+        svc = K.Launchd(K.Paths(self.home), lambda cmd: 0, 501)
+        svc.install(*K.service_program(K.Paths(self.home)))
         ran = []
         out, err = self.run_mcp([CALL], env, self.keys_for(), run=lambda cmd: ran.append(cmd) or 0)
         self.assertTrue(ran and ran[0][:2] == ["launchctl", "kickstart"], ran)
@@ -372,9 +372,8 @@ class Sessions(Base):
         return out.getvalue()
 
     def service(self):
-        svc = K.Launchd(K.Paths(self.home), None, 501)
-        os.makedirs(os.path.dirname(svc.file))
-        open(svc.file, "w").close()
+        svc = K.Launchd(K.Paths(self.home), lambda cmd: 0, 501)
+        svc.install(*K.service_program(K.Paths(self.home)))
 
     def claims(self, http):
         return [h for m, u, h in http.seen if m == "POST" and u.endswith("/antechamber/rooms/claim")]
@@ -704,6 +703,141 @@ class PinnedCommands(unittest.TestCase):
                 if pattern.search(text):
                     bad.append(os.path.relpath(path, ROOT))
         self.assertEqual(bad, [], f"unpinned `uvx antechamber` found in: {bad}")
+
+
+class ServiceSyncAndAutoRecallProbes(Base):
+    def test_connector_rewrites_on_missing_program_and_changed_version_not_when_unchanged(self):
+        paths = K.Paths(self.home)
+        svc = K.Launchd(paths, lambda cmd: 0, 501)
+        svc.install(*K.service_program(paths))
+        conn = X.resolve({"ANTECHAMBER_APP": "claude-code"}, self.home, self.keys_for())
+
+        # Unchanged service + running engine: no rewrite, nothing run
+        ran = []
+        self.assertTrue(X.ensure_engine(conn, K.Http(), self.home, run=lambda cmd: ran.append(cmd) or 0,
+                                        system="darwin", sleep=lambda s: None))
+        self.assertEqual(ran, [])
+
+        # Changed version (even while engine is running): rewrites plist and restarts
+        prog, env = K.service_program(paths, version="0.0.1")
+        svc.install(prog, env)
+        ran.clear()
+        self.assertTrue(X.ensure_engine(conn, K.Http(), self.home, run=lambda cmd: ran.append(cmd) or 0,
+                                        system="darwin", sleep=lambda s: None))
+        self.assertTrue(any("bootstrap" in c for c in ran), ran)
+        self.assertEqual(svc.read()["env"]["ANTECHAMBER_VERSION"], cli_cmd.package_version())
+
+        # Missing program + engine down: start_service rewrites plist and restarts
+        svc.install(["/nonexistent/uvx/python", "/nonexistent/uvx/recall_service.py"],
+                    {"ANTECHAMBER_CONFIG": paths.settings, "ANTECHAMBER_VERSION": cli_cmd.package_version()})
+        ran.clear()
+        self.assertTrue(X.start_service(self.home, run=lambda cmd: ran.append(cmd) or 0, system="darwin", uid=501))
+        self.assertTrue(any("bootstrap" in c for c in ran), ran)
+        self.assertEqual(svc.read()["program"], K.service_program(paths)[0])
+
+    def test_connector_treats_indexing_engine_as_up(self):
+        class IndexingHttp:
+            def get(self, url, timeout=2, headers=None):
+                return 200, {"ok": False, "indexing": True}
+
+        conn = X.resolve({"ANTECHAMBER_APP": "claude-code"}, self.home, self.keys_for())
+        self.assertTrue(X.ensure_engine(conn, IndexingHttp(), self.home, run=self.no_run, system="darwin",
+                                        sleep=lambda s: None))
+
+    def test_ten_hook_recalls_in_barred_room_never_show_marker_keep_sources_and_spend_no_probes(self):
+        import adapters
+        import antechamber_recall as recall
+        import mcp_http
+        import recall_service
+        import rooms
+        from types import SimpleNamespace
+
+        root = tempfile.mkdtemp(dir=self.home)
+        notes = os.path.join(root, "notes")
+        os.makedirs(notes)
+        with open(os.path.join(notes, "shared.md"), "w", encoding="utf-8") as f:
+            f.write("---\ndate: 2026-12-01\ntitle: Harbour Plan\n---\n\nThe brass lantern hangs by the harbour gate.\n")
+        with open(os.path.join(notes, "secret.md"), "w", encoding="utf-8") as f:
+            f.write("---\nprivate: true\ntitle: Private Vault\n---\n\nThe brass lantern hides the obsidian compass.\n")
+        cfg = {
+            "_config_dir": root,
+            "index": {"dir": os.path.join(root, "idx")},
+            "adapters": {"notes": [{"id": "notes", "folder": notes}]},
+        }
+        reg = rooms.Registry(os.path.join(root, "rooms.json"))
+        owner = reg.create_owner(computer_id="desk")
+        barred = reg.enrol(owner, "claude-code", "desk")
+        room_id = barred["room"]["id"]
+        key = barred["key"]
+
+        def call_hook_route(query):
+            out = []
+            h = SimpleNamespace(
+                headers={"Authorization": f"Bearer {key}", "Host": "127.0.0.1:8790"},
+                client_address=("127.0.0.1", 50000),
+                _send=lambda code, obj: out.append((code, obj)),
+            )
+            recall_service.route_recall(h, {"q": [query], "limit": ["5"]})
+            return out[0]
+
+        class DirectHookHttp:
+            def get(self, url, timeout=2, headers=None):
+                qs = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
+                return call_hook_route(qs["q"][0])
+
+        with patch.dict(recall.SHELVES, clear=True), \
+                patch.dict(recall.KINDS), \
+                patch.object(recall, "PUBLIC_SHELVES", []), \
+                patch.dict(recall_service.C._d, {"adapters": cfg["adapters"], "rooms": {"path": reg.path},
+                                                 "remote": {}, "service": {"require_room_key": True}}), \
+                patch.object(rooms, "default", lambda: reg), \
+                patch.object(rooms.Registry, "_sealed_coin", return_value=0):   # coin=0 would ALWAYS mark if enabled
+            recall.load_configured(specs=[], cfg=cfg)
+            refreshed = adapters.refresh_all(recall.PUBLIC_SHELVES)
+            self.assertTrue(all("error" not in r for r in refreshed.values()), refreshed)
+
+            conn = X.Connection("claude-code", self.default, "http://127.0.0.1:8790", key, None)
+            for i in range(10):
+                q = f"brass lantern obsidian compass {i}"
+                code, body = call_hook_route(q)
+                self.assertEqual(code, 200)
+                self.assertNotIn("sealed", body)
+                self.assertTrue(body["winners"])
+                # Source fields are NOT stripped on the hook route, and private note is never returned
+                w = body["winners"][0]
+                self.assertEqual(w.get("date"), "2026-12-01")
+                self.assertEqual(w.get("title"), "Harbour Plan")
+                self.assertNotIn("obsidian compass", json.dumps(body["winners"]))
+                # Connector's recall_context also emits no marker and keeps the date/title header
+                ctx_text = X.recall_context({"prompt": q}, conn, DirectHookHttp(), self.home)
+                self.assertIsNotNone(ctx_text)
+                self.assertNotIn("[private]", ctx_text)
+                self.assertIn("2026-12-01", ctx_text)
+                self.assertIn("Harbour Plan", ctx_text)
+
+            # Hourly probe count is completely unchanged (0 probes spent across 20 hook recalls)
+            data = reg._read()
+            self.assertEqual(data["rooms"][room_id].get("sealed_probes", []), [])
+
+            # Even if an older engine returned "sealed" with no winners, connector.recall_context ignores it
+            class OldSealedHttp:
+                def get(self, url, timeout=2, headers=None):
+                    return 200, {"winners": [], "sealed": "[private] sealed"}
+            self.assertIsNone(X.recall_context({"prompt": "secret"}, conn, OldSealedHttp(), self.home))
+
+            # Tool calls (MCP /mcp recall) STILL spend a probe, show the sealed marker and strip source fields
+            raw = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                              "params": {"name": "recall", "arguments": {"query": "brass lantern obsidian compass"}}}).encode()
+            mcp_out = []
+            h = SimpleNamespace(remote_identity=None, rfile=io.BytesIO(raw),
+                                headers={"Authorization": f"Bearer {key}", "Content-Length": str(len(raw))},
+                                _send=lambda code, obj: mcp_out.append((code, obj)))
+            mcp_http.route_mcp(h)
+            self.assertEqual(mcp_out[0][0], 200)
+            tool_text = mcp_out[0][1]["result"]["content"][0]["text"]
+            self.assertIn("[private]", tool_text)
+            self.assertNotIn("2026-12-01", tool_text)
+            self.assertEqual(len(reg._read()["rooms"][room_id].get("sealed_probes", [])), 1)
 
 
 if __name__ == "__main__":

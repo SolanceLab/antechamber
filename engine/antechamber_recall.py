@@ -203,7 +203,8 @@ CHRONO = os.environ.get("ANTECHAMBER_CHRONO") == "on"
 WIDE_N = int(os.environ.get("ANTECHAMBER_WIDE_N", "16"))
 
 
-def recall(q, db=None, n=N_DEFAULT, shelves=None, windows=True, links=None, solo=False, channel=None, room=None):
+def recall(q, db=None, n=N_DEFAULT, shelves=None, windows=True, links=None, solo=False, channel=None, room=None,
+           sealed_marker=True):
     """Return {"query", "winners": [...], "shelves": {name: pool_size}, "failed": [names]}.
 
     Each winner is written out by the renderer registered for its kind (register_kind); an unregistered kind
@@ -214,9 +215,10 @@ def recall(q, db=None, n=N_DEFAULT, shelves=None, windows=True, links=None, solo
     `solo` searches exactly the shelves named: no riding shelves, no linked shelves (the MCP search_store tool).
     `"degraded": [ids]` appears only when a public adapter answered by words only.
     `room` (a rooms.Caller) decides private access by room id. Barred rooms can receive a randomized
-    `"sealed": SEALED_MARKER` (adapters.user_info.Visibility).
+    `"sealed": SEALED_MARKER` (adapters.user_info.Visibility) when `sealed_marker` is True (tool calls);
+    auto-recall hooks pass `sealed_marker=False` so they take no probe, show no marker and strip no source fields.
     """
-    probe_spent = room is not None and room.spend_sealed_probe()
+    probe_spent = bool(sealed_marker) and room is not None and room.spend_sealed_probe()
     db = db or C.PG_DB
     n = max(1, min(20, int(n)))
     if WIDE and is_list_question(q):      # several moments needed → more slots
@@ -335,7 +337,7 @@ def recall(q, db=None, n=N_DEFAULT, shelves=None, windows=True, links=None, solo
         deg = public.degraded(ctx)
         if deg:
             out["degraded"] = deg             # adapters that answered by words only (their question embedding failed)
-    if probe_spent and visibility.sealed_marker(q_asked):
+    if sealed_marker and probe_spent and visibility.sealed_marker(q_asked):
         out["sealed"] = SEALED_MARKER
         # The shared winners beside it lose their source metadata (date, source, title, thread), all of them alike,
         # so none of them can point at where or when the sealed record was said.

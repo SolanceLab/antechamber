@@ -175,22 +175,43 @@ def resolve(environ=None, home=None, keys=None, app=None):
 
 
 # ---------------------------------------------------------------- the engine's service
-def start_service(home, run=None, system=None, uid=None):
-    """Starts the installed user service. False when none is installed here (nothing is run then)."""
+def _service(home, run=None, system=None, uid=None):
     paths, system = K.Paths(home), system or sys.platform
     run = run or (lambda cmd: K._real_run(cmd, timeout=10))
     if system == "darwin":
         uid = os.getuid() if uid is None and hasattr(os, "getuid") else uid
-        svc = K.Launchd(paths, run, uid)
-        if not svc.installed():
-            return False
+        return paths, K.Launchd(paths, run, uid), run, system, uid
+    if system.startswith("linux"):
+        return paths, K.Systemd(paths, run), run, system, uid
+    return paths, None, run, system, uid
+
+
+def _rewrite_if_stale(svc, paths):
+    """Rewrite and restart `svc` when its program is missing or differs from the current one (path or version).
+    Returns True when rewritten, False when unchanged, or None when rewriting/restarting failed."""
+    if not K.service_stale(svc, paths):
+        return False
+    try:
+        svc.install(*K.service_program(paths))
+    except K.Stop:
+        return None
+    return True
+
+
+def start_service(home, run=None, system=None, uid=None):
+    """Starts the installed user service, rewriting it first if its program is missing or its path/version changed.
+    False when none is installed here (nothing is run then)."""
+    paths, svc, run, system, uid = _service(home, run, system, uid)
+    if svc is None or not svc.installed():
+        return False
+    rewrote = _rewrite_if_stale(svc, paths)
+    if rewrote is not False:
+        return bool(rewrote)
+    if system == "darwin":
         if run(["launchctl", "kickstart", f"gui/{uid}/{K.LABEL}"]):          # not loaded: load it
             run(["launchctl", "bootstrap", f"gui/{uid}", svc.file])
         return True
     if system.startswith("linux"):
-        svc = K.Systemd(paths, run)
-        if not svc.installed():
-            return False
         run(["systemctl", "--user", "start", K.UNIT])
         return True
     return False
@@ -198,11 +219,26 @@ def start_service(home, run=None, system=None, uid=None):
 
 def healthy(http, url, timeout=2):
     status, body = http.get(url + "/health", timeout=timeout)
-    return status == 200 and isinstance(body, dict) and body.get("ok") is True
+    return status == 200 and isinstance(body, dict) and (body.get("ok") is True or body.get("indexing") is True)
 
 
 def ensure_engine(conn, http, home, run=None, system=None, sleep=time.sleep, wait=START_WAIT):
-    """True once the engine answers. Starts the local service once when it does not; never waits past `wait`."""
+    """True once the engine answers. Rewrites and restarts a stale local service even if the old one is running,
+    or starts the local service once when it is down; never waits past `wait`."""
+    if conn.local:
+        paths, svc, _, _, _ = _service(home, run, system)
+        if svc is not None and svc.installed():
+            rewrote = _rewrite_if_stale(svc, paths)
+            if rewrote is True:
+                if healthy(http, conn.url, timeout=1):
+                    return True
+                for _ in range(max(1, int(wait / 0.5))):
+                    sleep(0.5)
+                    if healthy(http, conn.url, timeout=1):
+                        return True
+                return False
+            if rewrote is None:
+                return False
     if healthy(http, conn.url):
         return True
     if not conn.local or not start_service(home, run, system):
@@ -409,7 +445,7 @@ def recall_context(event, conn, http, home, deadline=None):
     if status != 200 or not isinstance(body, dict):
         _hook_log(home, f"recall gave nothing ({status or 'no answer'})")
         return None
-    if not body.get("winners") and not body.get("sealed"):
+    if not body.get("winners"):
         return None
     return "Antechamber found these in your own notes for this message (use them only if they help):\n\n" \
         + format_winners(body)
@@ -427,8 +463,6 @@ def format_winners(out):
                              for ln in lines)
         ref = f'\n[store: {w["store"]} | id: {w["id"]}]' if w.get("store") and w.get("id") else ""
         parts.append(f"{i}. {head or w.get('kind', 'result')}{ref}\n{body}".rstrip())
-    if out.get("sealed"):
-        parts.append(str(out["sealed"]))
     return "\n\n".join(parts)
 
 

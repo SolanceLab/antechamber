@@ -77,9 +77,9 @@ def route_recall(h, qs):
         extras.update(more or {})
     try:
         if room is not None:
-            out = antechamber_recall.recall(q, n=n, windows=False, room=room)
+            out = antechamber_recall.recall(q, n=n, windows=False, room=room, sealed_marker=False)
         else:      # keyless, on a service without require_room_key: shared shelves, no private item
-            out = antechamber_recall.recall(q, n=n, windows=False)
+            out = antechamber_recall.recall(q, n=n, windows=False, sealed_marker=False)
         # v2.2 DATES: the resolved dates ride inside the line text, so every renderer shows them with no
         # change of its own: "...yesterday...  (yesterday = Sunday 7 May 2023)"
         for w in out["winners"]:
@@ -97,6 +97,7 @@ def route_recall(h, qs):
         code, obj = HOOKS["on_error"][0](q, e) if HOOKS["on_error"] else (500, {"error": str(e)[:200]})
         return h._send(code, obj)
 
+REFRESH_ERRORS=set()   # names of public shelves whose latest refresh errored
 REFRESHED=set()   # names of public shelves whose index has refreshed without error at least once
 
 
@@ -106,18 +107,31 @@ def public_ready():
     return all(s.name in REFRESHED for s in antechamber_recall.PUBLIC_SHELVES if getattr(s, "index", None) is not None)
 
 
+def public_indexing():
+    """True when the engine is loaded and configured, and at least one indexed public shelf is still doing its first
+    refresh (not yet refreshed and not errored). Reported separately from ok so connect never restarts an indexing engine."""
+    return (C.LOADED and bool(antechamber_recall.SHELVES)
+            and len(EXTENSIONS_LOADED) == len(C.SERVICE_EXTENSIONS)
+            and any(s.name not in REFRESHED and s.name not in REFRESH_ERRORS
+                    for s in antechamber_recall.PUBLIC_SHELVES if getattr(s, "index", None) is not None))
+
+
 def _note_round(results):
     for name, r in results.items():
         if isinstance(r, dict) and "skipped" in r:
             continue                  # another process held the index: nothing was refreshed — readiness unchanged
         if isinstance(r, dict) and "error" not in r:
             REFRESHED.add(name)
+            REFRESH_ERRORS.discard(name)
         else:
             REFRESHED.discard(name)
+            REFRESH_ERRORS.add(name)
 
 
 def route_health(h, qs):
+    indexing = public_indexing()
     d={"ok":C.LOADED and bool(antechamber_recall.SHELVES) and public_ready() and len(EXTENSIONS_LOADED)==len(C.SERVICE_EXTENSIONS),
+       "indexing":indexing,
        "config":C.PATH if C.LOADED else "MISSING"}
     for hook in HOOKS["health_extra"]:
         d.update(hook())

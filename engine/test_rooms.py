@@ -460,7 +460,7 @@ class EnginePaths(unittest.TestCase):
             self.assertEqual(SEALED_MARKER in self.text(key, "recall", query="garnet drawer"), expected)
             self.assertEqual(SEALED_MARKER in self.text(key, "search_store", store="user-info",
                                                      query="DRAWER, the garnet drawer!"), expected)
-            self.assertEqual(self.route_recall(key, q="garnet drawer")[1].get("sealed") == SEALED_MARKER, expected)
+            self.assertNotIn("sealed", self.route_recall(key, q="garnet drawer")[1])
 
     def test_marker_rates_for_distinct_probes(self):
         with patch.object(rooms.secrets, "token_hex", return_value="0000000000000001"):
@@ -816,7 +816,7 @@ class EnginePaths(unittest.TestCase):
                 recall_service.route_recall(h, {"q": ["sunstone garnet"]})
             self.assertEqual(out[0][0], 200)
             self.assertEqual("I keep a sunstone" in json.dumps(out[0][1]), visible)
-            self.assertEqual(out[0][1].get("sealed") == SEALED_MARKER, not visible)
+            self.assertNotIn("sealed", out[0][1])
 
     def manage(self, method, path, cred, body=None, access=None):
         raw = json.dumps(body or {}).encode()

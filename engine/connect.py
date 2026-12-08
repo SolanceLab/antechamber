@@ -47,6 +47,7 @@ import plistlib
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -57,7 +58,8 @@ import urllib.request
 import uuid
 import webbrowser
 
-from cli_cmd import run_command
+from cli_cmd import package_version, run_command
+import access
 import rooms
 
 KEYCHAIN_SERVICE = "antechamber"
@@ -350,6 +352,41 @@ def _real_run(cmd, timeout=60):
         return 127
 
 
+def service_program(paths, executable=None, engine_dir=None, version=None):
+    """The (program, env) the installed user service should run."""
+    exe = executable or sys.executable
+    edir = engine_dir or ENGINE_DIR
+    ver = package_version() if version is None else str(version)
+    return ([exe, os.path.join(edir, "recall_service.py")],
+            {"ANTECHAMBER_CONFIG": paths.settings, "ANTECHAMBER_VERSION": ver})
+
+
+def service_stale(svc, paths, executable=None, engine_dir=None, version=None):
+    """True when the installed service file is unreadable, points to a missing program, or differs from the current
+    program path or package version."""
+    cur = svc.read()
+    if cur is None:
+        return True
+    want_prog, want_env = service_program(paths, executable=executable, engine_dir=engine_dir, version=version)
+    want_wd = os.path.dirname(want_prog[1]) if len(want_prog) > 1 else ENGINE_DIR
+    if cur["program"] != want_prog or cur["working_dir"] != want_wd:
+        return True
+    if cur["env"].get("ANTECHAMBER_VERSION") != want_env["ANTECHAMBER_VERSION"]:
+        return True
+    if cur["env"].get("ANTECHAMBER_CONFIG") != want_env["ANTECHAMBER_CONFIG"]:
+        return True
+    if not all(os.path.exists(p) for p in cur["program"]):
+        return True
+    if cur["working_dir"] and not os.path.isdir(cur["working_dir"]):
+        return True
+    return False
+
+
+def _health_ok(health):
+    """True when /health reports ready (ok) or running and still indexing its shelves."""
+    return isinstance(health, dict) and (health.get("ok") is True or health.get("indexing") is True)
+
+
 class Launchd:
     name = "launchd user agent"
 
@@ -360,14 +397,34 @@ class Launchd:
     def installed(self):
         return os.path.exists(self.file)
 
+    def read(self):
+        """{"program": [...], "working_dir": str, "env": dict} from the installed plist, or None."""
+        try:
+            with open(self.file, "rb") as f:
+                doc = plistlib.load(f)
+        except (OSError, ValueError, plistlib.InvalidFileException):
+            return None
+        if not isinstance(doc, dict):
+            return None
+        prog = doc.get("ProgramArguments")
+        if not isinstance(prog, list) or not prog or not all(isinstance(x, str) and x for x in prog):
+            return None
+        wd = doc.get("WorkingDirectory")
+        env = doc.get("EnvironmentVariables")
+        return {"program": prog, "working_dir": wd if isinstance(wd, str) else "",
+                "env": env if isinstance(env, dict) else {}}
+
     def install(self, program, env):
         os.makedirs(os.path.dirname(self.file), exist_ok=True)
         os.makedirs(self.paths.logs, exist_ok=True)
         log = os.path.join(self.paths.logs, "engine.log")
-        with open(self.file, "wb") as f:
-            plistlib.dump({"Label": LABEL, "ProgramArguments": program, "WorkingDirectory": ENGINE_DIR,
+        wd = os.path.dirname(program[1]) if len(program) > 1 else ENGINE_DIR
+        tmp = f"{self.file}.{os.getpid()}.tmp"
+        with open(tmp, "wb") as f:
+            plistlib.dump({"Label": LABEL, "ProgramArguments": program, "WorkingDirectory": wd,
                            "EnvironmentVariables": env, "RunAtLoad": True, "KeepAlive": True,
                            "StandardOutPath": log, "StandardErrorPath": log}, f)
+        os.replace(tmp, self.file)
         self.run(["launchctl", "bootout", f"gui/{self.uid}/{LABEL}"])        # an old copy, if one is loaded
         if self.run(["launchctl", "bootstrap", f"gui/{self.uid}", self.file]):
             raise Stop("macOS refused to start the engine's background service (launchctl bootstrap failed).")
@@ -393,19 +450,67 @@ class Systemd:
     def installed(self):
         return os.path.exists(self.file)
 
+    def read(self):
+        """{"program": [...], "working_dir": str, "env": dict} from the installed unit file, or None."""
+        try:
+            with open(self.file, encoding="utf-8") as f:
+                raw = f.read()
+        except OSError:
+            return None
+        prog, wd, env, section = None, "", {}, ""
+        for line in raw.splitlines():
+            s = line.strip()
+            if not s or s.startswith(("#", ";")):
+                continue
+            if s.startswith("[") and s.endswith("]"):
+                section = s
+                continue
+            if section != "[Service]" or "=" not in s:
+                continue
+            key, val = s.split("=", 1)
+            key, val = key.strip(), val.strip()
+            if key == "ExecStart":
+                try:
+                    prog = shlex.split(val, posix=True)
+                except ValueError:
+                    return None
+            elif key == "WorkingDirectory":
+                try:
+                    parts = shlex.split(val, posix=True)
+                    wd = parts[0] if len(parts) == 1 else val
+                except ValueError:
+                    wd = val
+            elif key == "Environment":
+                try:
+                    for item in shlex.split(val, posix=True):
+                        ek, sep, ev = item.partition("=")
+                        if sep:
+                            env[ek] = ev
+                except ValueError:
+                    return None
+        if not prog:
+            return None
+        return {"program": prog, "working_dir": wd, "env": env}
+
     def install(self, program, env):
+        restarting = self.installed()
         os.makedirs(os.path.dirname(self.file), exist_ok=True)
+        wd = os.path.dirname(program[1]) if len(program) > 1 else ENGINE_DIR
         q = lambda s: '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
         lines = ["[Unit]", "Description=Antechamber engine", "", "[Service]",
-                 "ExecStart=" + " ".join(q(p) for p in program), "WorkingDirectory=" + ENGINE_DIR]
+                 "ExecStart=" + " ".join(q(p) for p in program), "WorkingDirectory=" + wd]
         lines += [f"Environment={q(f'{k}={v}')}" for k, v in env.items()]
         lines += ["Restart=on-failure", "RestartSec=3", "", "[Install]", "WantedBy=default.target", ""]
-        with open(self.file, "w", encoding="utf-8") as f:
+        tmp = f"{self.file}.{os.getpid()}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
             f.write("\n".join(lines))
+        os.replace(tmp, self.file)
         self.run(["systemctl", "--user", "daemon-reload"])
         if self.run(["systemctl", "--user", "enable", "--now", UNIT]):
             raise Stop("systemd refused to start the engine's background service "
                        "(systemctl --user enable --now antechamber.service failed).")
+        if restarting and self.run(["systemctl", "--user", "restart", UNIT]):
+            raise Stop("systemd refused to restart the engine's background service.")
 
     def restart(self):
         if self.run(["systemctl", "--user", "restart", UNIT]):
@@ -737,15 +842,15 @@ class Setup:
     def answers(self, url):
         """The engine's /health as a dict when an Antechamber engine answers at url, else None."""
         status, body = self.http.get(url + "/health")
-        return body if status == 200 and isinstance(body, dict) and "ok" in body else None
+        return body if status == 200 and isinstance(body, dict) and ("ok" in body or "indexing" in body) else None
 
     def wait_for_health(self, url):
-        """Returns once /health says ok; anything else after the timeout stops connect (nothing is registered)."""
+        """Returns once /health says ok or indexing; anything else after the timeout stops connect (nothing is registered)."""
         tries = max(1, int(self.health_timeout / 0.5))
         last = None
         for _ in range(tries):
             last = self.answers(url)
-            if last and last.get("ok") is True:
+            if _health_ok(last):
                 return True
             self.sleep(0.5)
         log = os.path.join(self.paths.logs, "engine.log")
@@ -755,8 +860,9 @@ class Setup:
         raise Stop(f"The engine did not start. Its log is at {log}.")
 
     def _make_healthy(self, state, url, health):
-        """The engine on this computer, up and ok: wait for it, restart it once, or stop with a plain reason."""
-        if health is not None and health.get("ok") is True:
+        """The engine on this computer, answering and usable: register immediately if ok or indexing, restart once
+        if dead or unhealthy."""
+        if _health_ok(health):
             return
         if health is None:
             return self._restart(state, "isn't answering")
@@ -770,7 +876,10 @@ class Setup:
             self.service and self.service.installed())
 
     def _program(self):
-        return [sys.executable, os.path.join(ENGINE_DIR, "recall_service.py")], {"ANTECHAMBER_CONFIG": self.paths.settings}
+        return service_program(self.paths)
+
+    def _service_stale(self):
+        return bool(self.service and service_stale(self.service, self.paths))
 
     def _need_service(self):
         if self.service is None:
@@ -875,7 +984,7 @@ class Setup:
         if not os.path.exists(self.paths.settings):
             raise Stop(f"The engine's settings file is missing ({self.paths.settings}). Run {run_command(['uninstall'])}, "
                        "then connect again; your notes are kept.")
-        if service.installed():
+        if service.installed() and not self._service_stale():
             service.restart()
         else:
             service.install(*self._program())
@@ -932,7 +1041,10 @@ class Setup:
                 raise Stop(f"The engine on this computer is set up, but its owner credential is missing from "
                            f"{self.keys.where}, so no app can be added. Run {run_command(['uninstall'])} (your notes are "
                            "kept), then connect again.", 4)
-            if health is None or health.get("ok") is not True:
+            if here and self.service and self.service.installed() and self._service_stale():
+                self._restart(state, "needs to update its background service")
+                health = self.answers(url)
+            if not _health_ok(health):
                 if here:
                     self._make_healthy(state, url, health)
                 elif health is not None:
@@ -959,6 +1071,7 @@ class Setup:
                     owner = self._start_new_engine(state, legacy)
                     self._owner_made = True
                     state = self._state()
+                    health = self.answers(state["engine"])
             elif not owner:
                 raise Stop(f"An Antechamber engine is already running at {url}, but this computer doesn't hold its "
                            "owner credential, so it can't add a key here. Get a join code from the computer that "
@@ -972,7 +1085,10 @@ class Setup:
             if legacy:
                 self._migrate_rooms(owner, state, legacy, channels)
                 state = self._state()
-            return self._register(state, app, setup, kind, room_name, agents, plugin, owner)
+            res = self._register(state, app, setup, kind, room_name, agents, plugin, owner)
+            if res == 0 and health and health.get("indexing") is True and health.get("ok") is not True:
+                self.say("The engine is still indexing your notes in the background; search will fill in as it finishes.")
+            return res
 
     def _channel_rooms(self, legacy):
         """(app id, room name, setup id) for each former channel, deduplicated by casefold.
@@ -1073,11 +1189,10 @@ class Setup:
             if legacy.skipped:
                 self.say("Not moved (service-only settings): " + ", ".join(legacy.skipped) + ".")
         done = None
-        if os.path.exists(self.paths.rooms):
-            try:
-                done = rooms.Registry(self.paths.rooms).legacy_migrated()
-            except (OSError, ValueError):
-                done = None
+        try:
+            done = rooms.Registry(self.paths.rooms).legacy_migrated()
+        except (OSError, ValueError):
+            done = None
         if done:
             self.say(f"The old channels were already moved into rooms ({done}).")
             return 0
@@ -1171,7 +1286,7 @@ class Setup:
             raise Stop(f"No engine answers at {url}. " + ("Joining never starts a new engine: check the address and "
                        "that the engine's computer is on, then try again." if joining else "Check that the engine's "
                        "computer is on, then run connect again; nothing was changed."), 5)
-        if health.get("ok") is not True:
+        if not _health_ok(health):
             raise Stop(f"The engine at {url} answers but isn't ready (it may still be reading notes, or its settings "
                        "need fixing on its own computer). Nothing was changed; try again in a few minutes.", 5)
 
@@ -1486,6 +1601,94 @@ class Setup:
                                                        else "can't see your private facts now."))
         return 0
 
+    def bind_journal(self, folder_path, agent_ref):
+        """As the owner: bind an existing journal folder (`.../pen/<folder>`) to an agent in this engine.
+        Replaces a recorded agent id that no longer exists in the engine (for example after uninstall and reconnect);
+        refuses a folder that still belongs to another live agent."""
+        owner = self.keys.get("owner")
+        if not owner or not os.path.exists(self.paths.rooms):
+            raise Stop("This computer doesn't hold the engine's owner credential. Run this on the computer where "
+                       "the engine was first set up.", 4)
+        reg = rooms.Registry(self.paths.rooms)
+        try:
+            agents = reg.list_agents(owner)
+        except rooms.NotOwner:
+            raise Stop("The engine refused this computer's owner credential.", 4) from None
+        except (OSError, ValueError) as e:
+            raise Stop(f"Could not read the engine's room registry: {e}. Nothing was changed.", 5) from None
+        ref = str(agent_ref or "").strip()
+        by_id = {a["id"]: a for a in agents}
+        if ref in by_id:
+            target = by_id[ref]
+        else:
+            same = [a for a in agents if a["name"] == ref and a["origin"] == rooms.OWNER]
+            if len(same) > 1:
+                raise Stop(f"More than one agent is named {ref}: pick one by id ("
+                           + ", ".join(a["id"] for a in same) + "). Nothing was changed.", 2)
+            if not same:
+                raise Stop(f"No agent is named {ref}. Nothing was changed.", 2)
+            target = same[0]
+        full = os.path.abspath(os.path.expanduser(str(folder_path or "").strip())).rstrip(os.sep)
+        pen_dir, folder = os.path.dirname(full), os.path.basename(full)
+        if not folder or os.path.basename(pen_dir).casefold() != access.JOURNAL_DIR:
+            raise Stop(f"Give a journal folder inside a folder named {access.JOURNAL_DIR} "
+                       f"(for example .../{access.JOURNAL_DIR}/name). Nothing was changed.", 2)
+        try:
+            pst = os.lstat(pen_dir)
+            fst = os.lstat(full)
+        except OSError:
+            raise Stop(f"Journal folder not found: {full}. Nothing was changed.", 2) from None
+        if not stat.S_ISDIR(pst.st_mode) or not stat.S_ISDIR(fst.st_mode):
+            raise Stop(f"Journal folder must be a real folder (not a link): {full}. Nothing was changed.", 2)
+        map_path = os.path.join(pen_dir, access.JOURNAL_MAP)
+        doc = {"agents": {}}
+        try:
+            fd = os.open(map_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            with os.fdopen(fd, encoding="utf-8") as f:
+                loaded = json.load(f)
+            if not isinstance(loaded, dict) or not isinstance(loaded.get("agents"), dict):
+                raise ValueError("invalid journal map")
+            doc = loaded
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError):
+            raise Stop(f"Could not read {map_path}. Fix or inspect it first; nothing was changed.", 2) from None
+        mapping = dict(doc["agents"])
+        holders = [aid for aid, f in mapping.items() if f == folder]
+        if holders == [target["id"]]:
+            self.say(f"The journal folder {folder} is already bound to {target['name']} ({target['id']}).")
+            return 0
+        live_other = [aid for aid in holders if aid in by_id and aid != target["id"]]
+        if live_other:
+            who = ", ".join(f"{by_id[a]['name']} ({a})" for a in live_other)
+            raise Stop(f"The journal folder {folder} already belongs to another agent: {who}. Nothing was changed.", 2)
+        existing_for_target = mapping.get(target["id"])
+        if isinstance(existing_for_target, str) and existing_for_target and existing_for_target != folder:
+            raise Stop(f"{target['name']} ({target['id']}) already has the journal folder {existing_for_target}. "
+                       "Nothing was changed.", 2)
+        replaced = [aid for aid in holders if aid != target["id"]]
+        for aid in replaced:
+            mapping.pop(aid, None)
+        mapping[target["id"]] = folder
+        doc["agents"] = mapping
+        tmp = f"{map_path}.{os.getpid()}.tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(doc, f, indent=1, sort_keys=True)
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, map_path)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+            raise
+        if replaced:
+            self.say(f"Bound the journal folder {folder} to {target['name']} ({target['id']}), replacing the old "
+                     f"agent id ({', '.join(replaced)}).")
+        else:
+            self.say(f"Bound the journal folder {folder} to {target['name']} ({target['id']}).")
+        return 0
+
     def open_rooms(self):
         """Ask the local engine for a 5-minute single-use sign-in token and open the Rooms page in a browser.
         The token goes in the URL fragment only and is never printed."""
@@ -1630,6 +1833,12 @@ class Setup:
                     self.service.remove()
                     removed.append("the background service")
                 reg = rooms.Registry(self.paths.rooms)
+                migrated = None
+                with contextlib.suppress(OSError, ValueError):
+                    migrated = reg.legacy_migrated()
+                if migrated and not os.path.exists(reg.legacy_migrated_path):
+                    with contextlib.suppress(OSError):
+                        reg._write_legacy_mark(migrated)
                 for path in (self.paths.rooms, reg.seal_secret_path, reg.calls_path):
                     with contextlib.suppress(FileNotFoundError):
                         os.unlink(path)
@@ -1646,12 +1855,16 @@ class Setup:
                 shutil.rmtree(d, ignore_errors=True)
             removed.append("the engine's settings")
             self.say("Removed " + ", ".join(removed[:-1]) + " and " + removed[-1] + ".")
+            self.say("Reset: rooms, agents, shelf switches and May-read grants (reconnecting makes fresh agent ids "
+                     "and starts shelves shared).")
             if delete_notes:
                 shutil.rmtree(self.paths.notes, ignore_errors=True)
-                self.say(f"Deleted the notes in {self.paths.notes}.")
+                self.say(f"Deleted the notes in {self.paths.notes}. Kept: your journals.")
             elif os.path.isdir(self.paths.notes):
-                self.say(f"Your notes are kept in {self.paths.notes}. To delete them too, run: "
+                self.say(f"Kept: your notes in {self.paths.notes} and your journals. To delete the notes too, run: "
                          f"{run_command(['uninstall', '--delete-notes'])}")
+            else:
+                self.say("Kept: your notes and your journals.")
         # connect.lock and rooms.json.lock are kept: a command already waiting on one holds that very file, and a
         # new file in its place would let the next command run beside it. They are empty.
         return 0
@@ -1706,6 +1919,12 @@ def parser():
     rp.add_argument("--key-file", metavar="PATH", help="the key file, when keys are kept in a file")
     rmp = sub.add_parser("rooms", help="open the Rooms page in your browser")
     rmp.add_argument("--key-file", metavar="PATH", help="the key file, when keys are kept in a file")
+    jr = sub.add_parser("journal", help="owner tasks for agent journal folders")
+    jsub = jr.add_subparsers(dest="jcmd", required=True)
+    jb = jsub.add_parser("bind", help="bind an existing pen/<folder> journal to an agent (replaces an old deleted agent id)")
+    jb.add_argument("folder", help="path to the journal folder inside pen/ (for example ~/notes/pen/wren)")
+    jb.add_argument("agent", help="the agent's id or owner-origin name")
+    jb.add_argument("--key-file", metavar="PATH", help="the key file, when keys are kept in a file")
     e = sub.add_parser("engine", help="engine tasks")
     esub = e.add_subparsers(dest="ecmd", required=True)
     code = esub.add_parser("code", help="print a one-time join code for another computer")
@@ -1734,6 +1953,8 @@ def main(argv=None, **deps):
             return s.room_private(args.room, args.switch == "on")
         if args.cmd == "rooms":
             return s.open_rooms()
+        if args.cmd == "journal":
+            return s.bind_journal(args.folder, args.agent)
         return s.engine_code(args.app, agents=args.agents)
     except Stop as e:
         (deps.get("say") or print)(str(e))

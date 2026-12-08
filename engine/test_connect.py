@@ -62,6 +62,7 @@ class World:
     def __init__(self):
         self.running = False
         self.healthy = True             # what the engine's /health says while it runs
+        self.indexing = False           # True when shelves are still doing their first index
         self.installs = 0
         self.restarts = 0
         self.cmds = []
@@ -137,7 +138,7 @@ class FakeHttp:
         h.headers = {"Host": u.netloc, "Content-Length": str(len(raw)), **(headers or {})}
         h.rfile = io.BytesIO(raw)
         h._send = lambda code, obj: sent.update(code=code, obj=obj)
-        health = lambda hh, qs: hh._send(200, {"ok": world.healthy, "config": paths.settings})
+        health = lambda hh, qs: hh._send(200, {"ok": world.healthy, "indexing": world.indexing, "config": paths.settings})
         last = lambda: connect.remove_own_service_if_unused(paths.home, run=world.run, system="darwin",
                                                             sleep=lambda s: None)
         with self.LOCK, patch.dict(recall_service.C._d, settings, clear=True), \
@@ -1605,8 +1606,14 @@ class Removal(Case):
         _write(note, "keep me")
         self.assertEqual(self.cli(["uninstall"]), 0)
         self.assertTrue(os.path.exists(note))
-        self.assertIn(self.paths.notes, self.text())
-        self.assertIn("--delete-notes", self.text())
+        text = self.text()
+        self.assertIn(self.paths.notes, text)
+        self.assertIn("--delete-notes", text)
+        self.assertIn("Reset:", text)
+        for word in ("agents", "shelf switches", "grants"):
+            self.assertIn(word, text)
+        for word in ("notes", "journals"):
+            self.assertIn(word, text)
         for p in (self.paths.settings, self.paths.rooms, self.paths.state,
                   os.path.join(self.home, "Library", "LaunchAgents", connect.LABEL + ".plist")):
             self.assertFalse(os.path.exists(p), p)
@@ -1806,6 +1813,161 @@ class MacKeychainMissingStopsInText(unittest.TestCase):
             with self.assertRaises(connect.KeychainUnavailable):
                 kc.check()
         fake_kr.set_password.assert_not_called()
+
+
+class ServiceRewriteAndIndexing(Case):
+    def test_missing_program_and_changed_version_rewrite_service_unchanged_does_not(self):
+        # First install writes the current service file
+        self.assertEqual(self.cli(["connect", "claude-code"]), 0, self.text())
+        svc = connect.Launchd(self.paths, self.world.run, 501)
+        self.assertEqual(self.world.installs, 1)
+        self.assertEqual(self.world.restarts, 0)
+        def read_bytes(path):
+            with open(path, "rb") as f:
+                return f.read()
+
+        before_plist = read_bytes(svc.file)
+
+        # Unchanged service + running engine: neither rewrites nor restarts
+        self.out.clear()
+        self.assertEqual(self.cli(["connect", "codex"]), 0, self.text())
+        self.assertEqual((self.world.installs, self.world.restarts), (1, 0))
+        self.assertEqual(read_bytes(svc.file), before_plist)
+
+        # Unchanged service + dead engine: restarts via kickstart without rewriting
+        self.world.running = False
+        self.assertEqual(self.cli(["connect", "antigravity"]), 0, self.text())
+        self.assertEqual((self.world.installs, self.world.restarts), (1, 1))
+        self.assertEqual(read_bytes(svc.file), before_plist)
+
+        # Missing program (simulates uv cache clean) + dead engine: rewrites service file and restarts
+        svc.install(["/nonexistent/uvx-cache/python", "/nonexistent/uvx-cache/recall_service.py"],
+                    {"ANTECHAMBER_CONFIG": self.paths.settings, "ANTECHAMBER_VERSION": connect.package_version()})
+        self.world.running = False
+        installs_before = self.world.installs
+        self.assertEqual(self.cli(["connect", "claude-code"]), 0, self.text())
+        self.assertEqual(self.world.installs, installs_before + 1)
+        cur = svc.read()
+        self.assertEqual(cur["program"], connect.service_program(self.paths)[0])
+        self.assertEqual(cur["env"]["ANTECHAMBER_VERSION"], connect.package_version())
+
+        # Changed version (even while engine is running): rewrites service file and restarts
+        prog, env = connect.service_program(self.paths, version="0.0.1")
+        svc.install(prog, env)
+        self.world.running = True
+        installs_before = self.world.installs
+        self.assertEqual(self.cli(["connect", "codex"]), 0, self.text())
+        self.assertEqual(self.world.installs, installs_before + 1)
+        self.assertEqual(svc.read()["env"]["ANTECHAMBER_VERSION"], connect.package_version())
+
+    def test_linux_systemd_service_rewrites_on_changed_version_and_does_not_when_unchanged(self):
+        self.assertEqual(self.cli(["connect", "claude-code"], system="linux"), 0, self.text())
+        svc = connect.Systemd(self.paths, self.world.run)
+        self.assertEqual((self.world.installs, self.world.restarts), (1, 0))
+        before_unit = _read(svc.file)
+
+        # Unchanged: no rewrite, no restart
+        self.assertEqual(self.cli(["connect", "codex"], system="linux"), 0, self.text())
+        self.assertEqual((self.world.installs, self.world.restarts), (1, 0))
+        self.assertEqual(_read(svc.file), before_unit)
+
+        # Changed version: rewrites and restarts systemd service
+        prog, env = connect.service_program(self.paths, version="0.0.1")
+        svc.install(prog, env)
+        installs_before, restarts_before = self.world.installs, self.world.restarts
+        self.assertEqual(self.cli(["connect", "codex"], system="linux"), 0, self.text())
+        self.assertEqual(self.world.installs, installs_before + 1)
+        self.assertEqual(self.world.restarts, restarts_before + 1)
+        self.assertEqual(svc.read()["env"]["ANTECHAMBER_VERSION"], connect.package_version())
+
+    def test_connect_never_restarts_an_indexing_engine_and_registers_immediately(self):
+        # First connect while engine answers indexing=True, ok=False: registers immediately, no restart
+        self.world.healthy = False
+        self.world.indexing = True
+        self.assertEqual(self.cli(["connect", "claude-code"]), 0, self.text())
+        self.assertEqual((self.world.installs, self.world.restarts), (1, 0))
+        self.assertIsNotNone(self.stored("claude-code"))
+        self.assertIn("indexing", self.text().lower())
+
+        # Second connect on the still-indexing engine: registers immediately, never restarts
+        self.out.clear()
+        self.assertEqual(self.cli(["connect", "codex"]), 0, self.text())
+        self.assertEqual((self.world.installs, self.world.restarts), (1, 0))
+        self.assertIsNotNone(self.stored("codex"))
+        self.assertNotIn("restarting", self.text().lower())
+
+
+class JournalBind(Case):
+    def test_uninstall_then_reconnect_rebinds_orphaned_journal_and_protects_live_agents(self):
+        import access
+
+        # 1. Connect Wren and create pen/wren bound to Wren's first agent id
+        self.assertEqual(self.cli(["connect", "claude-code", "--agent", "Wren"]), 0, self.text())
+        old_wren_id = aid(self.stored("claude-code"), "Wren")
+        pen_dir = os.path.join(self.tmp, "pen")
+        wren_dir = os.path.join(pen_dir, "wren")
+        other_dir = os.path.join(pen_dir, "other")
+        free_dir = os.path.join(pen_dir, "free")
+        for d in (wren_dir, other_dir, free_dir):
+            os.makedirs(d, exist_ok=True)
+        _write(os.path.join(wren_dir, "2026-12-08.md"), "Wren's journal entry.")
+        _write(os.path.join(pen_dir, ".agents.json"), json.dumps({"agents": {old_wren_id: "wren"}}))
+
+        # 2. Uninstall deletes rooms.json; reconnect creates a brand-new agent id for Wren
+        self.assertEqual(self.cli(["uninstall"]), 0, self.text())
+        self.assertEqual(self.cli(["connect", "claude-code", "--agent", "Wren"]), 0, self.text())
+        self.assertEqual(self.cli(["connect", "codex", "--agent", "Other"]), 0, self.text())
+        wren_stored = self.stored("claude-code")
+        other_stored = self.stored("codex")
+        new_wren_id = aid(wren_stored, "Wren")
+        other_id = aid(other_stored, "Other")
+        self.assertNotEqual(new_wren_id, old_wren_id)
+
+        shelf = types.SimpleNamespace(name="journal", root=pen_dir)
+        item = {"id": "wren/2026-12-08.md#1", "metadata": {}}
+        reg = self.reg()
+        wren_caller = reg.identify(wren_stored["key"], wren_stored["badges"][new_wren_id])
+        other_caller = reg.identify(other_stored["key"], other_stored["badges"][other_id])
+
+        # Before binding: orphaned journal is unreadable by the new Wren
+        self.assertFalse(access.can_read(wren_caller, item, shelf))
+
+        # 3. Owner command binds the orphaned pen/wren folder to the new Wren
+        self.out.clear()
+        self.assertEqual(self.cli(["journal", "bind", wren_dir, "Wren"]), 0, self.text())
+        self.assertIn(new_wren_id, self.text())
+        self.assertIn(old_wren_id, self.text())
+        saved = json.loads(_read(os.path.join(pen_dir, ".agents.json")))
+        self.assertEqual(saved["agents"], {new_wren_id: "wren"})
+
+        # After binding: Wren reads pen/wren, Other cannot
+        self.assertTrue(access.can_read(wren_caller, item, shelf))
+        self.assertFalse(access.can_read(other_caller, item, shelf))
+
+        # Idempotent when already bound to Wren
+        self.out.clear()
+        self.assertEqual(self.cli(["journal", "bind", wren_dir, new_wren_id]), 0, self.text())
+        self.assertIn("already bound", self.text())
+
+        # Refuses to take over a folder that belongs to a DIFFERENT LIVE agent
+        self.out.clear()
+        self.assertEqual(self.cli(["journal", "bind", wren_dir, "Other"]), 2, self.text())
+        self.assertIn("already belongs to another agent", self.text())
+
+        # Binds an unbound folder to Other
+        self.out.clear()
+        self.assertEqual(self.cli(["journal", "bind", other_dir, "Other"]), 0, self.text())
+        saved = json.loads(_read(os.path.join(pen_dir, ".agents.json")))
+        self.assertEqual(saved["agents"], {new_wren_id: "wren", other_id: "other"})
+
+        # Refuses if target agent already has a different folder
+        self.out.clear()
+        self.assertEqual(self.cli(["journal", "bind", free_dir, "Other"]), 2, self.text())
+        self.assertIn("already has the journal folder", self.text())
+
+        # Refuses without the owner credential
+        self.out.clear()
+        self.assertEqual(self.cli(["journal", "bind", free_dir, "Wren"], kc=FakeKeychain()), 4, self.text())
 
 
 if __name__ == "__main__":

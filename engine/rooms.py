@@ -1391,11 +1391,41 @@ class Registry:
             self._owner(data, cred)
             data["legacy_names"], data["legacy_read"] = [], True
 
-    # ---- the 1.5.0 upgrade: channels become rooms, once per registry
+    # ---- the 1.5.0 upgrade: channels become rooms, once per computer (kept outside rooms.json so uninstall+reconnect never replays it)
+    @property
+    def legacy_migrated_path(self):
+        return self.path + ".legacy-migrated"
+
+    def _read_legacy_mark(self):
+        try:
+            fd = os.open(self.legacy_migrated_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            with os.fdopen(fd, encoding="utf-8") as f:
+                raw = json.load(f)
+        except (OSError, ValueError):
+            return None
+        if isinstance(raw, dict):
+            raw = raw.get("migrated")
+        return raw if isinstance(raw, str) and raw.strip() else None
+
+    def _write_legacy_mark(self, when):
+        path = self.legacy_migrated_path
+        folder = os.path.dirname(os.path.abspath(path))
+        os.makedirs(folder, exist_ok=True)
+        tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump({"migrated": when}, f, sort_keys=True)
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, path)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+            raise
+
     def legacy_migrated(self):
         """When the 1.5.0 channels were moved into rooms (an ISO time), or None. Reads only."""
-        data = self._read()
-        return (data or {}).get("legacy_migrated") or None
+        return self._read_legacy_mark() or ((self._read() or {}).get("legacy_migrated") or None)
 
     def plan_legacy(self, cred, computer_id, channels):
         """Read-only plan for moving 1.5.0 channels into rooms: returns None if already migrated, else a list of
@@ -1406,7 +1436,7 @@ class Registry:
         if not data:
             raise NotOwner("no owner credential yet")
         self._owner(data, cred)
-        if data.get("legacy_migrated"):
+        if self._read_legacy_mark() or data.get("legacy_migrated"):
             return None
         entries = dedupe_channels(channels, key=lambda c: c[1])
         counts = {}
@@ -1433,9 +1463,10 @@ class Registry:
         """Mark the 1.5.0 channel upgrade finished. Called last, after every key is stored and every room registered."""
         with self._edit() as data:
             self._owner(data, cred)
-            if not data.get("legacy_migrated"):
-                data["legacy_migrated"] = _iso(self.clock())
-            return data["legacy_migrated"]
+            when = self._read_legacy_mark() or data.get("legacy_migrated") or _iso(self.clock())
+            data["legacy_migrated"] = when
+            self._write_legacy_mark(when)
+            return when
 
     def migrate_legacy(self, cred, computer_id, computer_name, channels, allowed_names, mark=True):
         """Move a 1.5.0 install's channels into rooms, once. `channels` are (app, name, setup id) or
@@ -1447,7 +1478,7 @@ class Registry:
         {"rooms": [{"room", "key", "channel", "setup"}], "old_names": [...]}, or None when already migrated."""
         with self._edit() as data:
             self._owner(data, cred)
-            if data.get("legacy_migrated"):
+            if self._read_legacy_mark() or data.get("legacy_migrated"):
                 return None
             allowed = {str(n).strip().casefold() for n in allowed_names or () if str(n).strip()}
             entries = dedupe_channels(channels, key=lambda c: c[1])
@@ -1477,7 +1508,9 @@ class Registry:
             data["legacy_names"] = sorted(n for n in old if n.casefold() not in matched)
             data["legacy_read"] = True
             if mark:
-                data["legacy_migrated"] = _iso(self.clock())
+                when = _iso(self.clock())
+                data["legacy_migrated"] = when
+                self._write_legacy_mark(when)
             return {"rooms": made, "old_names": list(data["legacy_names"])}
 
 

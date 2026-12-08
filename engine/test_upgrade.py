@@ -361,6 +361,45 @@ class Upgrade(Case):
             recall_service.route_recall(h, {"q": ["sunstone"]})
         self.assertEqual(out[0][0], 401)
 
+    def test_uninstall_then_reconnect_never_recreates_old_channel_rooms_or_private_grants(self):
+        # 1. First connect migrates 1.5.0 channels: Desktop gets private=True, group gets private=False
+        self.assertEqual(self.cli(["connect", "claude-code"]), 0, self.text())
+        by_name = self.rooms_by_name()
+        self.assertEqual(by_name["Desktop"]["private"], True)
+        self.assertIn("group", by_name)
+        self.assertTrue(os.path.exists(self.reg().legacy_migrated_path))
+        # 2. Uninstall removes rooms.json, keeps the migration mark outside rooms.json
+        self.out.clear()
+        self.assertEqual(self.cli(["uninstall"]), 0, self.text())
+        self.assertFalse(os.path.exists(self.paths.rooms))
+        self.assertTrue(os.path.exists(self.reg().legacy_migrated_path))
+        self.assertTrue(os.path.exists(self.old))     # the 1.5.0 config.toml is still on disk
+        # Dry run after uninstall still reports the channels were already moved
+        self.out.clear()
+        self.assertEqual(self.cli(["connect", "claude-code", "--dry-run"]), 0, self.text())
+        self.assertIn("already moved into rooms", self.text())
+        # 3. Reconnect never re-creates Desktop/group rooms and grants no room private access
+        self.out.clear()
+        self.assertEqual(self.cli(["connect", "claude-code"]), 0, self.text())
+        after = self.reg().list_rooms(self.kc.get("owner"))
+        self.assertEqual([r["app"] for r in after], ["claude-code"])
+        self.assertFalse(after[0]["private"])
+        self.assertNotIn("is now the room", self.text())
+
+    def test_uninstall_preserves_legacy_mark_that_lived_only_in_rooms_json(self):
+        self.assertEqual(self.cli(["connect", "claude-code"]), 0, self.text())
+        # Simulate an install upgraded before the external mark existed (mark inside rooms.json only)
+        os.unlink(self.reg().legacy_migrated_path)
+        self.assertIsNotNone(self.reg().legacy_migrated())
+        self.assertEqual(self.cli(["uninstall"]), 0, self.text())
+        self.assertFalse(os.path.exists(self.paths.rooms))
+        self.assertTrue(os.path.exists(self.reg().legacy_migrated_path))
+        self.out.clear()
+        self.assertEqual(self.cli(["connect", "claude-code"]), 0, self.text())
+        after = self.reg().list_rooms(self.kc.get("owner"))
+        self.assertEqual([r["app"] for r in after], ["claude-code"])
+        self.assertFalse(after[0]["private"])
+
 
 class PeerAddress(Case):
     """F1 & security review rules 1 & 5: local means loopback peer AND no forwarding/tunnel headers; malformed Host is 400."""

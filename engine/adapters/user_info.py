@@ -365,13 +365,15 @@ class Visibility:
             return None
         if not isinstance(meta, dict):
             return None
+        if meta.get("private") is True and not self.people_allowed:
+            return False
         source_ids = meta.get("source_line_ids", ())
         if not isinstance(source_ids, (list, tuple)):
             return None
         return self._allows_chat_item(item_id, source_ids)
 
     def _hidden_chat_matches(self, rare):
-        if self.unreadable or not self.denied_ids:
+        if self.unreadable:
             return False
         question = " ".join(sorted(rare))
         for shelf in self.shelves:
@@ -382,8 +384,20 @@ class Visibility:
                 candidates = [item_id for item_id, _ in index.keyword(question, k=None)]
                 for start in range(0, len(candidates), 400):
                     for row in index.rows(candidates[start:start + 400]):
-                        if (self._indexed_chat_visibility(row["id"], row.get("metadata")) is False
-                                and len(rare & ix.words(row["text"])) >= 2):
+                        if len(rare & ix.words(row["text"])) < 2:
+                            continue
+                        try:
+                            meta = json.loads(row.get("metadata") or "{}")
+                        except (TypeError, ValueError):
+                            meta = None
+                        if not isinstance(meta, dict):
+                            continue
+                        if self.denied_ids:
+                            source_ids = meta.get("source_line_ids", ())
+                            if isinstance(source_ids, (list, tuple)) and not self._allows_chat_item(row["id"], source_ids):
+                                return True
+                        if meta.get("private") is True and self.access.private_only_refusal(
+                                dict(row, metadata=meta), shelf):
                             return True
             except (OSError, ValueError, sqlite3.Error):
                 continue
@@ -466,8 +480,7 @@ class Visibility:
             if getattr(shelf, "open_visible", None):
                 if self.unreadable:
                     continue
-                if self.denied_ids:
-                    visible = self._indexed_chat_visibility
+                visible = self._indexed_chat_visibility
             try:
                 count, counts = term_frequencies(asked, visible)
             except (OSError, ValueError, sqlite3.Error):

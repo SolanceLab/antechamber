@@ -68,7 +68,8 @@ class Recall(unittest.TestCase):
 
     def _recall(self, **kw):
         import copy
-        return mock.patch.object(R.antechamber_recall, "recall", lambda q, n, windows, room=None: copy.deepcopy(self.OUT))
+        return mock.patch.object(R.antechamber_recall, "recall",
+                                 lambda q, n, windows, room=None, **extra: copy.deepcopy(self.OUT))
 
     def test_keyless_recall_is_refused(self):
         with clean(), self._recall():
@@ -102,22 +103,49 @@ class Recall(unittest.TestCase):
             out = call("GET", "/antechamber/recall?q=how many times", headers=self.auth)["obj"]
         self.assertEqual((out["wide"], out["order"]), (True, "chrono"))
 
+    def test_hook_recall_route_passes_sealed_marker_false(self):
+        seen = []
+
+        def fake_recall(q, n, windows, room=None, **extra):
+            seen.append(extra)
+            return {"query": q, "searched": q, "winners": [], "shelves": {}, "failed": []}
+
+        with clean(), mock.patch.object(R.antechamber_recall, "recall", fake_recall):
+            res = call("GET", "/antechamber/recall?q=hello", headers=self.auth)
+        self.assertEqual(res["code"], 200)
+        self.assertEqual(seen, [{"sealed_marker": False}])
+
 
 class Health(unittest.TestCase):
     def test_ok_needs_settings_adapters_and_every_extension(self):
         # Hermetic since 5 Nov: /health also needs public_ready() (98c5cad), and this machine's settings now install unrefreshed public shelves (vaultsec 22 Oct, code 7b86959), so PUBLIC_SHELVES/REFRESHED are pinned here.
         with clean(), mock.patch.object(R.C, "LOADED", True), mock.patch.dict(R.antechamber_recall.SHELVES, {"a": object()}, clear=True), \
              mock.patch.object(R.C, "SERVICE_EXTENSIONS", []), mock.patch.object(R, "EXTENSIONS_LOADED", []), \
-             mock.patch.object(R.antechamber_recall, "PUBLIC_SHELVES", []), mock.patch.object(R, "REFRESHED", set()):
-            self.assertIs(call("GET", "/health")["obj"]["ok"], True)
+             mock.patch.object(R.antechamber_recall, "PUBLIC_SHELVES", []), mock.patch.object(R, "REFRESHED", set()), \
+             mock.patch.object(R, "REFRESH_ERRORS", set()):
+            h = call("GET", "/health")["obj"]
+            self.assertIs(h["ok"], True)
+            self.assertIs(h["indexing"], False)
             with mock.patch.object(R.antechamber_recall, "PUBLIC_SHELVES", [types.SimpleNamespace(name="p", index=object())]):
-                self.assertIs(call("GET", "/health")["obj"]["ok"], False)   # an unrefreshed public index keeps /health not-ok
+                hi = call("GET", "/health")["obj"]
+                self.assertIs(hi["ok"], False)   # an unrefreshed public index keeps /health not-ok
+                self.assertIs(hi["indexing"], True)  # reported separately from ok so connect never restarts it
+                R._note_round({"p": {"error": "boom"}})
+                he = call("GET", "/health")["obj"]
+                self.assertIs(he["ok"], False)
+                self.assertIs(he["indexing"], False)  # a refresh error is not indexing
+                R._note_round({"p": {"added": 1}})
+                hd = call("GET", "/health")["obj"]
+                self.assertIs(hd["ok"], True)
+                self.assertIs(hd["indexing"], False)
             with mock.patch.object(R.C, "SERVICE_EXTENSIONS", ["missing:register"]):
                 self.assertIs(call("GET", "/health")["obj"]["ok"], False)
+                self.assertIs(call("GET", "/health")["obj"]["indexing"], False)
             with mock.patch.dict(R.antechamber_recall.SHELVES, {}, clear=True):
                 self.assertIs(call("GET", "/health")["obj"]["ok"], False)
+                self.assertIs(call("GET", "/health")["obj"]["indexing"], False)
             R.add_hook("health_extra", lambda: {"extra": 1})
-            self.assertEqual(list(call("GET", "/health")["obj"]), ["ok", "config", "extra"])
+            self.assertEqual(list(call("GET", "/health")["obj"]), ["ok", "indexing", "config", "extra"])
 
     def test_a_missing_extension_fails_loudly(self):
         with mock.patch.object(R, "EXTENSIONS_LOADED", []):

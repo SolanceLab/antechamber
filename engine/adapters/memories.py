@@ -30,7 +30,8 @@ all alike (a method's memories differ in their content, never in their plumbing)
           "topic": "<a short topic>",                                    optional ("Personal" when absent)
           "source_line_ids": ["D1:3", "D1:5"],                           optional; message ids in the export
           "source_session_date": "2023-05-08",                           optional; else the file's session_date
-          "salience": 0.7, "valence": 0.4, "emotions": ["proud"]         optional, carried, never ranked here
+          "salience": 0.7, "valence": 0.4, "emotions": ["proud"],        optional, carried, never ranked here
+          "private": true                                                optional; absent on a person: card counts as private
         }
       ]
     }
@@ -54,7 +55,7 @@ from .notes import base_dir_of, resolve
 
 log = logging.getLogger("antechamber.adapters")
 
-READER_VERSION = 8   # 8: a file the engine's silo memory ties to a siloed shelf that no longer holds it is unresolved;  7: each export file a memory came from records the source shelf ids it belonged to when built;  6: 6: each memory records, per export file, whether its conversation and which quoted lines came from it; 5: each memory records the export files it came from (the read rule);  4: a source line id missing from the memory's own conversation is found across the export
+READER_VERSION = 9   # 9: carry each item's private flag (missing on a person: card counts as private); 8: a file the engine's silo memory ties to a siloed shelf that no longer holds it is unresolved;  7: each export file a memory came from records the source shelf ids it belonged to when built;  6: 6: each memory records, per export file, whether its conversation and which quoted lines came from it; 5: each memory records the export files it came from (the read rule);  4: a source line id missing from the memory's own conversation is found across the export
 
 
 def scan(folder, max_bytes):
@@ -350,8 +351,10 @@ def make_reader(export_path, max_bytes, sources=(), stamps_path=None, silo=None)
                 continue
             used.add(mid)
             emotions = [str(e) for e in m["emotions"]] if isinstance(m.get("emotions"), list) else []
+            raw_private = m.get("private")
+            private = raw_private if isinstance(raw_private, bool) else cid.lower().startswith("person:")
             meta = {"topic": topic, "salience": _num(m.get("salience")), "valence": _num(m.get("valence")),
-                    "emotions": emotions, "source_line_ids": ids,
+                    "emotions": emotions, "source_line_ids": ids, "private": private,
                     "lines": [{"id": i, "sender": v[0], "message": v[1]} for i in ids
                               for v in [line(cid, known, i)] if v is not None]}
             if export_path:

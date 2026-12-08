@@ -250,6 +250,100 @@ class Memories(unittest.TestCase):
         self.assertIn("folder", text)
         self.assertIn("redundant_with", text)
 
+    def test_person_cards_carry_private_flag_and_default_private_for_barred_rooms(self):
+        from unittest.mock import patch
+        import adapters
+        import antechamber_recall as recall
+        import rooms
+        from adapters.user_info import Visibility, SEALED_MARKER
+
+        self.assertGreaterEqual(memories.READER_VERSION, 9)
+        card = {
+            "conversation_id": "person:priya",
+            "title": "Priya",
+            "session_date": "2022-05-02",
+            "memories": [
+                {"topic": "Priya", "summary": "Priya keeps an obsidian telescope in her attic.", "private": True},
+                {"topic": "Priya", "summary": "Priya collects vermilion origami cranes daily."},  # no flag -> private
+                {"topic": "Priya", "summary": "Priya lives near the harbour lighthouse.", "private": False},
+            ],
+        }
+        conv = {
+            "conversation_id": "conv-priv",
+            "title": "Private note",
+            "session_date": "2022-05-03",
+            "memories": [
+                {"topic": "Secret", "summary": "The amethyst cipher stays inside the safe.", "private": True},
+                {"topic": "Open", "summary": "The copper kettle boils quickly every morning."},
+            ],
+        }
+        self._write("mem/person-priya.json", card)
+        self._write("mem/conv-priv.json", conv)
+        cfg = {
+            "_config_dir": self.tmp,
+            "index": {"dir": "idx-priv"},
+            "adapters": {"chatnotes": [{"id": "people-notes", "folder": "mem"}]},
+        }
+        reg = rooms.Registry(os.path.join(self.tmp, "rooms.json"))
+        owner = reg.create_owner(computer_id="desk")
+        barred = reg.enrol(owner, "codex", "desk")
+        allowed = reg.enrol(owner, "claude-code", "desk")
+        reg.set_room_private(owner, allowed["room"]["id"], True)
+        barred_caller = reg.identify(barred["key"])
+        allowed_caller = reg.identify(allowed["key"])
+
+        with patch.dict(recall.SHELVES, clear=True), \
+                patch.dict(recall.KINDS), \
+                patch.object(recall, "PUBLIC_SHELVES", []), \
+                patch.object(rooms, "default", lambda: reg):
+            recall.load_configured(specs=[], cfg=cfg, embedder=embedders.HashEmbedder(64))
+            refreshed = adapters.refresh_all(recall.PUBLIC_SHELVES)
+            self.assertTrue(all("error" not in r for r in refreshed.values()), refreshed)
+            shelf = recall.SHELVES["people-notes"]
+
+            # Metadata carries private correctly: person: defaults private, regular conv defaults public
+            by_summary = {h["text"]: h for h in shelf.search(ctx("Priya obsidian vermilion harbour amethyst copper"))}
+            for text, h in by_summary.items():
+                if "obsidian" in text or "vermilion" in text or "amethyst" in text:
+                    self.assertIs(h["metadata"]["private"], True, text)
+                elif "harbour" in text or "copper" in text:
+                    self.assertIs(h["metadata"]["private"], False, text)
+
+            # Barred room: gets NO private people fact (explicit or missing flag) and NO private conv item
+            with patch.object(rooms.Registry, "_sealed_coin", return_value=3):   # no false-positive marker
+                for q in ("obsidian telescope", "vermilion origami", "amethyst cipher"):
+                    out = recall.recall(q, room=barred_caller, shelves=["people-notes"], solo=True)
+                    winners_text = json.dumps(out["winners"])
+                    for secret in ("obsidian telescope", "vermilion origami", "amethyst cipher"):
+                        self.assertNotIn(secret, winners_text, q)
+                    self.assertNotIn("sealed", out)
+                # Explicit private: false on person: card AND unflagged regular conv stay readable
+                out_shared = recall.recall("harbour lighthouse", room=barred_caller, shelves=["people-notes"], solo=True)
+                self.assertTrue(any("harbour lighthouse" in w.get("text", "") for w in out_shared["winners"]))
+                out_open = recall.recall("copper kettle", room=barred_caller, shelves=["people-notes"], solo=True)
+                self.assertTrue(any("copper kettle" in w.get("text", "") for w in out_open["winners"]))
+
+            # Barred room with coin=1 (marker only on real private match): private people facts trigger the marker,
+            # while no content is leaked; direct open_item answers "not found"
+            with patch.object(rooms.Registry, "_sealed_coin", return_value=1):
+                out_m1 = recall.recall("obsidian telescope", room=barred_caller, shelves=["people-notes"], solo=True)
+                self.assertNotIn("obsidian telescope", json.dumps(out_m1["winners"]))
+                self.assertEqual(out_m1.get("sealed"), SEALED_MARKER)
+                out_m2 = recall.recall("vermilion origami", room=barred_caller, shelves=["people-notes"], solo=True)
+                self.assertNotIn("vermilion origami", json.dumps(out_m2["winners"]))
+                self.assertEqual(out_m2.get("sealed"), SEALED_MARKER)
+
+            # Allowed room: gets both private people facts via recall and open_item
+            out_a1 = recall.recall("obsidian telescope", room=allowed_caller, shelves=["people-notes"], solo=True)
+            self.assertTrue(any("obsidian telescope" in w.get("text", "") for w in out_a1["winners"]))
+            out_a2 = recall.recall("vermilion origami", room=allowed_caller, shelves=["people-notes"], solo=True)
+            self.assertTrue(any("vermilion origami" in w.get("text", "") for w in out_a2["winners"]))
+
+            priv_id = out_a2["winners"][0]["id"]
+            self.assertIn("vermilion origami", Visibility([shelf], None, allowed_caller).open_item(shelf, priv_id))
+            with self.assertRaises(ValueError):
+                Visibility([shelf], None, barred_caller).open_item(shelf, priv_id)
+
 
 if __name__ == "__main__":
     unittest.main()
