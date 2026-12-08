@@ -159,6 +159,7 @@ class StoreAddListRemoveEndToEnd(unittest.TestCase):
         self.enterContext(patch.object(C, "DIR", self.paths.config_dir))
         self.enterContext(patch.object(C, "SHELF_ADAPTERS", []))
         self.enterContext(patch.object(C, "SERVICE_EXTENSIONS", []))
+        self.enterContext(patch.object(C, "SERVICE_EXTENSION_PATHS", []))
         self.enterContext(patch.object(C, "INDEX_REFRESH_MINUTES", 15.0))
         self.enterContext(patch.object(rooms, "default", lambda: rooms.Registry(self.paths.rooms)))
 
@@ -176,13 +177,17 @@ class StoreAddListRemoveEndToEnd(unittest.TestCase):
         boot_http = FakeHttp({f"http://127.0.0.1:{self.port}": (self.world, self.paths)})
         self.http = boot_http
         self.assertEqual(self.cli(["connect", "claude-code"]), 0, self.text())
+        setup_id = connect.resolve_setup("claude-code", {}, self.home).id
+        stored = json.loads(self.kc.get(connect.key_name("claude-code", setup_id)))
+        self.room_key = stored["key"]
+        # Allow private access on this test room so barred-room randomized sealed markers
+        # (25% on misses) never replace "No matches" in the store add/remove assertions.
+        self.assertEqual(self.cli(["room", "private", stored["room"], "on"]), 0, self.text())
         C.reload()
         recall_service.reload_stores()
         threading.Thread(target=self.srv.serve_forever, args=(0.05,), daemon=True).start()
         self.addCleanup(self.srv.shutdown)
         self.http = connect.Http()
-        setup_id = connect.resolve_setup("claude-code", {}, self.home).id
-        self.room_key = json.loads(self.kc.get(connect.key_name("claude-code", setup_id)))["key"]
 
     def cli(self, argv, **kw):
         self.out.clear()

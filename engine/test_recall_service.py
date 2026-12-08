@@ -152,6 +152,49 @@ class Health(unittest.TestCase):
             with self.assertRaises(ImportError):
                 R.load_extensions(["no_such_extension_module:register"])
 
+    def test_extension_paths_inside_config_folder_loads_extension(self):
+        import sys
+        with tempfile.TemporaryDirectory() as tmp:
+            ext_dir = os.path.join(tmp, "extensions", "sample", "mcp")
+            os.makedirs(ext_dir, exist_ok=True)
+            mod_name = "_test_ext_mod_inside"
+            with open(os.path.join(ext_dir, f"{mod_name}.py"), "w", encoding="utf-8") as f:
+                f.write("def register(svc):\n    svc.add_post('/mcp/sample_ext', lambda h: h._send(200, {'ok': True}))\n")
+            saved_path = list(sys.path)
+            try:
+                with clean(), mock.patch.object(R, "EXTENSIONS_LOADED", []):
+                    R.load_extensions([f"{mod_name}:register"], extension_paths=["extensions/sample/mcp"], config_dir=tmp)
+                    self.assertIn(os.path.realpath(ext_dir), sys.path)
+                    self.assertEqual(call("POST", "/mcp/sample_ext"), {"code": 200, "obj": {"ok": True}})
+            finally:
+                sys.path[:] = saved_path
+                sys.modules.pop(mod_name, None)
+
+    def test_extension_paths_outside_config_folder_are_refused(self):
+        import sys
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as outside:
+            link_path = os.path.join(tmp, "extensions", "escape")
+            os.makedirs(os.path.dirname(link_path), exist_ok=True)
+            os.symlink(outside, link_path)
+            saved_path = list(sys.path)
+            try:
+                for bad in (
+                    [outside],
+                    ["../outside"],
+                    [tmp],
+                    ["."],
+                    ["extensions/escape"],
+                    [link_path],
+                    "extensions/not_a_list",
+                    [""],
+                ):
+                    with mock.patch.object(R, "EXTENSIONS_LOADED", []):
+                        with self.assertRaises(ValueError, msg=f"expected refusal for {bad!r}"):
+                            R.load_extensions([], extension_paths=bad, config_dir=tmp)
+                self.assertEqual(sys.path, saved_path)
+            finally:
+                sys.path[:] = saved_path
+
 
 class Refresher(unittest.TestCase):
     def test_none_without_public_adapters(self):

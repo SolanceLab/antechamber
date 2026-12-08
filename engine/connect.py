@@ -65,6 +65,7 @@ import webbrowser
 
 from cli_cmd import package_version, run_command
 import access
+import extensions
 import rooms
 
 KEYCHAIN_SERVICE = "antechamber"
@@ -147,6 +148,8 @@ class Paths:
         self.lock = os.path.join(self.config_dir, "connect.lock")
         self.index = os.path.join(self.config_dir, "engine-index")
         self.logs = os.path.join(self.config_dir, "logs")
+        self.extensions = os.path.join(self.config_dir, "extensions")
+        self.scriptorium_ext = os.path.join(self.extensions, "scriptorium")
         self.notes = os.path.join(home, ".local", "share", "antechamber", "notes")
 
 
@@ -997,18 +1000,19 @@ class Setup:
         self.say("The engine is running again.")
 
     # ---- connect
-    def connect(self, app, join=None, engine=None, agents=(), plugin=None, where=None, new_agents=(), dry_run=False):
+    def connect(self, app, join=None, engine=None, agents=(), plugin=None, where=None, new_agents=(), dry_run=False,
+                extension_dir=None):
         """`agents`: existing agents to reuse, by id or name (a name no agent has makes a new one); `new_agents`:
         names for new agents. Neither given: the owner picks when asked, else one agent named after the app.
         `dry_run`: say what the upgrade from an earlier install would change, and change nothing."""
         if dry_run:
             return self.dry_run(app)
-        done = self._connect(app, join, engine, agents, plugin, where, new_agents)
+        done = self._connect(app, join, engine, agents, plugin, where, new_agents, extension_dir)
         if done == 0 and parse_app(app)[0] == "codex":
             self.say(CODEX_HOOKS)
         return done
 
-    def _connect(self, app, join, engine, agents, plugin, where, new_agents):
+    def _connect(self, app, join, engine, agents, plugin, where, new_agents, extension_dir=None):
         original = app
         app, kind, room_name = parse_app(app)
         setup = self.setup_of(app)
@@ -1019,6 +1023,16 @@ class Setup:
         self._owner_made = False      # F5: set only by the run that creates the owner credential
         agents = chosen or [{"default": app.split(":")[-1]}]   # never another room's agent of that name
         plugin = plugin or "antechamber"
+        if extension_dir is not None:
+            if plugin != extensions.SCRIPTORIUM_PLUGIN:
+                raise Stop("--extension-dir is only used with --plugin scriptorium. Nothing was changed.", 2)
+            if join:
+                raise Stop("The Scriptorium add-on must be installed on the engine's computer, not with --join. "
+                           "Nothing was changed.", 2)
+            try:
+                extensions.check_install(extension_dir, self.paths.scriptorium_ext)
+            except ValueError as e:
+                raise Stop(f"{e} Nothing was changed.", 2) from None
         self.keys.check()
         with self._locked():
             state = self._state()
@@ -1026,11 +1040,21 @@ class Setup:
                 return self._join(state, app, setup, room_name, join, engine, agents, plugin, raw_app)
             url = state.get("engine") or self.local_url(state)
             if state.get("role") == "joined":
+                if extension_dir is not None:
+                    raise Stop("This computer joined an engine on another computer. Install the Scriptorium add-on "
+                               "on the engine's computer, not here. Nothing was changed.", 2)
                 if not self._stored(app, setup, raw=True):
                     raise Stop(f"This computer joined an engine on another computer. To add {app_label(app)}, run "
                                f"{run_command(['engine', 'code', raw_app])} on that computer, then connect again here with --join "
                                "and the code.", 4)
                 return self._reuse(state, app, setup, plugin, raw_app)
+            if extension_dir is not None:
+                try:
+                    extensions.check_install(extension_dir, self.paths.scriptorium_ext)
+                    cur_cfg = tomllib.loads(self._read_settings_text()) if os.path.exists(self.paths.settings) else None
+                    extensions.find_scriptorium_root(self.paths, self.environ, cur_cfg)
+                except ValueError as e:
+                    raise Stop(f"{e} Nothing was changed.", 2) from None
             owner = self.keys.get("owner")
             health = self.answers(url)
             here = self._engine_here(state)
@@ -1090,10 +1114,69 @@ class Setup:
             if legacy:
                 self._migrate_rooms(owner, state, legacy, channels)
                 state = self._state()
+            if extension_dir is not None:
+                self._install_scriptorium(state, app, setup, extension_dir)
+                health = self.answers(state.get("engine") or self.local_url(state))
             res = self._register(state, app, setup, kind, room_name, agents, plugin, owner)
             if res == 0 and health and health.get("indexing") is True and health.get("ok") is not True:
                 self.say("The engine is still indexing your notes in the background; search will fill in as it finishes.")
             return res
+
+    def _scriptorium_answers(self, url, stored=None):
+        """True when POST /mcp/scriptorium is mounted and answering on the engine (200 with result, or 401 when no
+        valid room key is sent yet; 404 means the add-on is not loaded)."""
+        headers = {"Authorization": f"Bearer {stored['key']}"} if stored and stored.get("key") else {}
+        status, body = self.http.post(
+            url + "/mcp/scriptorium",
+            {"jsonrpc": "2.0", "id": 1, "method": "ping"},
+            timeout=10,
+            headers=headers,
+        )
+        if stored and stored.get("key"):
+            return (status == 200 and isinstance(body, dict) and "result" in body) or status == 401
+        return status in (200, 401)
+
+    def _install_scriptorium(self, state, app, setup, extension_dir):
+        """Copy the validated Scriptorium add-on into extensions/scriptorium/, update engine.toml, restart the engine,
+        and verify /mcp/scriptorium answers."""
+        raw_text = self._read_settings_text()
+        cur_cfg = tomllib.loads(raw_text)
+        ext_mcp = os.path.join(self.paths.scriptorium_ext, "mcp")
+        try:
+            root_info = extensions.find_scriptorium_root(self.paths, self.environ, cur_cfg)
+            new_text, toml_changed = extensions.update_engine_toml(
+                raw_text, ext_mcp, root_info, config_dir=self.paths.config_dir
+            )
+            plan = extensions.install_bundle(extension_dir, self.paths.scriptorium_ext)
+        except (OSError, ValueError) as e:
+            raise Stop(f"{e} Nothing was changed.", 2) from None
+        os.makedirs(root_info["root"], exist_ok=True)
+        if toml_changed:
+            self._write_settings_text(new_text)
+        url = state.get("engine") or self.local_url(state)
+        stored = self._stored(app, setup)
+        need_restart = plan["action"] in ("install", "update") or toml_changed or not self._scriptorium_answers(url, stored)
+        if need_restart:
+            service = self._need_service()
+            if service.installed() and not self._service_stale():
+                service.restart()
+            else:
+                service.install(*self._program())
+            self.wait_for_health(url)
+        if not self._scriptorium_answers(url, stored):
+            log = os.path.join(self.paths.logs, "engine.log")
+            raise Stop(f"The engine restarted, but /mcp/scriptorium did not answer. Check the engine log at {log}.", 5)
+        if plan["action"] == "install":
+            self.say(f"Installed the Scriptorium add-on ({plan['version']}) into {self.paths.scriptorium_ext}.")
+        elif plan["action"] == "update":
+            self.say(f"Updated the Scriptorium add-on from {plan['previous']} to {plan['version']}.")
+        else:
+            self.say(f"Scriptorium add-on ({plan['version']}) is already up to date.")
+        if root_info["write"]:
+            if root_info["source"] == "default":
+                self.say(f"Scriptorium folder: {root_info['root']}.")
+            else:
+                self.say(f"Kept Scriptorium folder from {root_info['source']}: {root_info['root']}.")
 
     def _channel_rooms(self, legacy):
         """(app id, room name, setup id) for each former channel, deduplicated by casefold.
@@ -1951,11 +2034,16 @@ class Setup:
         with self._locked():
             state = self._state()
             entry = (state.get("apps") or {}).get(entry_name(app, setup))
-            if plugin and entry and plugin in entry["plugins"]:
-                entry["plugins"].remove(plugin)
-                if entry["plugins"]:
-                    self._save(state)
-                    self.say(f"Removed {plugin}. {app_label(app)} keeps its key: "
+            if plugin and entry:
+                if plugin in entry["plugins"]:
+                    entry["plugins"].remove(plugin)
+                    if entry["plugins"]:
+                        self._save(state)
+                        self.say(f"Removed {plugin}. {app_label(app)} keeps its key: "
+                                 f"{', '.join(entry['plugins'])} still uses it.")
+                        return 0
+                elif entry["plugins"]:
+                    self.say(f"{plugin} isn't registered for {app_label(app)}; {app_label(app)} keeps its key: "
                              f"{', '.join(entry['plugins'])} still uses it.")
                     return 0
             stored = self._stored(app, setup)
@@ -2066,23 +2154,34 @@ class Setup:
             removed.append("the keys")
             if isinstance(self.keys, KeyFile):
                 self.keys.remove()
+            scriptorium_root = None
+            with contextlib.suppress(OSError, tomllib.TOMLDecodeError):
+                if os.path.exists(self.paths.settings):
+                    with open(self.paths.settings, "rb") as f:
+                        scr = tomllib.load(f).get("scriptorium")
+                    if isinstance(scr, dict) and isinstance(scr.get("root"), str) and scr["root"].strip():
+                        scriptorium_root = scr["root"].strip()
             for p in (self.paths.settings, self.paths.state):     # lock files stay: see below
                 with contextlib.suppress(FileNotFoundError):
                     os.unlink(p)
-            for d in (self.paths.index, self.paths.logs):
+            had_ext = os.path.exists(self.paths.extensions)
+            for d in (self.paths.index, self.paths.logs, self.paths.extensions):
                 shutil.rmtree(d, ignore_errors=True)
+            if had_ext:
+                removed.append("the add-on copies")
             removed.append("the engine's settings")
             self.say("Removed " + ", ".join(removed[:-1]) + " and " + removed[-1] + ".")
             self.say("Reset: rooms, agents, shelf switches and May-read grants (reconnecting makes fresh agent ids "
                      "and starts shelves shared).")
+            scr_kept = f" and your Scriptorium notes and journals in {scriptorium_root}" if scriptorium_root else ""
             if delete_notes:
                 shutil.rmtree(self.paths.notes, ignore_errors=True)
-                self.say(f"Deleted the notes in {self.paths.notes}. Kept: your journals.")
+                self.say(f"Deleted the notes in {self.paths.notes}. Kept: your journals{scr_kept}.")
             elif os.path.isdir(self.paths.notes):
-                self.say(f"Kept: your notes in {self.paths.notes} and your journals. To delete the notes too, run: "
+                self.say(f"Kept: your notes in {self.paths.notes}, your journals{scr_kept}. To delete the notes too, run: "
                          f"{run_command(['uninstall', '--delete-notes'])}")
             else:
-                self.say("Kept: your notes and your journals.")
+                self.say(f"Kept: your notes and your journals{scr_kept}.")
         # connect.lock and rooms.json.lock are kept: a command already waiting on one holds that very file, and a
         # new file in its place would let the next command run beside it. They are empty.
         return 0
@@ -2112,6 +2211,8 @@ def parser():
     c.add_argument("--new-agent", action="append", default=[], metavar="NAME",
                    help="a new agent on this app, with its own id and journal")
     c.add_argument("--plugin", help="the plugin calling connect (default antechamber)")
+    c.add_argument("--extension-dir", metavar="DIR",
+                   help="folder holding a plugin's engine add-on bundle (used with --plugin scriptorium)")
     w = c.add_mutually_exclusive_group()
     w.add_argument("--local", dest="where", action="store_const", const="local", help="start the engine on this computer")
     w.add_argument("--cloud", dest="where", action="store_const", const="cloud", help="run the engine in the cloud")
@@ -2180,7 +2281,7 @@ def main(argv=None, **deps):
         if args.cmd == "connect":
             return s.connect(args.app, join=args.join, engine=args.engine, agents=args.agent,
                              new_agents=args.new_agent, plugin=args.plugin,
-                             where=args.where, dry_run=args.dry_run)
+                             where=args.where, dry_run=args.dry_run, extension_dir=args.extension_dir)
         if args.cmd == "disconnect":
             return s.disconnect(args.app, plugin=args.plugin)
         if args.cmd == "uninstall":

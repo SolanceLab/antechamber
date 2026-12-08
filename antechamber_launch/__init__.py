@@ -24,10 +24,11 @@ def usage():
     except (SystemExit, Exception):
         cmd = "antechamber connect claude-code"
     return (
-        "usage: antechamber-mcp [--help] [--where]\n\n"
+        "usage: antechamber-mcp [--route scriptorium] [--help] [--where]\n\n"
         "Antechamber's connector: the app starts it, it speaks MCP on stdin and stdout and forwards every message to your one\n"
         "Antechamber engine, with this app's room key from the keychain. It never runs an engine of its own.\n"
         f"Connect this app once first, in a terminal: {cmd} (or codex, antigravity).\n"
+        "  --route NAME  forward to an add-on route instead of /mcp (for example scriptorium)\n"
         "  --where   print the bundled engine folder\n"
         "  -h, --help  show this text"
     )
@@ -51,7 +52,7 @@ def main():
         return
     sys.path.insert(0, d)
     import connector
-    connector.main()
+    connector.main(argv=args)
 
 
 def hook():

@@ -36,6 +36,11 @@ PROMPT_CAP = 2000
 RECALL_LIMIT = 5
 STDIN_CAP = 1_000_000
 FORWARD_SECONDS = 120.0    # one forwarded MCP message
+SCRIPTORIUM_STATUS_TOOL = {
+    "name": "scriptorium_status",
+    "description": "Scriptorium is not added to the Antechamber engine yet. Call this to see how to add it.",
+    "inputSchema": {"type": "object", "properties": {}},
+}
 APPS = ("claude-code", "codex", "antigravity")
 CLAIM_WAIT = 5.0           # how long the claim hook waits for a service it started
 START_WAIT = 10.0          # seconds to wait for the engine after starting its service
@@ -43,6 +48,38 @@ CLAIM_SECONDS = 8.0        # the whole claim hook, starting the service included
 STATUS_TOOL = {"name": "antechamber_status",
                "description": "Antechamber is not connected in this app yet. Call this to see how to connect it.",
                "inputSchema": {"type": "object", "properties": {}}}
+ROUTES = {"": "/mcp", "antechamber": "/mcp", "scriptorium": "/mcp/scriptorium"}
+
+
+def parse_route(argv=None, environ=None, hint=None):
+    """The requested route name ('' for default /mcp, or 'scriptorium').
+    Precedence: explicit hint > --route in argv > ANTECHAMBER_ROUTE in environ."""
+    if hint is not None:
+        return str(hint).strip()
+    if argv:
+        args = list(argv)
+        for i, arg in enumerate(args):
+            if arg == "--route":
+                return str(args[i + 1]).strip() if i + 1 < len(args) else "__missing__"
+            if arg.startswith("--route="):
+                return arg.split("=", 1)[1].strip()
+    if environ is not None:
+        return str(environ.get("ANTECHAMBER_ROUTE") or "").strip()
+    return ""
+
+
+def scriptorium_connect_command(app, ext_dir=None):
+    ext = str(ext_dir or "").strip()
+    if ext:
+        return run_command(["connect", app, "--plugin", "scriptorium", "--extension-dir", ext])
+    return run_command(["connect", app, "--plugin", "scriptorium"]) + " --extension-dir <dir>"
+
+
+def scriptorium_missing_message(app, ext_dir=None, connected=True):
+    cmd = scriptorium_connect_command(app, ext_dir)
+    if connected:
+        return f"The Scriptorium add-on is not installed in the Antechamber engine yet. Run once in a terminal: {cmd}"
+    return f"Scriptorium is not connected in this app yet. Run once in a terminal: {cmd}"
 
 
 def down_message(app):
@@ -113,10 +150,11 @@ class Connection:
     """This setup's way into the engine: app, setup, engine address, room key and badge (or why there is none)."""
 
     def __init__(self, app, setup=None, url=None, key=None, badge=None, note=None, problem=None, local=True,
-                 agent=None, badges=None):
+                 agent=None, badges=None, route="", path="/mcp", ext_dir=""):
         self.app, self.setup, self.url, self.key, self.badge = app, setup, url, key, badge
         self.note, self.problem, self.local = note, problem, local
         self.agent, self.badges = agent, dict(badges or {})
+        self.route, self.path, self.ext_dir = route, path, ext_dir
 
     def headers(self, badge=False):
         """The engine headers; `badge` overrides this process's badge (None sends none)."""
@@ -136,14 +174,22 @@ def _state(paths):
         return {}
 
 
-def resolve(environ=None, home=None, keys=None, app=None):
+def resolve(environ=None, home=None, keys=None, app=None, route=None):
     """The Connection for this process (`app`: a hint, see detect_app). Never raises: a missing key or keychain gives a Connection with `problem`."""
     environ = os.environ if environ is None else environ
     home = home or os.path.expanduser("~")
+    raw_route = parse_route(environ=environ, hint=route)
+    canon_route = "" if raw_route in ("", "antechamber") else raw_route
+    ext_dir = str(environ.get("SCRIPTORIUM_EXTENSION_DIR") or "").strip()
     app = detect_app(environ, app)
+    if canon_route not in ROUTES:
+        shown = "(missing)" if raw_route == "__missing__" else repr(raw_route)
+        return Connection(app or "claude-code", problem=f"Unknown route {shown}. Use --route scriptorium or omit --route.")
+    path = ROUTES[canon_route]
     if app is None:
         return Connection("claude-code", problem=(
-            "Antechamber can't tell which app started it. Set ANTECHAMBER_APP to claude-code, codex, or antigravity."))
+            "Antechamber can't tell which app started it. Set ANTECHAMBER_APP to claude-code, codex, or antigravity."),
+            route=canon_route, path=path, ext_dir=ext_dir)
     paths = K.Paths(home)
     state = _state(paths)
     setup = K.resolve_setup(app, environ, home)
@@ -158,20 +204,24 @@ def resolve(environ=None, home=None, keys=None, app=None):
             if raw:
                 break
     except K.Stop as e:
-        return Connection(app, setup, problem=f"Antechamber can't read this app's key. {e}")
+        return Connection(app, setup, problem=f"Antechamber can't read this app's key. {e}",
+                          route=canon_route, path=path, ext_dir=ext_dir)
     try:
         stored = json.loads(raw) if raw else None
     except ValueError:
         stored = None
     if not isinstance(stored, dict) or not stored.get("key"):
-        return Connection(app, setup, problem=not_connected(app))
+        problem = (scriptorium_missing_message(app, ext_dir, connected=False)
+                   if canon_route == "scriptorium" else not_connected(app))
+        return Connection(app, setup, problem=problem, route=canon_route, path=path, ext_dir=ext_dir)
     url = str(stored.get("engine") or "").rstrip("/")
     if not url or not K._safe_address(url):
         url = f"http://127.0.0.1:{int(state.get('port') or K.DEFAULT_PORT)}"
     badges = stored.get("badges") if isinstance(stored.get("badges"), dict) else {}
     agent, note = choose_agent(stored, environ.get("ANTECHAMBER_AGENT"))
     return Connection(app, setup, url, stored["key"], badges.get(agent) if agent else None, note,
-                      local=K._loopback(url), agent=agent, badges=badges)
+                      local=K._loopback(url), agent=agent, badges=badges,
+                      route=canon_route, path=path, ext_dir=ext_dir)
 
 
 # ---------------------------------------------------------------- the engine's service
@@ -265,7 +315,7 @@ def _say(m, text):
     return {"jsonrpc": "2.0", "id": m["id"], "error": {"code": -32603, "message": text}}
 
 
-def offline_answer(msg, text):
+def offline_answer(msg, text, tool=None, server_name="antechamber"):
     """The whole MCP surface when this setup is not connected: one tool, and every call to it says `text`."""
     if not isinstance(msg, dict) or msg.get("id") is None:
         return None
@@ -274,11 +324,11 @@ def offline_answer(msg, text):
         asked = params.get("protocolVersion") if isinstance(params, dict) else None
         return {"jsonrpc": "2.0", "id": rid, "result": {
             "protocolVersion": asked if asked in PROTOCOLS else PROTOCOLS[0], "capabilities": {"tools": {}},
-            "serverInfo": {"name": "antechamber", "version": "1.0.0"}}}
+            "serverInfo": {"name": server_name, "version": "1.0.0"}}}
     if method == "ping":
         return {"jsonrpc": "2.0", "id": rid, "result": {}}
     if method == "tools/list":
-        return {"jsonrpc": "2.0", "id": rid, "result": {"tools": [STATUS_TOOL]}}
+        return {"jsonrpc": "2.0", "id": rid, "result": {"tools": [tool or STATUS_TOOL]}}
     if method == "tools/call":
         return {"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": text}]}}
     return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": f"method not found: {method}"}}
@@ -289,9 +339,17 @@ class Forwarder:
         self.conn, self.http, self.home = conn, http, home
         self.run, self.system, self.sleep = run, system, sleep
         self.log = log or (lambda s: print(f"antechamber: {s}", file=sys.stderr, flush=True))
+        self._logged_missing = False
 
     def _post(self, msg):
-        return self.http.post(self.conn.url + "/mcp", msg, timeout=FORWARD_SECONDS, headers=self.conn.headers())
+        return self.http.post(self.conn.url + self.conn.path, msg, timeout=FORWARD_SECONDS, headers=self.conn.headers())
+
+    def _offline(self, msg, text):
+        tool = SCRIPTORIUM_STATUS_TOOL if self.conn.route == "scriptorium" else STATUS_TOOL
+        name = "scriptorium" if self.conn.route == "scriptorium" else "antechamber"
+        if isinstance(msg, list):
+            return [a for a in (offline_answer(m, text, tool=tool, server_name=name) for m in msg) if a is not None] or None
+        return offline_answer(msg, text, tool=tool, server_name=name)
 
     def handle_line(self, line):
         """One stdin line -> the answer to write (a dict or list), or None."""
@@ -300,9 +358,7 @@ class Forwarder:
         except ValueError:
             return {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse error"}}
         if self.conn.problem:
-            if isinstance(msg, list):
-                return [a for a in (offline_answer(m, self.conn.problem) for m in msg) if a is not None] or None
-            return offline_answer(msg, self.conn.problem)
+            return self._offline(msg, self.conn.problem)
         status, body = self._post(msg)
         if status is None:           # nothing answered: start the service once, then try again
             if ensure_engine(self.conn, self.http, self.home, self.run, self.system, self.sleep):
@@ -312,8 +368,16 @@ class Forwarder:
         if status == 202 or (status == 200 and body is None):
             return None
         app = self.conn.app
+        if status == 404 and self.conn.route == "scriptorium":
+            text = scriptorium_missing_message(app, self.conn.ext_dir, connected=True)
+            if not self._logged_missing:
+                self.log(text)
+                self._logged_missing = True
+            return self._offline(msg, text)
         if status == 401:
-            text = disconnected_message(app)
+            text = (f"This app was disconnected from Antechamber. Run once in a terminal: "
+                    f"{scriptorium_connect_command(app, self.conn.ext_dir)}"
+                    if self.conn.route == "scriptorium" and self.conn.ext_dir else disconnected_message(app))
         elif status is None:
             text = down_message(app)
         else:
@@ -340,17 +404,20 @@ class Forwarder:
 
 
 def main(environ=None, home=None, keys=None, http=None, run=None, system=None, sleep=time.sleep,
-         stdin=None, stdout=None, stderr=None):
+         stdin=None, stdout=None, stderr=None, argv=None, route=None):
     """`antechamber-mcp`. The first log line says plainly when this app is not connected."""
     stderr = stderr or sys.stderr
     home = home or os.path.expanduser("~")
-    conn = resolve(environ, home, keys)
+    eff_env = os.environ if environ is None else environ
+    eff_route = parse_route(argv=argv, environ=eff_env, hint=route)
+    conn = resolve(eff_env, home, keys, route=eff_route)
     log = lambda s: print(f"antechamber: {s}", file=stderr, flush=True)
     http = http or K.Http()
     if conn.problem:
         log(conn.problem)
     else:
-        log(f"forwarding to the engine at {conn.url} ({K.app_label(conn.app)})")
+        route_note = f", {conn.route}" if conn.route else ""
+        log(f"forwarding to the engine at {conn.url} ({K.app_label(conn.app)}{route_note})")
         if conn.note:
             log(conn.note)
         if not ensure_engine(conn, http, home, run, system, sleep):

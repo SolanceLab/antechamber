@@ -7,7 +7,7 @@ GET /health                              ok (settings loaded, adapters installed
 Everything else comes from extensions named in the settings file ([service] extensions = ["module:fn"]); each
 is called with this module at startup and adds routes (add_get, add_post, add_verb) and hooks (add_hook).
 Public adapters' indexes refresh in the background (start_refresher), never inside a recall."""
-import ipaddress, json, re, sys, urllib.parse
+import ipaddress, json, os, re, sys, urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import config as C   # machine settings (~/.config/antechamber/config.toml), never in code
 import antechamber_recall
@@ -309,12 +309,43 @@ class H(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
-def load_extensions(specs=None):
+def _resolve_extension_paths(paths, config_dir=None):
+    """Validate [service] extension_paths: every entry must resolve strictly inside the engine's config folder.
+    Raises ValueError on any path outside that folder (including symlinks pointing outside)."""
+    if not paths:
+        return []
+    if not isinstance(paths, (list, tuple)):
+        raise ValueError("service.extension_paths must be a list of folders")
+    base = os.path.realpath(C.DIR if config_dir is None else config_dir)
+    resolved = []
+    for raw in paths:
+        if not isinstance(raw, str) or not raw.strip():
+            raise ValueError(f"invalid extension path: {raw!r}")
+        expanded = os.path.expanduser(raw.strip())
+        candidate = expanded if os.path.isabs(expanded) else os.path.join(base, expanded)
+        real = os.path.realpath(candidate)
+        try:
+            inside = os.path.commonpath([base, real]) == base and real != base
+        except ValueError:
+            inside = False
+        if not inside:
+            raise ValueError(f"extension path must be inside the engine's config folder ({base}): {raw}")
+        resolved.append(real)
+    return resolved
+
+
+def load_extensions(specs=None, extension_paths=None, config_dir=None):
     """Call each configured "module:fn" with this service. An import error raises: a service missing an
     extension it was told to load must crash (health would roll the deploy back), never run half-dressed."""
     import importlib
-    specs=C.SERVICE_EXTENSIONS if specs is None else specs
-    if specs: antechamber_recall._import_root()
+    specs = C.SERVICE_EXTENSIONS if specs is None else specs
+    paths = C.SERVICE_EXTENSION_PATHS if extension_paths is None else extension_paths
+    checked = _resolve_extension_paths(paths, config_dir=config_dir)
+    if specs:
+        antechamber_recall._import_root()
+    for p in checked:
+        if p not in sys.path:
+            sys.path.append(p)
     for spec in specs:
         if spec in EXTENSIONS_LOADED: continue
         mod,_,fn=spec.partition(":")

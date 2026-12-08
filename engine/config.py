@@ -28,12 +28,14 @@ _d = _read()
 
 def reload():
     """Read the settings file again after engine.toml changes."""
-    global _d, LOADED, DIR, INDEX_REFRESH_MINUTES, SHELF_ADAPTERS
+    global _d, LOADED, DIR, INDEX_REFRESH_MINUTES, SHELF_ADAPTERS, SERVICE_EXTENSION_PATHS
     _d = _read()
     LOADED = bool(_d)
     DIR = os.path.dirname(os.path.abspath(PATH))
     INDEX_REFRESH_MINUTES = float(_get("index", "refresh_minutes", 15))
     SHELF_ADAPTERS = [] if STDIO else list(_get("shelves", "adapters", []))
+    raw_ep = _get("service", "extension_paths", [])
+    SERVICE_EXTENSION_PATHS = [] if STDIO else (list(raw_ep) if isinstance(raw_ep, list) else raw_ep)
 
 
 def get(section, key, default=None):
@@ -59,13 +61,17 @@ PG_HOST = _get("postgres", "host", "localhost")
 SHELF_ADAPTERS = list(_get("shelves", "adapters", []))           # each names an ordered list of Shelf
 SHELF_IMPORT_ROOT = _get("shelves", "import_root", "..")
 SERVICE_EXTENSIONS = list(_get("service", "extensions", []))     # each names a register(service) function
+_raw_ext_paths = _get("service", "extension_paths", [])
+SERVICE_EXTENSION_PATHS = list(_raw_ext_paths) if isinstance(_raw_ext_paths, list) else _raw_ext_paths
 # The plugin's stdio server (the launcher sets ANTECHAMBER_STDIO=1) stands alone: it never imports modules a settings
 # file names. IGNORED_SERVICE_ONLY lists what was named and skipped, so the server can say so once.
 STDIO = os.environ.get("ANTECHAMBER_STDIO") == "1"
 IGNORED_SERVICE_ONLY = []
 if STDIO:
-    IGNORED_SERVICE_ONLY = [k for k, v in (("[shelves] adapters", SHELF_ADAPTERS), ("[service] extensions", SERVICE_EXTENSIONS)) if v]
-    SHELF_ADAPTERS, SERVICE_EXTENSIONS = [], []
+    IGNORED_SERVICE_ONLY = [k for k, v in (("[shelves] adapters", SHELF_ADAPTERS),
+                                           ("[service] extensions", SERVICE_EXTENSIONS),
+                                           ("[service] extension_paths", SERVICE_EXTENSION_PATHS)) if v]
+    SHELF_ADAPTERS, SERVICE_EXTENSIONS, SERVICE_EXTENSION_PATHS = [], [], []
 INDEX_REFRESH_MINUTES = float(_get("index", "refresh_minutes", 15))   # public adapters' index refresh (recall_service)
 DIR = os.path.dirname(os.path.abspath(PATH))                    # the settings file's folder: relative paths in it resolve here
 

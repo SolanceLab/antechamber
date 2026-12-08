@@ -68,11 +68,15 @@ class FakeEngine:
                 code = outer.status.get(path, 404)
                 if path == "/health":
                     obj = {"ok": True}
-                elif path == "/mcp":
-                    msg = json.loads(body or b"null")
-                    obj = {"jsonrpc": "2.0", "id": msg.get("id"), "result": {"echo": msg.get("method")}}
-                    if msg.get("id") is None:
-                        code, obj = 202, None
+                elif path in ("/mcp", "/mcp/scriptorium"):
+                    if code == 200:
+                        msg = json.loads(body or b"null")
+                        obj = {"jsonrpc": "2.0", "id": msg.get("id"),
+                               "result": {"echo": msg.get("method"), "route": path}}
+                        if msg.get("id") is None:
+                            code, obj = 202, None
+                    else:
+                        obj = {"error": "not found"} if code == 404 else {"error": "unauthorized"}
                 elif path == "/antechamber/recall":
                     obj = {"winners": [{"date": "2026-12-01", "source": "notes", "title": "Plan", "text": "zebra plan"}]}
                 else:
@@ -115,11 +119,11 @@ class Base(unittest.TestCase):
         setup = K.resolve_setup(app, environ or {}, self.home)
         return Keys({K.key_name(app, setup.id): record(engine=self.engine.url, **kw)})
 
-    def run_mcp(self, messages, environ, keys, run=None):
+    def run_mcp(self, messages, environ, keys, run=None, argv=None, route=None):
         out, err = io.StringIO(), io.StringIO()
         stdin = io.StringIO("".join(json.dumps(m) + "\n" for m in messages))
         X.main(environ=environ, home=self.home, keys=keys, run=run or self.no_run, system="darwin",
-               sleep=lambda s: None, stdin=stdin, stdout=out, stderr=err)
+               sleep=lambda s: None, stdin=stdin, stdout=out, stderr=err, argv=argv, route=route)
         return [json.loads(l) for l in out.getvalue().splitlines() if l.strip()], err.getvalue()
 
     def no_run(self, cmd):
@@ -838,6 +842,70 @@ class ServiceSyncAndAutoRecallProbes(Base):
             self.assertIn("[private]", tool_text)
             self.assertNotIn("2026-12-01", tool_text)
             self.assertEqual(len(reg._read()["rooms"][room_id].get("sealed_probes", [])), 1)
+
+
+class ScriptoriumRoute(Base):
+    def test_route_flag_and_env_forward_to_scriptorium_with_key_and_badge(self):
+        self.engine.status["/mcp/scriptorium"] = 200
+        env = {"ANTECHAMBER_APP": "claude-code"}
+        out, err = self.run_mcp([INIT, {"jsonrpc": "2.0", "method": "notifications/initialized"}, CALL],
+                                env, self.keys_for(), argv=["--route", "scriptorium"])
+        self.assertEqual([o["result"] for o in out],
+                         [{"echo": "initialize", "route": "/mcp/scriptorium"},
+                          {"echo": "tools/call", "route": "/mcp/scriptorium"}])
+        posts = [s for s in self.engine.seen if s["path"] == "/mcp/scriptorium"]
+        self.assertEqual(len(posts), 3)
+        for p in posts:
+            self.assertEqual(p["headers"]["Authorization"], "Bearer ak_room_test")
+            self.assertEqual(p["headers"]["X-Antechamber-Badge"], "badge_a")
+        self.assertIn("scriptorium", err.splitlines()[0])
+
+        # ANTECHAMBER_ROUTE=scriptorium works without --route flag
+        self.engine.seen.clear()
+        out2, _ = self.run_mcp([CALL], {"ANTECHAMBER_APP": "claude-code", "ANTECHAMBER_ROUTE": "scriptorium"},
+                               self.keys_for())
+        self.assertEqual(out2[0]["result"]["route"], "/mcp/scriptorium")
+        posts2 = [s for s in self.engine.seen if s["path"] == "/mcp/scriptorium"]
+        self.assertEqual(len(posts2), 1)
+        self.assertEqual(posts2[0]["headers"]["Authorization"], "Bearer ak_room_test")
+        self.assertEqual(posts2[0]["headers"]["X-Antechamber-Badge"], "badge_a")
+
+        # --route=scriptorium syntax also works, and default route stays /mcp
+        self.engine.seen.clear()
+        out3, _ = self.run_mcp([CALL], env, self.keys_for(), argv=["--route=scriptorium"])
+        self.assertEqual(out3[0]["result"]["route"], "/mcp/scriptorium")
+        out4, _ = self.run_mcp([CALL], env, self.keys_for())
+        self.assertEqual(out4[0]["result"]["route"], "/mcp")
+
+    def test_missing_scriptorium_addon_exposes_single_tool_with_exact_connect_command(self):
+        ext_dir = os.path.join(self.home, "my scriptorium bundle")
+        env = {"ANTECHAMBER_APP": "claude-code", "SCRIPTORIUM_EXTENSION_DIR": ext_dir}
+        # Default FakeEngine has no /mcp/scriptorium route -> 404
+        out, err = self.run_mcp([INIT, {"jsonrpc": "2.0", "method": "notifications/initialized"}, LIST, CALL],
+                                env, self.keys_for(), argv=["--route", "scriptorium"])
+        want_cmd = cli_cmd.run_command(["connect", "claude-code", "--plugin", "scriptorium", "--extension-dir", ext_dir])
+        self.assertEqual(out[0]["result"]["serverInfo"]["name"], "scriptorium")
+        self.assertEqual([t["name"] for t in out[1]["result"]["tools"]], ["scriptorium_status"])
+        answer = out[2]["result"]["content"][0]["text"]
+        self.assertIn(want_cmd, answer)
+        self.assertIn("Scriptorium add-on", answer)
+        self.assertEqual(err.count(want_cmd), 1)
+
+    def test_not_connected_scriptorium_route_names_exact_connect_command(self):
+        ext_dir = os.path.join(self.home, "scr-ext")
+        env = {"ANTECHAMBER_APP": "codex", "ANTECHAMBER_ROUTE": "scriptorium", "SCRIPTORIUM_EXTENSION_DIR": ext_dir}
+        out, err = self.run_mcp([INIT, LIST, CALL], env, Keys())
+        want_cmd = cli_cmd.run_command(["connect", "codex", "--plugin", "scriptorium", "--extension-dir", ext_dir])
+        self.assertEqual([t["name"] for t in out[1]["result"]["tools"]], ["scriptorium_status"])
+        self.assertIn(want_cmd, out[2]["result"]["content"][0]["text"])
+        self.assertIn(want_cmd, err.splitlines()[0])
+        self.assertEqual(self.engine.seen, [])
+
+    def test_unknown_route_is_refused_without_forwarding(self):
+        env = {"ANTECHAMBER_APP": "claude-code", "ANTECHAMBER_ROUTE": "../rooms"}
+        out, _ = self.run_mcp([INIT, LIST, CALL], env, self.keys_for())
+        self.assertIn("Unknown route", out[2]["result"]["content"][0]["text"])
+        self.assertEqual(self.engine.seen, [])
 
 
 if __name__ == "__main__":
