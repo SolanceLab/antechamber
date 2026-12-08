@@ -131,6 +131,28 @@ class StoreLookTests(StoreCase):
         self.assertEqual(self.cli(["store", "look", *too_many]), 2, self.text())
         self.assertIn("Too many paths", self.text())
 
+    def test_first_install_connect_ends_with_store_look_command_and_second_does_not(self):
+        want = cli_cmd.run_command("store look <path>")
+        self.assertEqual(self.cli(["connect", "claude-code"]), 0, self.text())
+        self.assertIn(want, self.out[-1])
+
+        # Second app on the same engine does not repeat the first-install store look hint
+        self.assertEqual(self.cli(["connect", "codex"]), 0, self.text())
+        self.assertNotIn(want, self.text())
+
+        # Codex as the first install also ends with the exact store look command
+        codex_home = os.path.join(self.tmp, "codex-first")
+        os.makedirs(codex_home)
+        codex_paths = connect.Paths(codex_home)
+        codex_world = World()
+        codex_http = FakeHttp({LOCAL: (codex_world, codex_paths)})
+        self.assertEqual(
+            self.cli(["connect", "codex"], home=codex_home, run=codex_world.run, http=codex_http,
+                     keychain=FakeKeychain()),
+            0, self.text(),
+        )
+        self.assertIn(want, self.out[-1])
+
 
 class StoreAddListRemoveEndToEnd(unittest.TestCase):
     """Live local HTTP server (no real keychain, network or launchd): store add writes engine.toml,
@@ -231,8 +253,11 @@ class StoreAddListRemoveEndToEnd(unittest.TestCase):
         # Add a hand-written comment to engine.toml to verify store add/remove preserve hand edits
         _write(self.paths.settings, "# custom user note\n" + _read(self.paths.settings))
 
-        # Before adding: not found
-        self.assertIn("No matches", self.mcp_recall("cobalt telescope blueprint"))
+        # Before adding: only the default empty notes store exists -> recall shows the no-stores help
+        before_add = self.mcp_recall("cobalt telescope blueprint")
+        self.assertIn("Antechamber has no stores yet.", before_add)
+        self.assertIn(cli_cmd.run_command("store look <path>"), before_add)
+        self.assertIn(cli_cmd.run_command("store add notes <path>"), before_add)
 
         # Add notes folder -> writes engine.toml, reloads running engine, immediately searchable
         rc = self.cli(["store", "add", "notes", work_notes, "--name", "Work notes"])
@@ -313,6 +338,29 @@ class StoreAddListRemoveEndToEnd(unittest.TestCase):
         code, body = self.http.post(url, {}, headers={"Authorization": f"Bearer {owner}"})
         self.assertEqual(code, 200, body)
         self.assertTrue(body["ok"])
+
+    def test_no_stores_help_fires_while_every_store_is_empty_and_stops_when_one_has_notes(self):
+        # Default empty notes store -> shows no-stores help
+        first = self.mcp_recall("anything at all")
+        self.assertIn("Antechamber has no stores yet.", first)
+        self.assertIn(cli_cmd.run_command("store look <path>"), first)
+
+        # Adding a second empty notes store -> still every store is empty -> still shows no-stores help
+        empty_dir = os.path.join(self.home, "empty-notes")
+        os.makedirs(empty_dir)
+        self.assertEqual(self.cli(["store", "add", "notes", empty_dir]), 0, self.text())
+        still_empty = self.mcp_recall("anything at all")
+        self.assertIn("Antechamber has no stores yet.", still_empty)
+
+        # Adding one real note into that store and reloading -> miss now answers "No matches"
+        _write(os.path.join(empty_dir, "hello.md"),
+               "---\ntitle: Hello\n---\n\nThe amber lantern sits on the north windowsill.\n")
+        owner = self.kc.get("owner")
+        code, _ = self.http.post(f"http://127.0.0.1:{self.port}/antechamber/stores/reload", {},
+                                 headers={"Authorization": f"Bearer {owner}"})
+        self.assertEqual(code, 200)
+        self.assertIn("No matches", self.mcp_recall("cobalt telescope blueprint"))
+        self.assertIn("amber lantern", self.mcp_recall("amber lantern"))
 
 
 class StoreSecurityAndFallbackTests(StoreCase):

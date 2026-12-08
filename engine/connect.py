@@ -360,6 +360,48 @@ def _real_run(cmd, timeout=60):
         return 127
 
 
+JOURNAL_LOCK = ".agents.lock"
+
+
+@contextlib.contextmanager
+def _journal_map_locked(pen_dir):
+    """Hold pen/.agents.lock (the same lock Scriptorium takes) across reading, checking and writing .agents.json."""
+    lock = os.path.join(pen_dir, JOURNAL_LOCK)
+    if os.path.islink(lock):
+        raise Stop(f"Could not lock {lock}: lock file must not be a link. Nothing was changed.", 2)
+    try:
+        fd = os.open(lock, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    except OSError as e:
+        raise Stop(f"Could not lock {lock} ({e}). Nothing was changed.", 2) from None
+    try:
+        try:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        except ImportError:
+            fcntl = None
+        try:
+            yield
+        finally:
+            if fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+def _journal_has_entries(folder):
+    """Whether an agent's own journal folder holds anything it wrote (dot files are locks and temps)."""
+    if os.path.islink(folder):
+        return True
+    if not os.path.isdir(folder):
+        return False
+    for cur, dirs, files in os.walk(folder, followlinks=False):
+        if any(os.path.islink(os.path.join(cur, d)) for d in dirs):
+            return True
+        if any(not f.startswith(".") for f in files):
+            return True
+    return False
+
+
 def service_program(paths, executable=None, engine_dir=None, version=None):
     """The (program, env) the installed user service should run."""
     exe = executable or sys.executable
@@ -369,25 +411,42 @@ def service_program(paths, executable=None, engine_dir=None, version=None):
             {"ANTECHAMBER_CONFIG": paths.settings, "ANTECHAMBER_VERSION": ver})
 
 
-def service_stale(svc, paths, executable=None, engine_dir=None, version=None):
-    """True when the installed service file is unreadable, points to a missing program, or differs from the current
-    program path or package version."""
+def service_status(svc, paths, executable=None, engine_dir=None, version=None):
+    """Compare the installed service against this package. Returns (status, installed_version):
+    - ("rewrite", cur_ver): unreadable service file, missing program/working_dir, missing/invalid version,
+      wrong config path (when not newer), or installed version is older than ours.
+    - ("newer", cur_ver): installed program exists and its version is newer than ours (never downgrade).
+    - ("current", cur_ver): installed program exists and its version equals ours (even if its path differs)."""
     cur = svc.read()
     if cur is None:
-        return True
-    want_prog, want_env = service_program(paths, executable=executable, engine_dir=engine_dir, version=version)
-    want_wd = os.path.dirname(want_prog[1]) if len(want_prog) > 1 else ENGINE_DIR
-    if cur["program"] != want_prog or cur["working_dir"] != want_wd:
-        return True
-    if cur["env"].get("ANTECHAMBER_VERSION") != want_env["ANTECHAMBER_VERSION"]:
-        return True
-    if cur["env"].get("ANTECHAMBER_CONFIG") != want_env["ANTECHAMBER_CONFIG"]:
-        return True
+        return "rewrite", None
+    cur_ver = cur["env"].get("ANTECHAMBER_VERSION")
     if not all(os.path.exists(p) for p in cur["program"]):
-        return True
+        return "rewrite", cur_ver
     if cur["working_dir"] and not os.path.isdir(cur["working_dir"]):
-        return True
-    return False
+        return "rewrite", cur_ver
+    _, want_env = service_program(paths, executable=executable, engine_dir=engine_dir, version=version)
+    want_ver = want_env["ANTECHAMBER_VERSION"]
+    if not isinstance(cur_ver, str) or not cur_ver.strip():
+        return "rewrite", None
+    cur_ver = cur_ver.strip()
+    try:
+        cmp = extensions.compare_versions(cur_ver, want_ver)
+    except ValueError:
+        return "rewrite", cur_ver
+    if cmp < 0:
+        return "rewrite", cur_ver
+    if cmp > 0:
+        return "newer", cur_ver
+    if cur["env"].get("ANTECHAMBER_CONFIG") != want_env["ANTECHAMBER_CONFIG"]:
+        return "rewrite", cur_ver
+    return "current", cur_ver
+
+
+def service_stale(svc, paths, executable=None, engine_dir=None, version=None):
+    """True only when the installed service must be rewritten: unreadable, missing its program, or older than ours.
+    A newer or equal-version service whose program exists is left alone (even at a different path)."""
+    return service_status(svc, paths, executable=executable, engine_dir=engine_dir, version=version)[0] == "rewrite"
 
 
 def _health_ok(health):
@@ -889,6 +948,17 @@ class Setup:
     def _service_stale(self):
         return bool(self.service and service_stale(self.service, self.paths))
 
+    def _service_status(self):
+        if not self.service:
+            return "none", None
+        return service_status(self.service, self.paths)
+
+    def _note_older_plugin(self, installed_version):
+        if not getattr(self, "_noted_older", False):
+            self._noted_older = True
+            self.say(f"The installed engine ({installed_version}) is newer than this plugin ({package_version()}); "
+                     "leaving the engine as it is.")
+
     def _need_service(self):
         if self.service is None:
             raise Stop(f"This computer's system ({self.system}) isn't supported yet: the engine runs on macOS and Linux.")
@@ -1007,9 +1077,13 @@ class Setup:
         `dry_run`: say what the upgrade from an earlier install would change, and change nothing."""
         if dry_run:
             return self.dry_run(app)
+        self._first_install = False
+        self._noted_older = False
         done = self._connect(app, join, engine, agents, plugin, where, new_agents, extension_dir)
         if done == 0 and parse_app(app)[0] == "codex":
             self.say(CODEX_HOOKS)
+        if done == 0 and self._first_install:
+            self.say(f"To add your own notes or chat folders, start with: {run_command('store look <path>')}")
         return done
 
     def _connect(self, app, join, engine, agents, plugin, where, new_agents, extension_dir=None):
@@ -1070,9 +1144,13 @@ class Setup:
                 raise Stop(f"The engine on this computer is set up, but its owner credential is missing from "
                            f"{self.keys.where}, so no app can be added. Run {run_command(['uninstall'])} (your notes are "
                            "kept), then connect again.", 4)
-            if here and self.service and self.service.installed() and self._service_stale():
-                self._restart(state, "needs to update its background service")
-                health = self.answers(url)
+            if here and self.service and self.service.installed():
+                svc_state, installed_ver = self._service_status()
+                if svc_state == "rewrite":
+                    self._restart(state, "needs to update its background service")
+                    health = self.answers(url)
+                elif svc_state == "newer":
+                    self._note_older_plugin(installed_ver)
             if not _health_ok(health):
                 if here:
                     self._make_healthy(state, url, health)
@@ -1099,6 +1177,7 @@ class Setup:
                                    "pick local.", 2)
                     owner = self._start_new_engine(state, legacy)
                     self._owner_made = True
+                    self._first_install = True
                     state = self._state()
                     health = self.answers(state["engine"])
             elif not owner:
@@ -1942,47 +2021,52 @@ class Setup:
         if not stat.S_ISDIR(pst.st_mode) or not stat.S_ISDIR(fst.st_mode):
             raise Stop(f"Journal folder must be a real folder (not a link): {full}. Nothing was changed.", 2)
         map_path = os.path.join(pen_dir, access.JOURNAL_MAP)
-        doc = {"agents": {}}
-        try:
-            fd = os.open(map_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-            with os.fdopen(fd, encoding="utf-8") as f:
-                loaded = json.load(f)
-            if not isinstance(loaded, dict) or not isinstance(loaded.get("agents"), dict):
-                raise ValueError("invalid journal map")
-            doc = loaded
-        except FileNotFoundError:
-            pass
-        except (OSError, ValueError):
-            raise Stop(f"Could not read {map_path}. Fix or inspect it first; nothing was changed.", 2) from None
-        mapping = dict(doc["agents"])
-        holders = [aid for aid, f in mapping.items() if f == folder]
-        if holders == [target["id"]]:
-            self.say(f"The journal folder {folder} is already bound to {target['name']} ({target['id']}).")
-            return 0
-        live_other = [aid for aid in holders if aid in by_id and aid != target["id"]]
-        if live_other:
-            who = ", ".join(f"{by_id[a]['name']} ({a})" for a in live_other)
-            raise Stop(f"The journal folder {folder} already belongs to another agent: {who}. Nothing was changed.", 2)
-        existing_for_target = mapping.get(target["id"])
-        if isinstance(existing_for_target, str) and existing_for_target and existing_for_target != folder:
-            raise Stop(f"{target['name']} ({target['id']}) already has the journal folder {existing_for_target}. "
-                       "Nothing was changed.", 2)
-        replaced = [aid for aid in holders if aid != target["id"]]
-        for aid in replaced:
-            mapping.pop(aid, None)
-        mapping[target["id"]] = folder
-        doc["agents"] = mapping
-        tmp = f"{map_path}.{os.getpid()}.tmp"
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(doc, f, indent=1, sort_keys=True)
-            os.chmod(tmp, 0o600)
-            os.replace(tmp, map_path)
-        except BaseException:
-            with contextlib.suppress(OSError):
-                os.unlink(tmp)
-            raise
+        with _journal_map_locked(pen_dir):
+            doc = {"agents": {}}
+            try:
+                fd = os.open(map_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+                with os.fdopen(fd, encoding="utf-8") as f:
+                    loaded = json.load(f)
+                if not isinstance(loaded, dict) or not isinstance(loaded.get("agents"), dict):
+                    raise ValueError("invalid journal map")
+                doc = loaded
+            except FileNotFoundError:
+                pass
+            except (OSError, ValueError):
+                raise Stop(f"Could not read {map_path}. Fix or inspect it first; nothing was changed.", 2) from None
+            mapping = dict(doc["agents"])
+            holders = [aid for aid, f in mapping.items() if f == folder]
+            if holders == [target["id"]]:
+                self.say(f"The journal folder {folder} is already bound to {target['name']} ({target['id']}).")
+                return 0
+            live_other = [aid for aid in holders if aid in by_id and aid != target["id"]]
+            if live_other:
+                who = ", ".join(f"{by_id[a]['name']} ({a})" for a in live_other)
+                raise Stop(f"The journal folder {folder} already belongs to another agent: {who}. Nothing was changed.", 2)
+            existing_for_target = mapping.get(target["id"])
+            if isinstance(existing_for_target, str) and existing_for_target and existing_for_target != folder:
+                if existing_for_target != target["id"]:
+                    raise Stop(f"{target['name']} ({target['id']}) already has the journal folder {existing_for_target}. "
+                               "Nothing was changed.", 2)
+                if _journal_has_entries(os.path.join(pen_dir, existing_for_target)):
+                    raise Stop(f"{target['name']} ({target['id']}) already has entries in its journal folder "
+                               f"{existing_for_target}. Nothing was changed.", 2)
+            replaced = [aid for aid in holders if aid != target["id"]]
+            for aid in replaced:
+                mapping.pop(aid, None)
+            mapping[target["id"]] = folder
+            doc["agents"] = mapping
+            tmp = f"{map_path}.{os.getpid()}.tmp"
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    json.dump(doc, f, indent=1, sort_keys=True)
+                os.chmod(tmp, 0o600)
+                os.replace(tmp, map_path)
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp)
+                raise
         if replaced:
             self.say(f"Bound the journal folder {folder} to {target['name']} ({target['id']}), replacing the old "
                      f"agent id ({', '.join(replaced)}).")
@@ -2028,17 +2112,62 @@ class Setup:
         return url
 
     # ---- disconnect and uninstall
+    @staticmethod
+    def _uses_scriptorium(state):
+        return any(
+            extensions.SCRIPTORIUM_PLUGIN in (e.get("plugins") or ())
+            for e in (state.get("apps") or {}).values()
+            if isinstance(e, dict)
+        )
+
+    def _remove_scriptorium_addon(self, state, restart=True):
+        """Remove Scriptorium's engine.toml lines and add-on copy once no app on this computer uses it."""
+        if state.get("role") == "joined":
+            return
+        toml_changed = False
+        if os.path.exists(self.paths.settings):
+            try:
+                raw_text = self._read_settings_text()
+                ext_mcp = os.path.join(self.paths.scriptorium_ext, "mcp")
+                new_text, toml_changed = extensions.remove_from_engine_toml(
+                    raw_text, ext_mcp, config_dir=self.paths.config_dir
+                )
+                if toml_changed:
+                    self._write_settings_text(new_text)
+            except (Stop, OSError, ValueError, tomllib.TOMLDecodeError):
+                pass
+        removed_copy = False
+        if os.path.lexists(self.paths.scriptorium_ext):
+            if os.path.islink(self.paths.scriptorium_ext):
+                with contextlib.suppress(OSError):
+                    os.unlink(self.paths.scriptorium_ext)
+            else:
+                shutil.rmtree(self.paths.scriptorium_ext, ignore_errors=True)
+            removed_copy = True
+        if (toml_changed or removed_copy) and restart and self.service and self.service.installed():
+            url = state.get("engine") or self.local_url(state)
+            if self.answers(url) is not None:
+                if self._service_stale():
+                    self.service.install(*self._program())
+                else:
+                    self.service.restart()
+                with contextlib.suppress(Stop):
+                    self.wait_for_health(url)
+
     def disconnect(self, app, plugin=None):
         app, _, _ = parse_app(app)
         setup = self.setup_of(app)
         with self._locked():
             state = self._state()
+            had_scriptorium = self._uses_scriptorium(state)
             entry = (state.get("apps") or {}).get(entry_name(app, setup))
             if plugin and entry:
                 if plugin in entry["plugins"]:
                     entry["plugins"].remove(plugin)
                     if entry["plugins"]:
                         self._save(state)
+                        if had_scriptorium and not self._uses_scriptorium(state):
+                            self._remove_scriptorium_addon(state, restart=True)
                         self.say(f"Removed {plugin}. {app_label(app)} keeps its key: "
                                  f"{', '.join(entry['plugins'])} still uses it.")
                         return 0
@@ -2086,6 +2215,8 @@ class Setup:
                 state.pop("role", None)            # nothing joined is left: a later connect offers start or join again
                 state.pop("engine", None)
             self._save(state)
+            if had_scriptorium and not self._uses_scriptorium(state):
+                self._remove_scriptorium_addon(state, restart=(rooms_left != 0))
             if rooms_left == 0 and self.service and self.service.installed():
                 with _registry_locked(self.paths.rooms):      # a join redeemed since the cancel keeps the engine
                     stop = _close_engine(self.paths.rooms, only_if_empty=True)

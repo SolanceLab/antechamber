@@ -18,7 +18,9 @@ LIVE_CHRONO=False    # True when an extension hands the CHRONO ordering to its c
 
 # ---- the generic recall service: routes, hooks, extensions
 GET_ROUTES, POST_ROUTES = {}, {}
+CORE_EXTENSIONS = frozenset({"mcp_http:register"})
 EXTENSIONS_LOADED = []
+EXTENSIONS_FAILED = {}   # spec -> reason string for add-ons skipped at startup
 VERB_ROUTES = {}   # (method, path) -> fn(handler) for PUT/DELETE/PATCH; unregistered pairs keep the stdlib 501
 HOOKS = {"before_recall": [], "after_recall": [], "on_error": [], "health_extra": []}
 
@@ -109,11 +111,19 @@ def public_ready():
     return all(s.name in REFRESHED for s in antechamber_recall.PUBLIC_SHELVES if getattr(s, "index", None) is not None)
 
 
+def _extensions_ready():
+    """True when every configured extension has loaded, or (for add-ons) was skipped on failure."""
+    return all(
+        s in EXTENSIONS_LOADED or (s in EXTENSIONS_FAILED and s not in CORE_EXTENSIONS)
+        for s in C.SERVICE_EXTENSIONS
+    )
+
+
 def public_indexing():
     """True when the engine is loaded and configured, and at least one indexed public shelf is still doing its first
     refresh (not yet refreshed and not errored). Reported separately from ok so connect never restarts an indexing engine."""
     return (C.LOADED and bool(antechamber_recall.SHELVES)
-            and len(EXTENSIONS_LOADED) == len(C.SERVICE_EXTENSIONS)
+            and _extensions_ready()
             and any(s.name not in REFRESHED and s.name not in REFRESH_ERRORS
                     for s in antechamber_recall.PUBLIC_SHELVES if getattr(s, "index", None) is not None))
 
@@ -132,7 +142,7 @@ def _note_round(results):
 
 def route_health(h, qs):
     indexing = public_indexing()
-    d={"ok":C.LOADED and bool(antechamber_recall.SHELVES) and public_ready() and len(EXTENSIONS_LOADED)==len(C.SERVICE_EXTENSIONS),
+    d={"ok":C.LOADED and bool(antechamber_recall.SHELVES) and public_ready() and _extensions_ready(),
        "indexing":indexing,
        "config":C.PATH if C.LOADED else "MISSING"}
     for hook in HOOKS["health_extra"]:
@@ -335,8 +345,9 @@ def _resolve_extension_paths(paths, config_dir=None):
 
 
 def load_extensions(specs=None, extension_paths=None, config_dir=None):
-    """Call each configured "module:fn" with this service. An import error raises: a service missing an
-    extension it was told to load must crash (health would roll the deploy back), never run half-dressed."""
+    """Call each configured "module:fn" with this service. An add-on that fails to load (import error or its
+    register raising, including SystemExit) is skipped with one log line and any partial routes/hooks rolled back,
+    so the engine keeps serving /mcp and the add-on's route answers 404."""
     import importlib
     specs = C.SERVICE_EXTENSIONS if specs is None else specs
     paths = C.SERVICE_EXTENSION_PATHS if extension_paths is None else extension_paths
@@ -347,9 +358,28 @@ def load_extensions(specs=None, extension_paths=None, config_dir=None):
         if p not in sys.path:
             sys.path.append(p)
     for spec in specs:
-        if spec in EXTENSIONS_LOADED: continue
-        mod,_,fn=spec.partition(":")
-        getattr(importlib.import_module(mod), fn or "register")(sys.modules[__name__])
+        if spec in EXTENSIONS_LOADED:
+            continue
+        mod, _, fn = spec.partition(":")
+        saved_get = dict(GET_ROUTES)
+        saved_post = dict(POST_ROUTES)
+        saved_verb = dict(VERB_ROUTES)
+        saved_hooks = {k: list(v) for k, v in HOOKS.items()}
+        try:
+            getattr(importlib.import_module(mod), fn or "register")(sys.modules[__name__])
+        except (Exception, SystemExit) as e:
+            GET_ROUTES.clear(); GET_ROUTES.update(saved_get)
+            POST_ROUTES.clear(); POST_ROUTES.update(saved_post)
+            VERB_ROUTES.clear(); VERB_ROUTES.update(saved_verb)
+            for k, v in saved_hooks.items():
+                HOOKS[k][:] = v
+            if spec in CORE_EXTENSIONS:
+                raise
+            why = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
+            EXTENSIONS_FAILED[spec] = why
+            print(f"antechamber: skipped add-on {spec} ({why})", file=sys.stderr, flush=True)
+            continue
+        EXTENSIONS_FAILED.pop(spec, None)
         EXTENSIONS_LOADED.append(spec)
 
 

@@ -95,7 +95,8 @@ class ExtensionAwareHttp(FakeHttp):
         try:
             with patch.dict(recall_service.C._d, settings, clear=True), \
                     patch.dict(recall_service.POST_ROUTES, routes, clear=True), \
-                    patch.object(recall_service, "EXTENSIONS_LOADED", []):
+                    patch.object(recall_service, "EXTENSIONS_LOADED", []), \
+                    patch.dict(recall_service.EXTENSIONS_FAILED, {}, clear=True):
                 recall_service.load_extensions(specs=specs, extension_paths=ext_paths, config_dir=paths.config_dir)
                 self._post_routes[base_url] = dict(recall_service.POST_ROUTES)
         finally:
@@ -337,6 +338,14 @@ class ScriptoriumAddonTests(Case):
         self.assertIn("keeps its key", self.text())
         self.assertEqual(self.stored("claude-code")["key"], key)
         self.assertIsNotNone(self.reg().identify(key))
+        # Last app dropped scriptorium: engine.toml lines and add-on copy are removed, /mcp/scriptorium answers 404
+        cfg_after = tomllib.loads(_read(self.paths.settings))
+        self.assertNotIn("scriptorium", cfg_after)
+        self.assertNotIn("engine_extension:register", cfg_after["service"].get("extensions", []))
+        self.assertIn("mcp_http:register", cfg_after["service"].get("extensions", []))
+        self.assertNotIn("extension_paths", cfg_after["service"])
+        self.assertFalse(os.path.exists(self.paths.scriptorium_ext))
+        self.assertEqual(self._ping_scriptorium(key)[0], 404)
         code, body = self.http.post(
             LOCAL + "/mcp",
             {"jsonrpc": "2.0", "id": 1, "method": "ping"},
@@ -353,6 +362,84 @@ class ScriptoriumAddonTests(Case):
         self.assertEqual(self.cli(["disconnect", "claude-code", "--plugin", "antechamber"]), 0)
         self.assertIsNone(self.reg().identify(key))
         self.assertFalse(self.world.running)
+
+    def test_disconnect_keeps_addon_while_another_app_uses_it_and_removes_on_last(self):
+        src = make_bundle(self.bundles, version="2.3.0")
+        self.assertEqual(self.cli(["connect", "claude-code"]), 0)
+        self.assertEqual(self.cli(["connect", "claude-code", "--plugin", "scriptorium", "--extension-dir", src]), 0)
+        self.assertEqual(self.cli(["connect", "codex"]), 0)
+        self.assertEqual(self.cli(["connect", "codex", "--plugin", "scriptorium", "--extension-dir", src]), 0)
+        claude_key = self.stored("claude-code")["key"]
+        codex_key = self.stored("codex")["key"]
+
+        # User data inside ~/scriptorium is never removed by disconnect
+        scr_note = os.path.join(self.home, "scriptorium", "pen", "keep.md")
+        os.makedirs(os.path.dirname(scr_note), exist_ok=True)
+        _write(scr_note, "keep my journal")
+
+        # Disconnect Scriptorium on Claude Code while Codex still uses it -> lines and copy stay
+        self.assertEqual(self.cli(["disconnect", "claude-code", "--plugin", "scriptorium"]), 0)
+        cfg_mid = tomllib.loads(_read(self.paths.settings))
+        self.assertIn("scriptorium", cfg_mid)
+        self.assertIn("engine_extension:register", cfg_mid["service"]["extensions"])
+        self.assertTrue(cfg_mid["service"].get("extension_paths"))
+        self.assertTrue(os.path.isdir(self.paths.scriptorium_ext))
+        self.assertEqual(self._ping_scriptorium(codex_key)[0], 200)
+
+        # Disconnect Scriptorium on Codex (last app using it) -> lines and copy removed, /mcp keeps serving
+        self.assertEqual(self.cli(["disconnect", "codex", "--plugin", "scriptorium"]), 0)
+        cfg_end = tomllib.loads(_read(self.paths.settings))
+        self.assertNotIn("scriptorium", cfg_end)
+        self.assertNotIn("engine_extension:register", cfg_end["service"].get("extensions", []))
+        self.assertIn("mcp_http:register", cfg_end["service"].get("extensions", []))
+        self.assertNotIn("extension_paths", cfg_end["service"])
+        self.assertFalse(os.path.exists(self.paths.scriptorium_ext))
+        self.assertTrue(os.path.exists(scr_note))
+        self.assertEqual(self._ping_scriptorium(codex_key)[0], 404)
+        for k in (claude_key, codex_key):
+            code, body = self.http.post(
+                LOCAL + "/mcp",
+                {"jsonrpc": "2.0", "id": 1, "method": "ping"},
+                headers={"Authorization": f"Bearer {k}"},
+            )
+            self.assertEqual(code, 200)
+            self.assertEqual(body["result"], {})
+
+    def test_addon_raising_system_exit_is_skipped_and_engine_keeps_serving_mcp(self):
+        import contextlib
+        src = make_bundle(self.bundles, version="2.3.0")
+        # Rewrite the bundle's register() to raise SystemExit when the Scriptorium root is missing
+        with open(os.path.join(src, "mcp", "engine_extension.py"), "w", encoding="utf-8") as f:
+            f.write(
+                "import os\n"
+                "def register(service):\n"
+                "    root = service.C.get('scriptorium', 'root')\n"
+                "    if not root or not os.path.isdir(root):\n"
+                "        raise SystemExit('scriptorium root missing')\n"
+                "    service.add_post('/mcp/scriptorium', lambda h: h._send(200, {'jsonrpc': '2.0', 'id': 1, 'result': {}}))\n"
+            )
+        self.assertEqual(self.cli(["connect", "claude-code", "--plugin", "scriptorium", "--extension-dir", src]), 0)
+        key = self.stored("claude-code")["key"]
+        self.assertEqual(self._ping_scriptorium(key)[0], 200)
+
+        # Delete ~/scriptorium and restart the engine: add-on raises SystemExit, is skipped with 1 log line
+        shutil.rmtree(os.path.join(self.home, "scriptorium"))
+        self.world.restarts += 1
+        err_buf = io.StringIO()
+        with contextlib.redirect_stderr(err_buf):
+            code_mcp, body_mcp = self.http.post(
+                LOCAL + "/mcp",
+                {"jsonrpc": "2.0", "id": 1, "method": "ping"},
+                headers={"Authorization": f"Bearer {key}"},
+            )
+            code_scr, _ = self._ping_scriptorium(key)
+        self.assertEqual(code_mcp, 200)
+        self.assertEqual(body_mcp["result"], {})
+        self.assertEqual(code_scr, 404)
+        lines = [ln for ln in err_buf.getvalue().splitlines() if ln.strip()]
+        self.assertEqual(len(lines), 1, lines)
+        self.assertIn("engine_extension:register", lines[0])
+        self.assertIn("SystemExit", lines[0])
 
     def test_uninstall_removes_addon_copy_and_keeps_notes_and_journals(self):
         src = make_bundle(self.bundles, version="2.3.0")

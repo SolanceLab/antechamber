@@ -739,6 +739,69 @@ class ServiceSyncAndAutoRecallProbes(Base):
         self.assertTrue(any("bootstrap" in c for c in ran), ran)
         self.assertEqual(svc.read()["program"], K.service_program(paths)[0])
 
+    def test_connector_never_downgrades_newer_or_equal_different_path_and_logs_once(self):
+        paths = K.Paths(self.home)
+        svc = K.Launchd(paths, lambda cmd: 0, 501)
+        env = {"ANTECHAMBER_APP": "claude-code"}
+
+        # Newer installed engine (9.9.9) with existing program files: left alone, logged once
+        prog_new, env_new = K.service_program(paths, version="9.9.9")
+        svc.install(prog_new, env_new)
+        with open(svc.file, "rb") as f:
+            newer_plist = f.read()
+        ran = []
+        _, err = self.run_mcp([CALL, CALL], env, self.keys_for(), run=lambda cmd: ran.append(cmd) or 0)
+        self.assertEqual(ran, [])
+        with open(svc.file, "rb") as f:
+            self.assertEqual(f.read(), newer_plist)
+        self.assertEqual(svc.read()["env"]["ANTECHAMBER_VERSION"], "9.9.9")
+        self.assertEqual(err.count("newer than this plugin"), 1, err)
+
+        # Newer installed engine while down: starts via kickstart (never rewrites), still logged once across startup + retries
+        self.engine.close()
+        ran.clear()
+        _, err_down = self.run_mcp([CALL, CALL], env, self.keys_for(), run=lambda cmd: ran.append(cmd) or 0)
+        self.assertFalse(any("bootstrap" in c for c in ran), ran)
+        self.assertTrue(any(c[:2] == ["launchctl", "kickstart"] for c in ran), ran)
+        with open(svc.file, "rb") as f:
+            self.assertEqual(f.read(), newer_plist)
+        self.assertEqual(err_down.count("newer than this plugin"), 1, err_down)
+
+        # Equal version at a DIFFERENT existing path: left alone, no rewrite, no older-plugin note
+        other_dir = os.path.join(self.home, "other-uvx-env")
+        os.makedirs(other_dir)
+        other_py = os.path.join(other_dir, "python")
+        other_srv = os.path.join(other_dir, "recall_service.py")
+        with open(other_py, "w", encoding="utf-8") as f:
+            f.write("")
+        with open(other_srv, "w", encoding="utf-8") as f:
+            f.write("")
+        prog_eq, env_eq = K.service_program(paths, executable=other_py, engine_dir=other_dir,
+                                            version=cli_cmd.package_version())
+        svc.install(prog_eq, env_eq)
+        with open(svc.file, "rb") as f:
+            eq_plist = f.read()
+        self.engine = FakeEngine()
+        self.addCleanup(self.engine.close)
+        ran.clear()
+        _, err_eq = self.run_mcp([CALL], env, self.keys_for(), run=lambda cmd: ran.append(cmd) or 0)
+        self.assertEqual(ran, [])
+        with open(svc.file, "rb") as f:
+            self.assertEqual(f.read(), eq_plist)
+        self.assertEqual(svc.read()["program"], prog_eq)
+        self.assertNotIn("newer than this plugin", err_eq)
+
+        # Missing program even when version is newer (9.9.9): rewrites to current program
+        svc.install(["/nonexistent/uvx-new/python", "/nonexistent/uvx-new/recall_service.py"],
+                    {"ANTECHAMBER_CONFIG": paths.settings, "ANTECHAMBER_VERSION": "9.9.9"})
+        ran.clear()
+        conn = X.resolve(env, self.home, self.keys_for())
+        self.assertTrue(X.ensure_engine(conn, K.Http(), self.home, run=lambda cmd: ran.append(cmd) or 0,
+                                        system="darwin", sleep=lambda s: None))
+        self.assertTrue(any("bootstrap" in c for c in ran), ran)
+        self.assertEqual(svc.read()["program"], K.service_program(paths)[0])
+        self.assertEqual(svc.read()["env"]["ANTECHAMBER_VERSION"], cli_cmd.package_version())
+
     def test_connector_treats_indexing_engine_as_up(self):
         class IndexingHttp:
             def get(self, url, timeout=2, headers=None):

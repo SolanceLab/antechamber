@@ -236,10 +236,17 @@ def _service(home, run=None, system=None, uid=None):
     return paths, None, run, system, uid
 
 
-def _rewrite_if_stale(svc, paths):
-    """Rewrite and restart `svc` when its program is missing or differs from the current one (path or version).
+def _rewrite_if_stale(svc, paths, log=None):
+    """Rewrite and restart `svc` only when its program is missing or its installed engine version is older than ours.
+    A newer or equal-version engine whose program exists is left alone (logging once when this plugin is older).
     Returns True when rewritten, False when unchanged, or None when rewriting/restarting failed."""
-    if not K.service_stale(svc, paths):
+    status, installed_ver = K.service_status(svc, paths)
+    if status == "newer":
+        if log is not None:
+            log(f"the installed engine ({installed_ver}) is newer than this plugin ({K.package_version()}); "
+                "leaving the engine as it is.")
+        return False
+    if status != "rewrite":
         return False
     try:
         svc.install(*K.service_program(paths))
@@ -248,13 +255,13 @@ def _rewrite_if_stale(svc, paths):
     return True
 
 
-def start_service(home, run=None, system=None, uid=None):
-    """Starts the installed user service, rewriting it first if its program is missing or its path/version changed.
+def start_service(home, run=None, system=None, uid=None, log=None):
+    """Starts the installed user service, rewriting it first only if its program is missing or its version is older.
     False when none is installed here (nothing is run then)."""
     paths, svc, run, system, uid = _service(home, run, system, uid)
     if svc is None or not svc.installed():
         return False
-    rewrote = _rewrite_if_stale(svc, paths)
+    rewrote = _rewrite_if_stale(svc, paths, log=log)
     if rewrote is not False:
         return bool(rewrote)
     if system == "darwin":
@@ -272,13 +279,13 @@ def healthy(http, url, timeout=2):
     return status == 200 and isinstance(body, dict) and (body.get("ok") is True or body.get("indexing") is True)
 
 
-def ensure_engine(conn, http, home, run=None, system=None, sleep=time.sleep, wait=START_WAIT):
-    """True once the engine answers. Rewrites and restarts a stale local service even if the old one is running,
-    or starts the local service once when it is down; never waits past `wait`."""
+def ensure_engine(conn, http, home, run=None, system=None, sleep=time.sleep, wait=START_WAIT, log=None):
+    """True once the engine answers. Rewrites and restarts a local service only when its program is missing or its
+    version is older than ours (never downgrades), or starts the local service once when it is down; never waits past `wait`."""
     if conn.local:
         paths, svc, _, _, _ = _service(home, run, system)
         if svc is not None and svc.installed():
-            rewrote = _rewrite_if_stale(svc, paths)
+            rewrote = _rewrite_if_stale(svc, paths, log=log)
             if rewrote is True:
                 if healthy(http, conn.url, timeout=1):
                     return True
@@ -335,11 +342,17 @@ def offline_answer(msg, text, tool=None, server_name="antechamber"):
 
 
 class Forwarder:
-    def __init__(self, conn, http, home, run=None, system=None, sleep=time.sleep, log=None):
+    def __init__(self, conn, http, home, run=None, system=None, sleep=time.sleep, log=None, older_logged=None):
         self.conn, self.http, self.home = conn, http, home
         self.run, self.system, self.sleep = run, system, sleep
         self.log = log or (lambda s: print(f"antechamber: {s}", file=sys.stderr, flush=True))
         self._logged_missing = False
+        self._older_logged = [False] if older_logged is None else older_logged
+
+    def _log_older(self, text):
+        if not self._older_logged[0]:
+            self._older_logged[0] = True
+            self.log(text)
 
     def _post(self, msg):
         return self.http.post(self.conn.url + self.conn.path, msg, timeout=FORWARD_SECONDS, headers=self.conn.headers())
@@ -361,7 +374,7 @@ class Forwarder:
             return self._offline(msg, self.conn.problem)
         status, body = self._post(msg)
         if status is None:           # nothing answered: start the service once, then try again
-            if ensure_engine(self.conn, self.http, self.home, self.run, self.system, self.sleep):
+            if ensure_engine(self.conn, self.http, self.home, self.run, self.system, self.sleep, log=self._log_older):
                 status, body = self._post(msg)
         if status == 200 and body is not None:
             return body
@@ -413,6 +426,11 @@ def main(environ=None, home=None, keys=None, http=None, run=None, system=None, s
     conn = resolve(eff_env, home, keys, route=eff_route)
     log = lambda s: print(f"antechamber: {s}", file=stderr, flush=True)
     http = http or K.Http()
+    older_logged = [False]
+    def log_older(s):
+        if not older_logged[0]:
+            older_logged[0] = True
+            log(s)
     if conn.problem:
         log(conn.problem)
     else:
@@ -420,9 +438,9 @@ def main(environ=None, home=None, keys=None, http=None, run=None, system=None, s
         log(f"forwarding to the engine at {conn.url} ({K.app_label(conn.app)}{route_note})")
         if conn.note:
             log(conn.note)
-        if not ensure_engine(conn, http, home, run, system, sleep):
+        if not ensure_engine(conn, http, home, run, system, sleep, log=log_older):
             log(down_message(conn.app))
-    Forwarder(conn, http, home, run, system, sleep, log).serve(stdin, stdout)
+    Forwarder(conn, http, home, run, system, sleep, log, older_logged=older_logged).serve(stdin, stdout)
 
 
 # ---------------------------------------------------------------- hooks
@@ -492,7 +510,8 @@ def claim(event, conn, http, home, run=None, system=None, sleep=time.sleep, dead
     status = _send_claim(conn, http, home, sid, deadline)
     if status is None:
         wait = min(CLAIM_WAIT, _left(deadline, 1.0))
-        if ensure_engine(conn, http, home, run, system, sleep, wait=wait) and time.monotonic() < deadline:
+        if ensure_engine(conn, http, home, run, system, sleep, wait=wait,
+                         log=lambda s: _hook_log(home, s)) and time.monotonic() < deadline:
             _send_claim(conn, http, home, sid, deadline)
 
 

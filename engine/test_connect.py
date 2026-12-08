@@ -1896,6 +1896,74 @@ class ServiceRewriteAndIndexing(Case):
         self.assertIsNotNone(self.stored("codex"))
         self.assertNotIn("restarting", self.text().lower())
 
+    def test_never_downgrades_newer_or_equal_different_path_and_rewrites_older_or_missing(self):
+        self.assertEqual(self.cli(["connect", "claude-code"]), 0, self.text())
+        svc = connect.Launchd(self.paths, self.world.run, 501)
+
+        def read_bytes(path):
+            with open(path, "rb") as f:
+                return f.read()
+
+        # Newer installed version (9.9.9) with existing program files: left alone, logs once that this plugin is older
+        prog_new, env_new = connect.service_program(self.paths, version="9.9.9")
+        svc.install(prog_new, env_new)
+        newer_plist = read_bytes(svc.file)
+        installs_before = self.world.installs
+        self.out.clear()
+        self.assertEqual(self.cli(["connect", "codex"]), 0, self.text())
+        self.assertEqual(self.world.installs, installs_before)
+        self.assertEqual(read_bytes(svc.file), newer_plist)
+        self.assertEqual(svc.read()["env"]["ANTECHAMBER_VERSION"], "9.9.9")
+        self.assertEqual(self.text().count("newer than this plugin"), 1)
+
+        # Equal version at a DIFFERENT existing path: left alone, no rewrite, no older-plugin note
+        other_dir = os.path.join(self.tmp, "other-uvx-env")
+        os.makedirs(other_dir)
+        other_py = os.path.join(other_dir, "python")
+        other_srv = os.path.join(other_dir, "recall_service.py")
+        _write(other_py, "")
+        _write(other_srv, "")
+        prog_eq, env_eq = connect.service_program(self.paths, executable=other_py, engine_dir=other_dir,
+                                                  version=connect.package_version())
+        svc.install(prog_eq, env_eq)
+        eq_plist = read_bytes(svc.file)
+        installs_before = self.world.installs
+        self.out.clear()
+        self.assertEqual(self.cli(["connect", "antigravity"]), 0, self.text())
+        self.assertEqual(self.world.installs, installs_before)
+        self.assertEqual(read_bytes(svc.file), eq_plist)
+        self.assertEqual(svc.read()["program"], prog_eq)
+        self.assertNotIn("newer than this plugin", self.text())
+
+        # Missing program (even with newer version 9.9.9): rewrites
+        svc.install(["/nonexistent/uvx-new/python", "/nonexistent/uvx-new/recall_service.py"],
+                    {"ANTECHAMBER_CONFIG": self.paths.settings, "ANTECHAMBER_VERSION": "9.9.9"})
+        installs_before = self.world.installs
+        self.out.clear()
+        self.assertEqual(self.cli(["connect", "claude-code"]), 0, self.text())
+        self.assertEqual(self.world.installs, installs_before + 1)
+        self.assertEqual(svc.read()["program"], connect.service_program(self.paths)[0])
+        self.assertEqual(svc.read()["env"]["ANTECHAMBER_VERSION"], connect.package_version())
+
+        # Linux systemd: newer version is also left alone and noted once
+        lin_home = os.path.join(self.tmp, "lin")
+        lin_paths = connect.Paths(lin_home)
+        lin_world = World()
+        lin_http = FakeHttp({LOCAL: (lin_world, lin_paths)}, ollama=["qwen3-embedding:4b"])
+        lin_kc = FakeKeychain()
+        self.assertEqual(self.cli(["connect", "claude-code"], home=lin_home, world=lin_world, http=lin_http,
+                                  kc=lin_kc, system="linux"), 0, self.text())
+        lin_svc = connect.Systemd(lin_paths, lin_world.run)
+        lin_svc.install(*connect.service_program(lin_paths, version="9.9.9"))
+        before_unit = _read(lin_svc.file)
+        installs_before = lin_world.installs
+        self.out.clear()
+        self.assertEqual(self.cli(["connect", "codex"], home=lin_home, world=lin_world, http=lin_http,
+                                  kc=lin_kc, system="linux"), 0, self.text())
+        self.assertEqual(lin_world.installs, installs_before)
+        self.assertEqual(_read(lin_svc.file), before_unit)
+        self.assertEqual(self.text().count("newer than this plugin"), 1)
+
 
 class JournalBind(Case):
     def test_uninstall_then_reconnect_rebinds_orphaned_journal_and_protects_live_agents(self):
@@ -1968,6 +2036,100 @@ class JournalBind(Case):
         # Refuses without the owner credential
         self.out.clear()
         self.assertEqual(self.cli(["journal", "bind", free_dir, "Wren"], kc=FakeKeychain()), 4, self.text())
+
+    def test_rebind_succeeds_after_read_only_default_and_refuses_when_default_has_entries(self):
+        import access
+
+        # 1. Initial install: Wren writes to pen/wren
+        self.assertEqual(self.cli(["connect", "claude-code", "--agent", "Wren"]), 0, self.text())
+        old_wren_id = aid(self.stored("claude-code"), "Wren")
+        pen_dir = os.path.join(self.tmp, "pen")
+        wren_dir = os.path.join(pen_dir, "wren")
+        os.makedirs(wren_dir, exist_ok=True)
+        _write(os.path.join(wren_dir, "2026-12-08.md"), "Wren's earlier journal entry.")
+        _write(os.path.join(pen_dir, ".agents.json"), json.dumps({"agents": {old_wren_id: "wren"}}))
+
+        # 2. Uninstall, then reconnect -> new Wren agent id
+        self.assertEqual(self.cli(["uninstall"]), 0, self.text())
+        self.assertEqual(self.cli(["connect", "claude-code", "--agent", "Wren"]), 0, self.text())
+        self.assertEqual(self.cli(["connect", "codex", "--agent", "Scout"]), 0, self.text())
+        wren_stored = self.stored("claude-code")
+        scout_stored = self.stored("codex")
+        new_wren_id = aid(wren_stored, "Wren")
+        scout_id = aid(scout_stored, "Scout")
+
+        # 3. Simulate one journal read by the new Wren: Scriptorium records its own default folder with no entries
+        _write(os.path.join(pen_dir, ".agents.json"),
+               json.dumps({"agents": {old_wren_id: "wren", new_wren_id: new_wren_id}}))
+
+        # Rebind succeeds even though new_wren_id already recorded its empty default folder
+        self.out.clear()
+        self.assertEqual(self.cli(["journal", "bind", wren_dir, "Wren"]), 0, self.text())
+        saved = json.loads(_read(os.path.join(pen_dir, ".agents.json")))
+        self.assertEqual(saved["agents"], {new_wren_id: "wren"})
+        shelf = types.SimpleNamespace(name="journal", root=pen_dir)
+        item = {"id": "wren/2026-12-08.md#1", "metadata": {}}
+        wren_caller = self.reg().identify(wren_stored["key"], wren_stored["badges"][new_wren_id])
+        self.assertTrue(access.can_read(wren_caller, item, shelf))
+
+        # An empty default folder on disk (with only dotfiles) also allows binding
+        scout_old = os.path.join(pen_dir, "scout-old")
+        scout_default = os.path.join(pen_dir, scout_id)
+        os.makedirs(scout_old, exist_ok=True)
+        os.makedirs(scout_default, exist_ok=True)
+        _write(os.path.join(scout_default, ".lock"), "")
+        _write(os.path.join(pen_dir, ".agents.json"),
+               json.dumps({"agents": {new_wren_id: "wren", scout_id: scout_id}}))
+        self.out.clear()
+        self.assertEqual(self.cli(["journal", "bind", scout_old, "Scout"]), 0, self.text())
+        saved = json.loads(_read(os.path.join(pen_dir, ".agents.json")))
+        self.assertEqual(saved["agents"][scout_id], "scout-old")
+
+        # 4. A default folder that DOES hold entries still refuses
+        self.assertEqual(self.cli(["connect", "antigravity", "--agent", "Scribe"]), 0, self.text())
+        scribe_id = aid(self.stored("antigravity"), "Scribe")
+        scribe_default = os.path.join(pen_dir, scribe_id)
+        scribe_old = os.path.join(pen_dir, "scribe-old")
+        os.makedirs(scribe_default, exist_ok=True)
+        os.makedirs(scribe_old, exist_ok=True)
+        _write(os.path.join(scribe_default, "2026-12-08.md"), "Already wrote an entry here.")
+        _write(os.path.join(pen_dir, ".agents.json"),
+               json.dumps({"agents": {new_wren_id: "wren", scout_id: "scout-old", scribe_id: scribe_id}}))
+        self.out.clear()
+        self.assertEqual(self.cli(["journal", "bind", scribe_old, "Scribe"]), 2, self.text())
+        self.assertIn("already has entries", self.text())
+        saved = json.loads(_read(os.path.join(pen_dir, ".agents.json")))
+        self.assertEqual(saved["agents"][scribe_id], scribe_id)
+
+    def test_journal_bind_takes_agents_lock(self):
+        import fcntl
+
+        self.assertEqual(self.cli(["connect", "claude-code", "--agent", "Wren"]), 0, self.text())
+        wren_id = aid(self.stored("claude-code"), "Wren")
+        pen_dir = os.path.join(self.tmp, "pen")
+        wren_dir = os.path.join(pen_dir, "wren")
+        os.makedirs(wren_dir, exist_ok=True)
+        lock_path = os.path.join(pen_dir, connect.JOURNAL_LOCK)
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        result = []
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            t = threading.Thread(
+                target=lambda: result.append(self.cli(["journal", "bind", wren_dir, "Wren"])),
+                daemon=True,
+            )
+            t.start()
+            t.join(0.25)
+            self.assertTrue(t.is_alive(), "journal bind did not wait for pen/.agents.lock")
+            self.assertFalse(os.path.exists(os.path.join(pen_dir, ".agents.json")))
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            t.join(5)
+            self.assertFalse(t.is_alive())
+        finally:
+            os.close(fd)
+        self.assertEqual(result, [0])
+        saved = json.loads(_read(os.path.join(pen_dir, ".agents.json")))
+        self.assertEqual(saved["agents"], {wren_id: "wren"})
 
 
 if __name__ == "__main__":

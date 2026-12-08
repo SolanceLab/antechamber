@@ -121,6 +121,7 @@ class Health(unittest.TestCase):
         # Hermetic since 5 Nov: /health also needs public_ready() (98c5cad), and this machine's settings now install unrefreshed public shelves (vaultsec 22 Oct, code 7b86959), so PUBLIC_SHELVES/REFRESHED are pinned here.
         with clean(), mock.patch.object(R.C, "LOADED", True), mock.patch.dict(R.antechamber_recall.SHELVES, {"a": object()}, clear=True), \
              mock.patch.object(R.C, "SERVICE_EXTENSIONS", []), mock.patch.object(R, "EXTENSIONS_LOADED", []), \
+             mock.patch.dict(R.EXTENSIONS_FAILED, {}, clear=True), \
              mock.patch.object(R.antechamber_recall, "PUBLIC_SHELVES", []), mock.patch.object(R, "REFRESHED", set()), \
              mock.patch.object(R, "REFRESH_ERRORS", set()):
             h = call("GET", "/health")["obj"]
@@ -147,10 +148,49 @@ class Health(unittest.TestCase):
             R.add_hook("health_extra", lambda: {"extra": 1})
             self.assertEqual(list(call("GET", "/health")["obj"]), ["ok", "indexing", "config", "extra"])
 
-    def test_a_missing_extension_fails_loudly(self):
-        with mock.patch.object(R, "EXTENSIONS_LOADED", []):
-            with self.assertRaises(ImportError):
-                R.load_extensions(["no_such_extension_module:register"])
+    def test_failing_addon_is_skipped_with_one_log_line_and_engine_keeps_serving(self):
+        import contextlib, io, sys
+        with tempfile.TemporaryDirectory() as tmp:
+            ext_dir = os.path.join(tmp, "extensions", "broken", "mcp")
+            os.makedirs(ext_dir, exist_ok=True)
+            mod_name = "_test_ext_mod_sysexit"
+            with open(os.path.join(ext_dir, f"{mod_name}.py"), "w", encoding="utf-8") as f:
+                f.write(
+                    "def register(svc):\n"
+                    "    svc.add_post('/mcp/partial_broken', lambda h: h._send(200, {'ok': True}))\n"
+                    "    raise SystemExit('missing data folder')\n"
+                )
+            saved_path = list(sys.path)
+            buf = io.StringIO()
+            try:
+                with clean(), mock.patch.object(R.C, "LOADED", True), \
+                        mock.patch.dict(R.antechamber_recall.SHELVES, {"a": object()}, clear=True), \
+                        mock.patch.object(R.antechamber_recall, "PUBLIC_SHELVES", []), \
+                        mock.patch.object(R, "EXTENSIONS_LOADED", []), \
+                        mock.patch.dict(R.EXTENSIONS_FAILED, {}, clear=True), \
+                        mock.patch.object(R.C, "SERVICE_EXTENSIONS",
+                                          ["mcp_http:register", "no_such_extension_module:register", f"{mod_name}:register"]), \
+                        contextlib.redirect_stderr(buf):
+                    R.load_extensions(
+                        ["mcp_http:register", "no_such_extension_module:register", f"{mod_name}:register"],
+                        extension_paths=["extensions/broken/mcp"],
+                        config_dir=tmp,
+                    )
+                    # Engine stays healthy and serves /mcp; failing add-on routes (even partial ones) answer 404
+                    self.assertIs(call("GET", "/health")["obj"]["ok"], True)
+                    self.assertIn("/mcp", R.POST_ROUTES)
+                    self.assertEqual(call("POST", "/mcp/partial_broken")["code"], 404)
+                    self.assertEqual(call("POST", "/mcp/scriptorium")["code"], 404)
+                    self.assertIn("no_such_extension_module:register", R.EXTENSIONS_FAILED)
+                    self.assertIn(f"{mod_name}:register", R.EXTENSIONS_FAILED)
+                lines = [ln for ln in buf.getvalue().splitlines() if ln.strip()]
+                self.assertEqual(len(lines), 2, lines)
+                self.assertIn("no_such_extension_module:register", lines[0])
+                self.assertIn(f"{mod_name}:register", lines[1])
+                self.assertIn("SystemExit", lines[1])
+            finally:
+                sys.path[:] = saved_path
+                sys.modules.pop(mod_name, None)
 
     def test_extension_paths_inside_config_folder_loads_extension(self):
         import sys

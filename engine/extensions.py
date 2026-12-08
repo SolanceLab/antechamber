@@ -560,3 +560,74 @@ def update_engine_toml(raw_text, ext_mcp_path, root_info, spec=SCRIPTORIUM_SPEC,
     if not str((check.get("scriptorium") or {}).get("root") or "").strip():
         raise ValueError("failed to set [scriptorium] root")
     return out, True
+
+
+def _delete_table_keys(raw_text, table_name, keys):
+    if not keys:
+        return raw_text
+    key_set = set(keys)
+    blocks = _split_toml_blocks(raw_text)
+    target_idx = next((i for i, b in enumerate(blocks) if _block_table_name(b) == table_name), None)
+    if target_idx is None:
+        return raw_text
+    lines = blocks[target_idx].splitlines(keepends=True)
+    out = []
+    idx = 0
+    while idx < len(lines):
+        s = lines[idx].strip()
+        out.append(lines[idx])
+        idx += 1
+        if s and not s.startswith("#"):
+            break
+    in_delim = None
+    while idx < len(lines):
+        line = lines[idx]
+        if in_delim is None:
+            m = _KEY_LINE_RE.match(line)
+            if m and (m.group(1) or m.group(2) or m.group(3)) in key_set:
+                idx = _assignment_end(lines, idx) + 1
+                continue
+        out.append(line)
+        in_delim = _advance_multiline(line, in_delim)
+        idx += 1
+    blocks[target_idx] = "".join(out)
+    return "".join(blocks)
+
+
+def _remove_table(raw_text, table_name):
+    blocks = _split_toml_blocks(raw_text)
+    kept = [b for b in blocks if _block_table_name(b) != table_name]
+    if len(kept) == len(blocks):
+        return raw_text
+    text = "".join(kept)
+    return (text.rstrip() + "\n") if text.strip() else ""
+
+
+def remove_from_engine_toml(raw_text, ext_mcp_path, spec=SCRIPTORIUM_SPEC, config_dir=None):
+    """Remove `spec` from [service] extensions, `ext_mcp_path` from [service] extension_paths (dropping the key
+    when empty), and the [scriptorium] table. Returns (new_text, changed)."""
+    cfg = tomllib.loads(raw_text)
+    svc = cfg.get("service") if isinstance(cfg.get("service"), dict) else {}
+    svc_updates = {}
+    svc_deletes = []
+    cur_exts = svc.get("extensions")
+    if isinstance(cur_exts, list) and spec in cur_exts:
+        svc_updates["extensions"] = [x for x in cur_exts if x != spec]
+    cur_paths = svc.get("extension_paths")
+    want_real = os.path.realpath(ext_mcp_path)
+    if isinstance(cur_paths, list):
+        new_paths = [p for p in cur_paths if not (p == ext_mcp_path or _same_path(p, want_real, config_dir))]
+        if new_paths != cur_paths:
+            if new_paths:
+                svc_updates["extension_paths"] = new_paths
+            else:
+                svc_deletes.append("extension_paths")
+    has_scr = "scriptorium" in cfg
+    if not svc_updates and not svc_deletes and not has_scr:
+        return raw_text, False
+    out = _set_table_keys(raw_text, "service", svc_updates)
+    out = _delete_table_keys(out, "service", svc_deletes)
+    if has_scr:
+        out = _remove_table(out, "scriptorium")
+    tomllib.loads(out)
+    return out, True

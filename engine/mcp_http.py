@@ -79,13 +79,52 @@ def _no_stores_message():
             "(or chats, chatnotes, vault) in a terminal.")
 
 
+def _shelf_empty(shelf):
+    """True when `shelf` has a local index that currently holds zero items; False for remote/unknown shelves."""
+    idx = getattr(shelf, "index", None)
+    if idx is None:
+        return False
+    count = getattr(idx, "count", None)
+    if callable(count):
+        try:
+            return count() == 0
+        except Exception:
+            return False
+    current = getattr(idx, "current", None)
+    if callable(current):
+        try:
+            data = current()
+        except Exception:
+            return False
+        if isinstance(data, dict):
+            if "n" in data:
+                return data["n"] == 0
+            if "nodes" in data:
+                return len(data["nodes"]) == 0
+            if "records" in data:
+                return len(data["records"]) == 0
+    return False
+
+
+def _all_stores_empty(out):
+    """True when recall had no failures and either zero stores are configured or every configured store is empty."""
+    shelves = out.get("shelves")
+    if not isinstance(shelves, dict) or out.get("failed"):
+        return False
+    if not shelves:
+        return True
+    configured = antechamber_recall.SHELVES
+    return (bool(configured) and set(shelves) <= set(configured)
+            and all(_shelf_empty(s) for s in configured.values()))
+
+
 def format_winners(out):
     """Winners as numbered plain text: date, source, title/section, then the text or the conversation lines."""
     ws = out.get("winners") or []
     if not ws:
         if out.get("sealed"):
             return out["sealed"]
-        if isinstance(out.get("shelves"), dict) and not out["shelves"] and not out.get("failed"):
+        if _all_stores_empty(out):
             return _no_stores_message()
         return f'No matches for: {out.get("query", "")}'
     parts = []
