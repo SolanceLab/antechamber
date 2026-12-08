@@ -131,8 +131,49 @@ class ClaimRefused(PermissionError):
     """Another agent already claimed this session in this room (and setup). The refusal is recorded."""
 
 
+class SessionHeld(ClaimRefused):
+    """A badge tried to claim a session id an indexed shelf already holds. Refused and recorded (owner-only log),
+    but the badge is told what an unused id would tell it (`outcome`), so the claim cannot probe whether a private
+    session exists."""
+
+    def __init__(self, outcome):
+        super().__init__("claim refused")
+        self.outcome = outcome
+
+
 SESSION_MAX = 200
 REFUSALS_KEPT = 200
+OWNER_SCOPE = ""        # the room field of an owner's session assignment: no room, so it binds imported copies only
+
+
+def _session_arg(session_id):
+    if not isinstance(session_id, str) or not session_id.strip() or len(session_id) > SESSION_MAX \
+            or not session_id.isprintable():
+        raise ValueError("session id required")
+    return session_id.strip()
+
+
+class ShelfCheckFailed(Exception):
+    """The shelves could not be checked for a session id just now; the claim is refused this time only."""
+
+
+def _held(held, session_id):
+    """Whether a shelf already holds the session id. A check that fails refuses this claim (fail closed) without
+    recording anything, so a retry once the index answers again decides afresh."""
+    try:
+        return bool(held(session_id))
+    except Exception as e:
+        raise ShelfCheckFailed("the shelves could not be checked just now; try the claim again") from e
+
+
+def shelves_hold_session(session_id):
+    """True when any configured shelf's local index holds this session id (as a conversation or in metadata)."""
+    import antechamber_recall
+    for shelf in list(antechamber_recall.SHELVES.values()):
+        check = getattr(getattr(shelf, "index", None), "holds_session", None)
+        if callable(check) and check(session_id):
+            return True
+    return False
 
 
 def writer(caller, requested=None):
@@ -1135,19 +1176,29 @@ class Registry:
             return None
         return Caller(data["rooms"][b["room"]], data["agents"][b["agent"]]["name"], self, b["agent"])
 
-    def claim_session(self, caller, session_id, setup_id=None):
-        """claimSession: the caller's badge claims a session, keyed (room id, setup id, session id). The first claim
-        binds it to the badge's agent; the same agent claiming again changes nothing; another agent's claim is
-        refused (ClaimRefused) and recorded. Returns {session, agent, bound} (bound False on a repeat)."""
+    def claim_session(self, caller, session_id, setup_id=None, held=None):
+        """claimSession: the caller's badge claims a new live session, keyed (room id, setup id, session id). The first
+        claim binds it to the badge's agent; the same agent claiming again changes nothing. Refused (ClaimRefused,
+        recorded): another agent's claim; a claim from another room of a session already claimed there (one session,
+        one room, never ambiguous); and any new binding (another setup included) of a session id an indexed shelf
+        already holds or the owner assigned (giving it to an agent is the owner's act, assign_session). A held-id
+        claim is kept in `held_claims`, binds nothing, and from then on answers every badge exactly as a real claim
+        would (repeat, another agent, another room); conflicts with existing claims are checked before the shelf, so
+        indexing never changes them. The held case raises SessionHeld, whose `outcome` is what the badge is told,
+        so the claim route cannot probe what a shelf holds. Held-id claims are never reused on trust: every claim
+        of that id asks the shelves again, and drops them when no shelf holds the id now. A shelf lookup that fails
+        raises ShelfCheckFailed and records nothing. A binding records `since`, taken after the shelf check: the read
+        rule gives the badge only copies indexed at or after it. `held(session_id)` says whether a shelf
+        holds it (default: the configured shelves' indexes). Returns {session, agent, bound} (bound False on a
+        repeat)."""
         if caller is None or not getattr(caller, "agent_id", None) or not getattr(caller, "room_id", None):
             raise PermissionError("a claim needs a badge")
-        if not isinstance(session_id, str) or not session_id.strip() or len(session_id) > SESSION_MAX \
-                or not session_id.isprintable():
-            raise ValueError("session id required")
+        session_id = _session_arg(session_id)
         if setup_id is not None and (not isinstance(setup_id, str) or len(setup_id) > SESSION_MAX
                                      or not setup_id.isprintable()):
             raise ValueError("invalid setup id")
-        session_id, setup_id = session_id.strip(), (setup_id or "").strip()
+        setup_id = (setup_id or "").strip()
+        held = held if held is not None else shelves_hold_session
         refused = None
         with self._edit() as data:
             _open(data)
@@ -1157,21 +1208,93 @@ class Registry:
                 raise PermissionError("this badge is no longer valid")
             key = json.dumps([room, setup_id, session_id], separators=(",", ":"))
             claims = data.setdefault("sessions", {})
-            got = claims.get(key)
+            kept = data.setdefault("held_claims", {})     # held-id claims: answered like real ones, bind nothing
+            if not isinstance(kept.get(key, {}), dict):
+                kept.pop(key, None)
+            assigned = any(isinstance(c, dict) and c.get("session") == session_id and c.get("room") == OWNER_SCOPE
+                           for c in claims.values())
+            shelf_holds = None
+            stale = [k for k, c in kept.items() if isinstance(c, dict) and c.get("session") == session_id]
+            if stale and not assigned:
+                # a held claim is never reused on trust (an earlier round may have stored it for a lookup that
+                # failed): the shelves are asked again, and if none holds the id now, those held claims go
+                shelf_holds = _held(held, session_id)
+                if not shelf_holds:
+                    for k in stale:
+                        kept.pop(k, None)
             now = _iso(self.clock())
-            if got is None:
-                claims[key] = {"room": room, "setup": setup_id, "session": session_id, "agent": agent, "at": now}
-                result = {"session": session_id, "agent": agent, "bound": True}
-            elif got["agent"] == agent:
+            # A badge sees live claims and held-id claims alike, so every answer (repeat, another agent, another
+            # room) is what a real claim would give. Owner assignments are not live claims: they count as held.
+            live = {k: c for k, c in list(claims.items()) + list(kept.items())
+                    if isinstance(c, dict) and c.get("session") == session_id and c.get("room") != OWNER_SCOPE}
+            got = live.get(key)
+            others = [c for k, c in live.items() if k != key]
+            decoy = None
+            if got is not None and got.get("agent") == agent:
                 result = {"session": session_id, "agent": agent, "bound": False}
+                if key in kept:
+                    decoy = result
+                    refused = "this session is already on a shelf; only the owner can assign it"
+            elif got is not None:
+                refused = "this session belongs to another agent"
+            elif any(c.get("agent") != agent or c.get("room") != room for c in others):
+                refused = "this session belongs to another agent" if any(c.get("agent") != agent for c in others) \
+                    else "this session is already claimed in another room"
+            elif assigned or (shelf_holds if shelf_holds is not None else _held(held, session_id)):
+                # every new binding: an id a shelf holds (or the owner assigned) is the owner's to give
+                refused = "this session is already on a shelf; only the owner can assign it"
+                kept[key] = {"room": room, "setup": setup_id, "session": session_id, "agent": agent, "at": now}
+                decoy = {"session": session_id, "agent": agent, "bound": True}
             else:
+                # `since` is taken after the shelf check: a copy a shelf indexed before it (one that raced past the
+                # check) is older than the claim, and the read rule never gives it to this badge (access rule c)
+                claims[key] = {"room": room, "setup": setup_id, "session": session_id, "agent": agent, "at": now,
+                               "since": self.clock()}
+                result = {"session": session_id, "agent": agent, "bound": True}
+            if refused is not None:
                 refusals = data.setdefault("claim_refusals", [])
-                refusals.append({"room": room, "setup": setup_id, "session": session_id, "agent": agent, "at": now})
+                refusals.append({"room": room, "setup": setup_id, "session": session_id, "agent": agent, "at": now,
+                                 "reason": refused})
                 del refusals[:-REFUSALS_KEPT]
-                refused = ClaimRefused("this session belongs to another agent")
+        if decoy is not None:
+            raise SessionHeld(decoy)
         if refused is not None:
-            raise refused
+            raise ClaimRefused(refused)
         return result
+
+    def assign_session(self, cred, session_id, agent_id):
+        """assignSession (owner only): give an existing session (an imported, unmarked copy on a siloed shelf) to
+        one agent. Stored as an unscoped claim, so it binds imported copies, never another room's live records.
+        Replaces the owner's earlier assignment of the same id; refused (ValueError) when a badge already bound the
+        session to another agent. Recorded. Returns {session, agent, assigned: True}."""
+        session_id = _session_arg(session_id)
+        if not isinstance(agent_id, str) or not agent_id:
+            raise KeyError("no such agent")
+        with self._edit() as data:
+            _open(data)
+            self._owner(data, cred)
+            if agent_id not in (data.get("agents") or {}):
+                raise KeyError("no such agent")
+            claims = data.setdefault("sessions", {})
+            key = json.dumps([OWNER_SCOPE, "", session_id], separators=(",", ":"))
+            if any(k != key and isinstance(c, dict) and c.get("session") == session_id
+                   and c.get("agent") != agent_id for k, c in claims.items()):
+                raise ValueError("this session is already bound to another agent")
+            now = _iso(self.clock())
+            claims[key] = {"room": OWNER_SCOPE, "setup": "", "session": session_id, "agent": agent_id, "at": now,
+                           "by": "owner"}
+            log = data.setdefault("session_assignments", [])
+            log.append({"session": session_id, "agent": agent_id, "at": now})
+            del log[:-REFUSALS_KEPT]
+        return {"session": session_id, "agent": agent_id, "assigned": True}
+
+    def list_session_assignments(self, cred):
+        """The owner's session assignments, oldest first: [{session, agent, at}]."""
+        data = self._load()
+        if not data:
+            raise NotOwner("no owner credential yet")
+        self._owner(data, cred)
+        return list(data.get("session_assignments") or ())
 
     def list_claim_refusals(self, cred):
         data = self._load()
@@ -1341,6 +1464,10 @@ ROUTES = {
     ("GET", "/antechamber/rooms/grants"): lambda reg, cred, body: {"grants": reg.list_grants(cred)},
     ("POST", "/antechamber/rooms/grants"): _set_grant,
     ("GET", "/antechamber/rooms/claims/refused"): lambda reg, cred, body: {"refused": reg.list_claim_refusals(cred)},
+    ("POST", "/antechamber/rooms/sessions/assign"): lambda reg, cred, body: reg.assign_session(
+        cred, body.get("session"), body.get("agent")),
+    ("GET", "/antechamber/rooms/sessions/assigned"): lambda reg, cred, body: {
+        "assigned": reg.list_session_assignments(cred)},
     ("GET", "/antechamber/rooms/calls"): lambda reg, cred, body: reg.page_calls(
         cred, body.get("room") or None, _count(body.get("limit"), 200), _count(body.get("offset"), 0)),
 }
@@ -1348,8 +1475,10 @@ ROUTES = {
 
 def _claim(h):
     """POST /antechamber/rooms/claim {"session": id, "setup": id?}: the badge in X-Antechamber-Badge claims a session.
-    The bearer is the badge's room key, or the owner credential. 401 for a bad key or badge, 409 when another agent
-    already holds the session (recorded). Local requests only."""
+    The bearer is the badge's room key, or the owner credential. 401 for a bad key or badge, 409 (a plain "claim
+    refused") when another agent or room already holds the session. A session a shelf already holds is refused too,
+    but answered as an unused id would be. Every refusal and its reason go to the owner's log only. Local requests
+    only."""
     if getattr(h, "remote_identity", None):
         return h._send(403, {"error": "not a local request"})
     body = _body(h)
@@ -1365,8 +1494,12 @@ def _claim(h):
         return h._send(401, {"error": "unauthorized"})
     try:
         return h._send(200, reg.claim_session(caller, body.get("session"), body.get("setup")))
-    except ClaimRefused as e:
-        return h._send(409, {"error": str(e)})
+    except SessionHeld as e:            # answered as an unused id would be: the reason is in the owner's log only
+        return h._send(200, e.outcome)
+    except ClaimRefused:
+        return h._send(409, {"error": "claim refused"})
+    except ShelfCheckFailed:            # retryable; nothing was recorded
+        return h._send(503, {"error": "try again"})
     except ShuttingDown:
         return h._send(503, {"error": SHUTTING_DOWN})
     except PermissionError:

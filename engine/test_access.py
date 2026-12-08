@@ -114,8 +114,8 @@ class ReadRule(unittest.TestCase):
         self.B = (self.b_room["key"], self.b_room["badges"][self.beta])
         self.A_allowed = (self.allowed["key"], self.allowed["badges"][self.alpha])
         self.A_nobadge = (self.a_room["key"], None)
-        self.reg.claim_session(self.reg.identify(*self.A), "sess-a")
-        self.reg.claim_session(self.reg.identify(*self.B), "sess-b")
+        self.reg.assign_session(self.owner, "sess-a", self.alpha)      # imported: only the owner gives them out
+        self.reg.assign_session(self.owner, "sess-b", self.beta)
 
     @staticmethod
     def _id(got, name):
@@ -286,10 +286,282 @@ class ReadRule(unittest.TestCase):
 
     def test_an_imported_copy_whose_session_two_agents_claimed_goes_to_neither(self):
         self.flip("history", True)
-        self.reg.claim_session(self.reg.identify(*self.B), "sess-a")      # another room, the same session id
+        with self.reg._edit() as data:            # a registry from before claims were refused across rooms
+            data["sessions"]["legacy-b"] = {"room": self.b_room["room"]["id"], "setup": "", "session": "sess-a",
+                                            "agent": self.beta, "at": "2026-12-01T00:00:00Z"}
         for who in (self.A, self.B):
             self.assertNotIn("saffron", self.search(who, "history", "saffron lantern"))
         self.assertTrue(self.owner_ids("history", "saffron lantern"))
+
+    # ---- the security fix of 8 Dec: imported sessions are the owner's to give, one session is one room's
+    def test_a_badge_cannot_claim_a_session_a_siloed_shelf_already_holds(self):
+        self.flip("history", True)
+        self.flip("notes", True)
+        note(self.root / "notes" / "old.md", "An imported record about the cedar loom.", session="imported-1")
+        (self.root / "conversations.json").write_text(json.dumps([
+            conversation("sess-a", "Alpha asked about the saffron lantern festival.",
+                         "Alpha also mentioned the cobalt kite."),
+            conversation("sess-b", "Beta asked about the walnut harbor ferry."),
+            conversation("export-9", "Someone asked about the plum orchard gate."),
+        ]), encoding="utf-8")
+        self.refresh()
+        for who, sid in ((self.A, "imported-1"), (self.B, "export-9"), (self.A, "sess-b")):
+            with self.subTest(session=sid):
+                with self.assertRaises(rooms.ClaimRefused):
+                    self.reg.claim_session(self.reg.identify(*who), sid)
+        refused = [(r["session"], r["agent"]) for r in self.reg.list_claim_refusals(self.owner)]
+        self.assertIn(("imported-1", self.alpha), refused)
+        self.assertIn(("export-9", self.beta), refused)
+        for who in (self.A, self.B):                    # still owner-only
+            self.assertNotIn("cedar", self.search(who, "notes", "cedar loom"))
+            self.assertNotIn("plum", self.search(who, "history", "plum orchard"))
+        self.assertTrue(self.owner_ids("history", "plum orchard"))
+
+    def test_the_owner_assigns_an_imported_session_and_it_is_recorded(self):
+        self.flip("history", True)
+        (self.root / "conversations.json").write_text(json.dumps([
+            conversation("sess-a", "Alpha asked about the saffron lantern festival."),
+            conversation("export-9", "Someone asked about the plum orchard gate."),
+        ]), encoding="utf-8")
+        self.refresh()
+        with self.assertRaises(rooms.NotOwner):
+            self.reg.assign_session(self.A[0], "export-9", self.beta)
+        with self.assertRaises(KeyError):
+            self.reg.assign_session(self.owner, "export-9", "agent_nobody")
+        got = self.reg.assign_session(self.owner, "export-9", self.beta)
+        self.assertEqual(got, {"session": "export-9", "agent": self.beta, "assigned": True})
+        self.assertIn("plum orchard", self.search(self.B, "history", "plum orchard"))
+        self.assertNotIn("plum", self.search(self.A, "history", "plum orchard"))
+        self.assertEqual([(r["session"], r["agent"]) for r in self.reg.list_session_assignments(self.owner)][-1],
+                         ("export-9", self.beta))
+        with self.assertRaises(rooms.NotOwner):
+            self.reg.list_session_assignments(self.A[0])
+        with self.assertRaises(rooms.ClaimRefused):     # an assigned session is never a badge's to take
+            self.reg.claim_session(self.reg.identify(*self.A), "export-9")
+        a_live = self.reg.claim_session(self.reg.identify(*self.A), "live-7")
+        with self.assertRaises(ValueError):             # a live claim is not overridden by an assignment
+            self.reg.assign_session(self.owner, "live-7", self.beta)
+        self.assertTrue(a_live["bound"])
+
+    def test_the_assign_route_is_owner_only(self):
+        def route(bearer, body):
+            raw = json.dumps(body).encode()
+            out = []
+            h = SimpleNamespace(remote_identity=None, rfile=io.BytesIO(raw),
+                                headers={"Authorization": f"Bearer {bearer}", "Content-Length": str(len(raw))},
+                                _send=lambda c, o: out.append((c, o)))
+            rooms._managed(rooms.ROUTES[("POST", "/antechamber/rooms/sessions/assign")])(h)
+            return out[0]
+
+        self.assertEqual(route(self.A[0], {"session": "x-1", "agent": self.alpha})[0], 403)
+        code, got = route(self.owner, {"session": "x-1", "agent": self.alpha})
+        self.assertEqual((code, got["agent"]), (200, self.alpha))
+
+    def test_a_session_claimed_in_one_room_is_refused_from_another(self):
+        self.assertTrue(self.reg.claim_session(self.reg.identify(*self.A), "live-9")["bound"])
+        for who in (self.B, self.A_allowed):            # another agent, and the same agent from another room
+            with self.subTest(room=who[0][:8]):
+                with self.assertRaises(rooms.ClaimRefused):
+                    self.reg.claim_session(self.reg.identify(*who), "live-9")
+        refused = [(r["room"], r["session"]) for r in self.reg.list_claim_refusals(self.owner)]
+        self.assertIn((self.b_room["room"]["id"], "live-9"), refused)
+        self.assertIn((self.allowed["room"]["id"], "live-9"), refused)
+        claims = [c for c in self.reg._read()["sessions"].values() if c["session"] == "live-9"]
+        self.assertEqual([(c["room"], c["agent"]) for c in claims], [(self.a_room["room"]["id"], self.alpha)])
+
+    def test_a_fresh_live_session_still_binds_first_claim_wins(self):
+        a = self.reg.identify(*self.A)
+        self.assertEqual(self.reg.claim_session(a, "fresh-1")["bound"], True)
+        note(self.root / "notes" / "fresh.md", "Alpha live record about the brass astrolabe.",
+             session="fresh-1", room=self.a_room["room"]["id"])
+        self.refresh()
+        self.assertEqual(self.reg.claim_session(a, "fresh-1")["bound"], False)       # resume, now on a shelf
+        with self.assertRaises(rooms.ClaimRefused):
+            self.reg.claim_session(self.reg.identify(*self.G), "fresh-1")
+        self.flip("notes", True)
+        self.assertIn("brass astrolabe", self.search(self.A, "notes", "brass astrolabe"))
+        self.assertNotIn("brass", self.search(self.B, "notes", "brass astrolabe"))
+
+    def test_another_setup_of_the_same_agent_cannot_bind_an_indexed_session(self):
+        a = self.reg.identify(*self.A)
+        self.assertTrue(self.reg.claim_session(a, "imported-2")["bound"])           # not on a shelf yet
+        note(self.root / "notes" / "imp2.md", "An imported record about the basalt fountain.", session="imported-2")
+        self.refresh()
+        self.assertFalse(self.reg.claim_session(a, "imported-2")["bound"])          # the exact scope: a resume
+        with self.assertRaises(rooms.ClaimRefused):
+            self.reg.claim_session(a, "imported-2", setup_id="setup-2")
+        claims = [c for c in self.reg._read()["sessions"].values() if c["session"] == "imported-2"]
+        self.assertEqual([c["setup"] for c in claims], [""])
+
+    def test_a_badge_claim_never_binds_an_import_indexed_after_it(self):
+        self.flip("notes", True)
+        self.assertTrue(self.reg.claim_session(self.reg.identify(*self.A), "later-1")["bound"])
+        note(self.root / "notes" / "later.md", "An imported record about the quartz bellows.", session="later-1")
+        self.refresh()
+        for who in (self.A, self.B):
+            self.assertNotIn("quartz", self.search(who, "notes", "quartz bellows"))
+        self.assertTrue(self.owner_ids("notes", "quartz bellows"))
+        self.reg.assign_session(self.owner, "later-1", self.alpha)                  # the owner's act binds it
+        self.assertIn("quartz bellows", self.search(self.A, "notes", "quartz bellows"))
+
+    def test_the_claim_route_does_not_tell_a_badge_whether_a_shelf_holds_a_session(self):
+        def post(who, body):
+            raw = json.dumps(body).encode()
+            out = []
+            h = SimpleNamespace(remote_identity=None, rfile=io.BytesIO(raw),
+                                headers={"Authorization": f"Bearer {who[0]}", "Content-Length": str(len(raw)),
+                                         "X-Antechamber-Badge": who[1]},
+                                _send=lambda c, o: out.append((c, o)))
+            rooms._claim(h)
+            return out[0]
+
+        def shape(got, sid):
+            return got[0], {k: (sid if k == "session" else v) for k, v in got[1].items()}
+
+        held, unused = post(self.B, {"session": "sess-a"}), post(self.B, {"session": "never-seen"})
+        self.assertEqual(shape(held, "x"), shape(unused, "x"))
+        self.assertEqual(shape(post(self.B, {"session": "sess-a"}), "x"),
+                         shape(post(self.B, {"session": "never-seen"}), "x"))          # the repeat too
+        self.assertEqual(access.Snapshot(self.reg._read()).bound("sess-a"), self.alpha)    # nothing was bound
+        reasons = [r.get("reason") for r in self.reg.list_claim_refusals(self.owner) if r["session"] == "sess-a"]
+        self.assertTrue(reasons and all("shelf" in r for r in reasons))                 # the owner's log only
+
+    def test_a_held_id_answers_every_badge_as_a_real_claim_would(self):
+        def outcome(who, sid):
+            try:
+                got = self.reg.claim_session(self.reg.identify(*who), sid)
+                return ("ok", got["bound"])
+            except rooms.ClaimRefused as e:
+                return ("ok", e.outcome["bound"]) if isinstance(e, rooms.SessionHeld) else ("refused", None)
+
+        self.flip("notes", True)
+        note(self.root / "notes" / "held.md", "An imported record about the cobalt sundial.", session="held-1")
+        self.refresh()
+        for sid in ("held-1", "unused-1"):              # first, repeat, another agent, the same agent elsewhere
+            with self.subTest(sid=sid):
+                self.assertEqual([outcome(self.A, sid), outcome(self.A, sid), outcome(self.B, sid),
+                                  outcome(self.A_allowed, sid)],
+                                 [("ok", True), ("ok", False), ("refused", None), ("refused", None)])
+        self.assertIsNone(access.Snapshot(self.reg._read()).bound("held-1"))          # nothing was bound
+        self.assertNotIn("cobalt", self.search(self.A, "notes", "cobalt sundial"))
+
+    def test_a_cross_room_refusal_stays_a_refusal_after_indexing(self):
+        self.assertTrue(self.reg.claim_session(self.reg.identify(*self.A), "live-x")["bound"])
+        with self.assertRaises(rooms.ClaimRefused) as before:
+            self.reg.claim_session(self.reg.identify(*self.A_allowed), "live-x")
+        note(self.root / "notes" / "livex.md", "Alpha live record about the amber loom.", session="live-x",
+             room=self.a_room["room"]["id"])
+        self.refresh()
+        with self.assertRaises(rooms.ClaimRefused) as after:
+            self.reg.claim_session(self.reg.identify(*self.A_allowed), "live-x")
+        self.assertNotIsInstance(before.exception, rooms.SessionHeld)
+        self.assertNotIsInstance(after.exception, rooms.SessionHeld)
+
+    # ---- the race fix of 8 Dec: a live claim binds only copies indexed at or after it
+    def test_a_copy_indexed_a_moment_before_a_claim_stays_owner_only_and_one_indexed_after_is_the_claimers(self):
+        index = recall.SHELVES["notes"].index
+        a_room = self.a_room["room"]["id"]
+        self.flip("notes", True)
+        index.clock = lambda: 5000.0
+        note(self.root / "notes" / "race.md", "Alpha raced record about the vellum orrery.", session="race-1",
+             room=a_room)
+        self.refresh()
+        self.reg.clock = lambda: 5000.001       # one moment later; the race let the copy past the shelf check
+        self.assertTrue(self.reg.claim_session(self.reg.identify(*self.A), "race-1", held=lambda s: False)["bound"])
+        for who in (self.A, self.B):
+            self.assertNotIn("vellum", self.search(who, "notes", "vellum orrery"))
+        self.assertIn("could not open", self.opened(self.A, "notes", "race.md#000000000000"))
+        self.assertTrue(self.owner_ids("notes", "vellum orrery"))
+        self.reg.assign_session(self.owner, "race-1", self.alpha)          # the owner's act binds it
+        self.assertIn("vellum orrery", self.search(self.A, "notes", "vellum orrery"))
+        self.assertNotIn("vellum", self.search(self.B, "notes", "vellum orrery"))
+
+        self.reg.clock = lambda: 6000.0
+        self.assertTrue(self.reg.claim_session(self.reg.identify(*self.A), "race-2")["bound"])
+        index.clock = lambda: 6000.0                                        # at the claim's time: the claimer's
+        note(self.root / "notes" / "after.md", "Alpha live record about the gilded metronome.", session="race-2",
+             room=a_room)
+        self.refresh()
+        self.assertIn("gilded metronome", self.search(self.A, "notes", "gilded metronome"))
+        self.assertIn("gilded metronome", self.opened(self.A, "notes", "after.md#000000000000"))
+        self.assertNotIn("gilded", self.search(self.B, "notes", "gilded metronome"))
+
+    def test_a_copy_already_indexed_before_the_upgrade_stays_owner_only_after_a_later_refresh(self):
+        index = recall.SHELVES["notes"].index
+        a_room = self.a_room["room"]["id"]
+        self.flip("notes", True)
+        index.clock = lambda: 5000.0
+        path = self.root / "notes" / "old.md"
+        note(path, "Alpha older record about the pewter astrolabe.", session="old-1", room=a_room)
+        self.refresh()
+        with index._db() as db:                    # an index from before sessions_seen existed
+            db.execute("DROP TABLE sessions_seen")
+            index._schema(db)
+            self.assertEqual(db.execute("SELECT first FROM sessions_seen WHERE session='old-1'").fetchone()[0], None)
+        self.reg.clock = lambda: 6000.0
+        self.assertTrue(self.reg.claim_session(self.reg.identify(*self.A), "old-1", held=lambda s: False)["bound"])
+        index.clock = lambda: 7000.0                # an ordinary refresh after the claim reindexes the old copy
+        note(path, "Alpha older record about the pewter astrolabe, edited.", session="old-1", room=a_room)
+        os.utime(path, (7000.0, 7000.0))
+        self.refresh()
+        self.assertIsNone(index.first_indexed("old-1"))
+        for who in (self.A, self.B):
+            self.assertNotIn("pewter", self.search(who, "notes", "pewter astrolabe"))
+        self.assertTrue(self.owner_ids("notes", "pewter astrolabe"))
+
+    def _post_claim(self, who, session):
+        raw = json.dumps({"session": session}).encode()
+        out = []
+        h = SimpleNamespace(remote_identity=None, rfile=io.BytesIO(raw),
+                            headers={"Authorization": f"Bearer {who[0]}", "Content-Length": str(len(raw)),
+                                     "X-Antechamber-Badge": who[1]},
+                            _send=lambda c, o: out.append((c, o)))
+        rooms._claim(h)
+        return out[0]
+
+    def _claim_state(self):
+        data = self.reg._read()
+        return (json.dumps(data.get("sessions"), sort_keys=True), json.dumps(data.get("held_claims"), sort_keys=True),
+                json.dumps(data.get("claim_refusals"), sort_keys=True))
+
+    def test_a_failed_shelf_lookup_answers_503_records_nothing_and_a_retry_binds(self):
+        import sqlite3
+        index = recall.SHELVES["notes"].index
+        db = sqlite3.connect(index.path)
+        with db:          # a metadata row that names the session but cannot be read
+            db.execute("INSERT INTO passages(id, path, text, metadata) VALUES(?,?,?,?)",
+                       ("bad-row", "bad.md", "unreadable", '{"session": "retry-1", '))
+        before = self._claim_state()
+        self.assertEqual(self._post_claim(self.A, "retry-1"), (503, {"error": "try again"}))
+        self.assertEqual(self._post_claim(self.A, "retry-1")[0], 503)          # still failing: still nothing kept
+        self.assertEqual(self._claim_state(), before)
+        with db:
+            db.execute("DELETE FROM passages WHERE id='bad-row'")
+        db.close()
+        code, got = self._post_claim(self.A, "retry-1")
+        self.assertEqual((code, got["bound"], got["agent"]), (200, True, self.alpha))
+        claims = [c for c in self.reg._read()["sessions"].values() if c["session"] == "retry-1"]
+        self.assertEqual([(c["room"], c["agent"]) for c in claims], [(self.a_room["room"]["id"], self.alpha)])
+        self.assertNotIn("retry-1", json.dumps(self.reg._read().get("held_claims")))
+
+    def test_a_held_claim_from_an_earlier_round_is_checked_again_never_reused(self):
+        a_room = self.a_room["room"]["id"]
+        with self.reg._edit() as data:          # stored by an earlier round for a lookup that failed
+            data.setdefault("held_claims", {})[json.dumps([a_room, "", "stale-1"], separators=(",", ":"))] = {
+                "room": a_room, "setup": "", "session": "stale-1", "agent": self.alpha, "at": "2026-12-08T00:00:00+00:00"}
+        code, got = self._post_claim(self.A, "stale-1")
+        self.assertEqual((code, got["bound"]), (200, True))
+        data = self.reg._read()
+        self.assertEqual([c["agent"] for c in data["sessions"].values() if c["session"] == "stale-1"], [self.alpha])
+        self.assertNotIn("stale-1", json.dumps(data.get("held_claims")))
+        self.assertFalse([r for r in data.get("claim_refusals") or () if r["session"] == "stale-1"])
+        # a held claim for an id a shelf does hold stays, and keeps answering as before
+        note(self.root / "notes" / "held2.md", "An imported record about the slate abacus.", session="held-2")
+        self.refresh()
+        self.assertEqual(self._post_claim(self.A, "held-2"), self._post_claim(self.A, "never-2")[:1] + (
+            {"session": "held-2", "agent": self.alpha, "bound": True},))
+        self.assertIsNone(access.Snapshot(self.reg._read()).bound("held-2"))
+        self.assertIn("held-2", json.dumps(self.reg._read().get("held_claims")))
 
     # ---- session claims
     def test_claims_first_wins_repeat_is_a_no_op_and_another_badge_is_refused_and_recorded(self):
@@ -300,7 +572,9 @@ class ReadRule(unittest.TestCase):
             self.reg.claim_session(self.reg.identify(*self.G), "s1")        # a valid badge of another agent
         refused = self.reg.list_claim_refusals(self.owner)
         self.assertEqual([(r["session"], r["agent"]) for r in refused], [("s1", self.gamma)])
-        self.assertEqual(self.reg.claim_session(self.reg.identify(*self.G), "s1", setup_id="setup-2")["bound"], True)
+        with self.assertRaises(rooms.ClaimRefused):    # another setup of the same room: still one session, one agent
+            self.reg.claim_session(self.reg.identify(*self.G), "s1", setup_id="setup-2")
+        self.assertEqual(self.reg.claim_session(a, "s1", setup_id="setup-2")["bound"], True)   # its own agent
         with self.assertRaises(PermissionError):
             self.reg.claim_session(self.reg.identify(self.A[0]), "s2")       # no badge
         with self.assertRaises(rooms.NotOwner):
@@ -399,7 +673,9 @@ class ReadRule(unittest.TestCase):
     def test_a_live_record_is_bound_only_by_the_claim_in_its_own_scope(self):
         a_room, b_room = self.a_room["room"]["id"], self.b_room["room"]["id"]
         self.reg.claim_session(self.reg.identify(*self.A), "live-1")
-        self.reg.claim_session(self.reg.identify(*self.B), "live-1")          # the same id, another room
+        with self.reg._edit() as data:                  # the same id, another room (a registry from before the fix)
+            data["sessions"]["legacy-b"] = {"room": b_room, "setup": "", "session": "live-1", "agent": self.beta,
+                                            "at": "2026-12-01T00:00:00Z"}
         note(self.root / "notes" / "live-a.md", "Alpha live record about the indigo sextant.",
              session="live-1", room=a_room)
         note(self.root / "notes" / "live-b.md", "Beta live record about the hazel trellis.",
@@ -1010,6 +1286,22 @@ class LoopbackHttp(unittest.TestCase):
             server.shutdown()
             server.server_close()
             t.join(WAIT)
+
+
+class ShelfCheckFailureIsNotPermanent(unittest.TestCase):
+    def test_a_failed_shelf_check_refuses_once_and_a_retry_binds(self):
+        import rooms
+        calls = {"n": 0}
+
+        def flaky(session_id):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise OSError("index busy")
+            return False
+
+        with self.assertRaises(rooms.ShelfCheckFailed):
+            rooms._held(flaky, "s-1")
+        self.assertFalse(rooms._held(flaky, "s-1"))
 
 
 if __name__ == "__main__":

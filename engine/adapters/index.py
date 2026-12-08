@@ -23,6 +23,7 @@ import os
 import re
 import sqlite3
 import threading
+import time
 
 from .embedders import EmbedError, clean_vector, pack, unpack
 
@@ -82,6 +83,7 @@ class Index:
              "embedder": embedder.fingerprint() if embedder else None}, sort_keys=True, default=str).encode()).hexdigest()
         self._mem_lock = threading.Lock()
         self._mem = None                  # (generation, ids, matrix or list of vectors)
+        self.clock = time.time            # when a session id is first indexed (sessions_seen)
         d = os.path.dirname(os.path.abspath(path)) or "."
         os.makedirs(d, mode=0o700, exist_ok=True)   # the index holds people's private text: owner-only
         try:
@@ -116,6 +118,15 @@ class Index:
         db.execute("BEGIN IMMEDIATE")
         try:
             db.execute("CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT)")
+            # when each session id was first indexed here; never dropped (not by a rebuild, not when its file goes),
+            # so a copy indexed before a session's live claim stays older than that claim (access rule c).
+            # An index from before this table already holds copies of unknown age: their sessions are recorded with
+            # no time (NULL), which a later refresh never overwrites, so they stay owner-only until assigned.
+            fresh = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sessions_seen'").fetchone() is None
+            db.execute("CREATE TABLE IF NOT EXISTS sessions_seen(session TEXT PRIMARY KEY, first REAL)")
+            if fresh:
+                db.executemany("INSERT OR IGNORE INTO sessions_seen VALUES(?, NULL)",
+                               [(sid,) for sid in _indexed_sessions(db)])
             row = db.execute("SELECT value FROM meta WHERE key='fingerprint'").fetchone()
             if row is None or row[0] != self.fingerprint:
                 if row is not None:
@@ -296,8 +307,11 @@ class Index:
         # then one swap
         db.execute("BEGIN IMMEDIATE")
         try:
+            seen_at = self.clock()      # taken before the commit, so it is never later than the copy became visible
             self._drop_file(db, path)
             self._take_over(db, path, [p["id"] for p in keep])
+            db.executemany("INSERT OR IGNORE INTO sessions_seen VALUES(?,?)",
+                           [(sid, seen_at) for sid in dict.fromkeys(s for p in keep for s in _sessions_of(p))])
             for p, v in zip(keep, vecs):
                 db.execute("INSERT INTO passages VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                            (p["id"], path, p.get("source"), p.get("title"), p.get("section"), p.get("date"), p["text"],
@@ -446,9 +460,60 @@ class Index:
                 "SELECT id, sender, text, pos FROM passages WHERE thread=? AND pos BETWEEN ? AND ? ORDER BY pos",
                 (thread, pos - before, pos + after))]
 
+    def holds_session(self, session):
+        """True when any indexed passage names this session id: as its conversation (thread) or in its metadata
+        (`session` / `session_id`, as access.item_session reads them). Used to keep a badge from claiming a session
+        a shelf already holds (an imported copy). A metadata row that cannot be read raises ValueError: the lookup
+        failed, it does not decide (the claim is refused this once and decided afresh on retry)."""
+        session = str(session)
+        with self._db() as db:
+            if db.execute("SELECT 1 FROM passages WHERE thread=? LIMIT 1", (session,)).fetchone():
+                return True
+            needle = json.dumps(session, ensure_ascii=False)[1:-1]      # as the metadata JSON spells it
+            for (raw,) in db.execute("SELECT metadata FROM passages WHERE instr(metadata, ?) > 0", (needle,)):
+                meta = json.loads(raw or "{}")          # ValueError: the lookup failed
+                if not isinstance(meta, dict):
+                    continue
+                for k in ("session", "session_id"):
+                    v = meta.get(k)
+                    if isinstance(v, (str, int)) and not isinstance(v, bool) and str(v) == session:
+                        return True
+        return False
+
+    def first_indexed(self, session):
+        """When this index first indexed a passage naming this session id (time.time() scale), or None."""
+        with self._db() as db:
+            row = db.execute("SELECT first FROM sessions_seen WHERE session=?", (str(session),)).fetchone()
+        return None if row is None else row[0]
+
     def count(self):
         with self._db() as db:
             return db.execute("SELECT COUNT(*) FROM passages").fetchone()[0]
+
+
+def _indexed_sessions(db):
+    """Every session id the passages already in this index name (thread, metadata `session` / `session_id`).
+    A metadata row that cannot be read names nothing it can be trusted for and is skipped."""
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='passages'").fetchone() is None:
+        return set()
+    cols = {r[1] for r in db.execute("PRAGMA table_info(passages)")}
+    found = set()
+    for row in db.execute(f"SELECT {'thread' if 'thread' in cols else 'NULL'}, "
+                          f"{'metadata' if 'metadata' in cols else 'NULL'} FROM passages"):
+        try:
+            meta = json.loads(row[1] or "{}")
+        except (ValueError, TypeError):
+            meta = {}
+        found.update(_sessions_of({"thread": row[0], "metadata": meta}))
+    return found
+
+
+def _sessions_of(p):
+    """Every session id a passage names: its conversation, and its metadata `session` / `session_id`."""
+    meta = p.get("metadata") if isinstance(p.get("metadata"), dict) else {}
+    for v in (p.get("thread"), meta.get("session"), meta.get("session_id")):
+        if isinstance(v, (str, int)) and not isinstance(v, bool) and str(v):
+            yield str(v)
 
 
 def _try_lock(lock, run_path):

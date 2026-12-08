@@ -9,11 +9,16 @@ Any rule that refuses beats every rule that allows. The rules:
       Visibility already holds back) reaches only a room with private access. A barred room never receives it;
       the sealed marker rules are unchanged.
   (b) shared shelf: every caller may read it. A shelf is shared unless the owner switched it to siloed.
-  (c) siloed shelf: an item belongs to the agent whose badge first claimed its session (rooms.claim_session).
+  (c) siloed shelf: an item belongs to the agent whose badge first claimed its session (rooms.claim_session), or
+      to the agent the owner assigned it to (rooms.assign_session: an unscoped claim, for imported copies only).
+      A badge may claim only a new live session: never one a shelf already holds, nor one claimed in another room.
       A claim is keyed (room id, setup id, session id). A live record names its scope (metadata `room`, and
-      `setup` when it has one): only the claim in that exact scope binds it, never a claim made elsewhere. An
-      imported copy (no scope recorded) takes a session id's owner only when every claim of that id, in every
-      scope, names one agent. That agent may read it, and so may every agent the owner granted May-read of that
+      `setup` when it has one): only the claim in that exact scope binds it, never a claim made elsewhere, and
+      only when its shelf's index first indexed that session id at or after the claim's time (`since`). A copy
+      indexed before the claim (one a race let past the claim's shelf check) stays owner-only until the owner
+      assigns the session to the claiming agent; a time that cannot be read on either side binds nothing. An
+      imported copy (no scope recorded) is bound only by the owner's assignment, and only when every claim of that
+      id, in every scope, names that same agent; a badge's claim alone never binds it. That agent may read it, and so may every agent the owner granted May-read of that
       agent (one way; a grant covers every siloed shelf, never a journal). An item with no session, or a session
       no claim binds to one agent, is unmarked: only the owner credential reads it.
   (d) journal: a file under a folder named "pen" is a journal (pen/<folder>/...): it is always per agent, whatever
@@ -58,13 +63,20 @@ class Snapshot:
             if isinstance(g, dict) and isinstance(g.get("reader"), str) and isinstance(g.get("of"), str):
                 self.grants.setdefault(g["reader"], set()).add(g["of"])
         self.claims = {}        # (room, setup, session) -> agent: the full claim key
+        self.since = {}         # (room, setup, session) -> the claim's time (time.time() scale), when readable
         self.sessions = {}      # session -> every agent that claimed it, in any scope (imports only)
+        self.assigned = {}      # session -> the agent the owner assigned it to (the only way an import is bound)
         for c in (data.get("sessions") or {}).values():
             if isinstance(c, dict) and isinstance(c.get("session"), str) and isinstance(c.get("agent"), str) \
                     and isinstance(c.get("room"), str):
                 setup = c.get("setup") if isinstance(c.get("setup"), str) else ""
                 self.claims[(c["room"], setup, c["session"])] = c["agent"]
+                at = _claim_time(c)
+                if at is not None:
+                    self.since[(c["room"], setup, c["session"])] = at
                 self.sessions.setdefault(c["session"], set()).add(c["agent"])
+                if c["room"] == "" and c.get("by") == "owner":
+                    self.assigned[c["session"]] = c["agent"]
 
     @classmethod
     def load(cls, registry):
@@ -75,16 +87,61 @@ class Snapshot:
         except (OSError, ValueError, TypeError, AttributeError):
             return cls(unreadable=True)
 
-    def bound(self, session, scope=None):
+    def bound(self, session, scope=None, indexed=None):
         """The one agent a session is bound to, or None (then nobody's but the owner's). `scope` (room, setup) is a
-        live record's own: only the claim with that exact key counts. Without a scope (an imported copy) the
-        session id is matched only when every claim of it names the same agent."""
+        live record's own: only the claim with that exact key counts, and only for a copy its shelf first indexed
+        (`indexed`, time.time() scale) at or after the claim's time; an older copy, or a time unknown on either
+        side, is bound only by the owner's assignment of the session to that same agent. Without a scope (an
+        imported copy) only the owner's assignment binds it, and only when every claim of that id names the same
+        agent: a badge's claim alone never gives an import away, even if the import is indexed after the claim."""
         if session in (None, ""):
             return None
         if scope is not None:
-            return self.claims.get((scope[0], scope[1], str(session)))
-        agents = self.sessions.get(str(session))
-        return next(iter(agents)) if agents and len(agents) == 1 else None
+            key = (scope[0], scope[1], str(session))
+            agent = self.claims.get(key)
+            if agent is None:
+                return None
+            since = self.since.get(key)
+            if indexed is not None and since is not None and indexed >= since:
+                return agent
+            return agent if self._owner_pick(str(session)) == agent else None
+        return self._owner_pick(str(session))
+
+    def _owner_pick(self, session):
+        owner_pick = self.assigned.get(session)
+        agents = self.sessions.get(session)
+        return owner_pick if owner_pick is not None and agents == {owner_pick} else None
+
+
+def _claim_time(c):
+    """A claim's time on the time.time() scale: `since` (exact), else its `at` stamp (to the second); None when
+    neither can be read."""
+    v = c.get("since")
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        return float(v)
+    at = c.get("at")
+    if isinstance(at, str):
+        import datetime
+        try:
+            t = datetime.datetime.fromisoformat(at.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        if t.tzinfo is None:
+            return None
+        return t.timestamp()
+    return None
+
+
+def first_indexed(shelf, session):
+    """When `shelf`'s index first indexed this session id, or None (no index, never recorded, or unreadable)."""
+    look = getattr(getattr(shelf, "index", None), "first_indexed", None)
+    if not callable(look) or session in (None, ""):
+        return None
+    try:
+        got = look(str(session))
+    except Exception:
+        return None
+    return got if isinstance(got, (int, float)) and not isinstance(got, bool) else None
 
 
 def _meta(item):
@@ -171,6 +228,7 @@ class Access:
         self.shelves = {getattr(s, "name", None): s for s in shelves}
         self._maps = {}
         self._exports = {}
+        self._seen = {}         # (shelf, session) -> when that shelf's index first indexed it
 
     # ---- the rules, each answering for one item; can_read wants every one of them to allow
     def _agent_reads(self, owner_agent, grants=True):
@@ -194,8 +252,18 @@ class Access:
                 return False, True
         return True, bool(paths) and journals == len(paths)
 
-    def _siloed_ok(self, sessions, scope=None):
-        return bool(sessions) and all(self._agent_reads(self.snap.bound(s, scope)) for s in sessions)
+    def _siloed_ok(self, sessions, scope=None, shelf=None):
+        """Every session binds to an agent this caller may read. `shelf` is where the copies were indexed: a live
+        claim binds only copies its index first saw at or after the claim (rule c)."""
+        return bool(sessions) and all(
+            self._agent_reads(self.snap.bound(s, scope, self._first_indexed(shelf, s) if scope is not None else None))
+            for s in sessions)
+
+    def _first_indexed(self, shelf, session):
+        key = (id(shelf), session)
+        if key not in self._seen:
+            self._seen[key] = first_indexed(shelf, session)
+        return self._seen[key]
 
     def _drawn_from(self, src, item):
         """What a derived item draws from source shelf `src`: WITHHOLD when that cannot be verified, None when it
@@ -267,7 +335,7 @@ class Access:
             return False
         session = item_session(item)
         if not journal and getattr(shelf, "name", None) in self.snap.siloed \
-                and not self._siloed_ok([session] if session else [], item_scope(item)):
+                and not self._siloed_ok([session] if session else [], item_scope(item), shelf):
             return False                                                                    # (c)
         if getattr(shelf, "derived_from", None) is not None:
             meta = _meta(item)
@@ -289,7 +357,7 @@ class Access:
                 continue
             own, lines = drawn
             sessions = _source_sessions(src, item, session if own else None, lines)
-            if sessions is None or not self._siloed_ok(sessions, item_scope(item)):
+            if sessions is None or not self._siloed_ok(sessions, item_scope(item), src):
                 return False
         return True                                                                         # (b)
 
