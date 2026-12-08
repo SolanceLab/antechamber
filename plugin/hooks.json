@@ -3,7 +3,7 @@
     "SessionStart": [
       {
         "type": "command",
-        "command": "command -v python3 >/dev/null 2>&1 && python3 ./hooks/update_check.py --app antigravity https://raw.githubusercontent.com/SolanceLab/antechamber/main/plugin/.antigravity-plugin/plugin.json antechamber || true",
+        "command": "command -v python3 >/dev/null 2>&1 && [ -n \"$PLUGIN_ROOT\" ] && python3 \"$PLUGIN_ROOT/hooks/update_check.py\" --app antigravity https://raw.githubusercontent.com/SolanceLab/antechamber/main/plugin/.antigravity-plugin/plugin.json antechamber || true",
         "timeout": 10
       },
       {
