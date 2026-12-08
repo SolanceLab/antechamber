@@ -2372,7 +2372,7 @@ def parser():
     jr = sub.add_parser("journal", help="owner tasks for agent journal folders")
     jsub = jr.add_subparsers(dest="jcmd", required=True)
     jb = jsub.add_parser("bind", help="bind an existing pen/<folder> journal to an agent (replaces an old deleted agent id)")
-    jb.add_argument("folder", help="path to the journal folder inside pen/ (for example ~/notes/pen/wren)")
+    jb.add_argument("folder", help="path to the journal folder inside pen/ (for example ~/notes/pen/tamsin)")
     jb.add_argument("agent", help="the agent's id or owner-origin name")
     jb.add_argument("--key-file", metavar="PATH", help="the key file, when keys are kept in a file")
     st = sub.add_parser("store", help="owner tasks for your searchable stores")

@@ -75,7 +75,7 @@ class RoomsPageCase(unittest.TestCase):
         self.reg = rooms.Registry(str(self.rooms_path), clock=self.clock)
         self.enterContext(patch.object(rooms, "default", lambda: rooms.Registry(str(self.rooms_path), clock=self.clock)))
         self.owner = self.reg.create_owner(computer_id="desk", computer_name="Desk Mac")
-        self.room = self.reg.enrol(self.owner, "claude-code", "desk", "Desk Mac", agents=["Wren", "Sable"])
+        self.room = self.reg.enrol(self.owner, "claude-code", "desk", "Desk Mac", agents=["Tamsin", "Sable"])
         self.room_id = self.room["room"]["id"]
         self.room_key = self.room["key"]
         self.badge = next(iter(self.room["badges"].values()))
@@ -279,7 +279,7 @@ class PageActionsUseExistingOwnerRoutes(RoomsPageCase):
         r = _dispatch("GET", "/antechamber/rooms/agents", headers=hdrs)
         self.assertEqual(r["status"], 200)
         agents = json.loads(r["body"])["agents"]
-        wren_id = next(a["id"] for a in agents if a["name"] == "Wren")
+        tamsin_id = next(a["id"] for a in agents if a["name"] == "Tamsin")
         self.assertEqual(next(a["origin"] for a in agents if a["id"] == pip_id), "join")
 
         r = _dispatch("POST", "/antechamber/rooms/agents/promote", headers=hdrs, body={"id": pip_id})
@@ -288,10 +288,10 @@ class PageActionsUseExistingOwnerRoutes(RoomsPageCase):
 
         # 5. Grants ("May read")
         r = _dispatch("POST", "/antechamber/rooms/grants", headers=hdrs,
-                      body={"reader": wren_id, "of": pip_id, "on": True})
+                      body={"reader": tamsin_id, "of": pip_id, "on": True})
         self.assertEqual(r["status"], 200)
         r = _dispatch("GET", "/antechamber/rooms/grants", headers=hdrs)
-        self.assertEqual(json.loads(r["body"])["grants"], [{"reader": wren_id, "of": pip_id}])
+        self.assertEqual(json.loads(r["body"])["grants"], [{"reader": tamsin_id, "of": pip_id}])
 
         # 6. Shelves & Siloed switch
         r = _dispatch("GET", "/antechamber/rooms/shelves", headers=hdrs)
@@ -318,7 +318,7 @@ class PageActionsUseExistingOwnerRoutes(RoomsPageCase):
         _, cookie, csrf, _ = self._mint_and_exchange()
         hdrs = {"Cookie": cookie, "X-Antechamber-CSRF": csrf}
         self.clock.now += 15
-        codex = self.reg.enrol(self.owner, "codex", "desk", "Desk Mac", agents=["Wren"])
+        codex = self.reg.enrol(self.owner, "codex", "desk", "Desk Mac", agents=["Tamsin"])
         self.clock.now += 15
         anti = self.reg.enrol(self.owner, "antigravity", "desk", "Desk Mac", agents=["Sable"])
         # Seeing the newest room later must not reorder the cards

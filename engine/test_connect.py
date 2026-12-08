@@ -387,37 +387,37 @@ class SameEngine(Case):
 
 
     def test_owner_reuses_an_agent_by_flag_and_its_id_is_one_across_apps(self):
-        self.cli(["connect", "claude-code", "--agent", "Luca"])
-        luca = aid(self.stored("claude-code"), "Luca")
-        self.assertEqual(self.cli(["connect", "codex", "--agent", "Luca", "--new-agent", "scout"]), 0)
+        self.cli(["connect", "claude-code", "--agent", "Ivo"])
+        ivo = aid(self.stored("claude-code"), "Ivo")
+        self.assertEqual(self.cli(["connect", "codex", "--agent", "Ivo", "--new-agent", "scout"]), 0)
         got = self.stored("codex")
-        self.assertEqual(self.reg().identify(got["key"], badge(got, "Luca")).agent_id, luca)
-        self.assertNotEqual(aid(got, "scout"), luca)
-        self.assertEqual(self.cli(["connect", "antigravity", "--new-agent", "Luca"]), 0)   # a second Luca, by choice
-        self.assertNotEqual(aid(self.stored("antigravity"), "Luca"), luca)
+        self.assertEqual(self.reg().identify(got["key"], badge(got, "Ivo")).agent_id, ivo)
+        self.assertNotEqual(aid(got, "scout"), ivo)
+        self.assertEqual(self.cli(["connect", "antigravity", "--new-agent", "Ivo"]), 0)   # a second Ivo, by choice
+        self.assertNotEqual(aid(self.stored("antigravity"), "Ivo"), ivo)
         listed = {r["app"]: r["agents"] for r in self.reg().list_rooms(self.kc.get("owner"))}
-        self.assertIn({"id": luca, "name": "Luca", "origin": "owner"}, listed["codex"])
+        self.assertIn({"id": ivo, "name": "Ivo", "origin": "owner"}, listed["codex"])
         self.assertEqual(self.cli(["connect", "claude-code", "--plugin", "scriptorium", "--agent", "scout"]), 0)
         self.assertEqual(aid(self.stored("claude-code"), "scout"), aid(got, "scout"))  # badge added, key kept
-        second = aid(self.stored("antigravity"), "Luca")
-        self.out.clear()       # codex already holds one Luca in its keychain record: the bare name is still refused
-        self.assertEqual(self.cli(["connect", "codex", "--agent", "Luca"]), 2)
-        self.assertIn(luca, self.text())
+        second = aid(self.stored("antigravity"), "Ivo")
+        self.out.clear()       # codex already holds one Ivo in its keychain record: the bare name is still refused
+        self.assertEqual(self.cli(["connect", "codex", "--agent", "Ivo"]), 2)
+        self.assertIn(ivo, self.text())
         self.assertIn(second, self.text())
-        self.assertEqual(self.cli(["connect", "codex", "--agent", luca]), 0)   # by id it reconnects
+        self.assertEqual(self.cli(["connect", "codex", "--agent", ivo]), 0)   # by id it reconnects
 
     def test_upgraded_record_keyed_by_name_still_refuses_an_ambiguous_name(self):
-        self.cli(["connect", "codex", "--agent", "Luca"])
+        self.cli(["connect", "codex", "--agent", "Ivo"])
         got = self.stored("codex")
-        luca = aid(got, "Luca")
-        old = {"key": got["key"], "badges": {"Luca": badge(got, "Luca")}, "room": got["room"],
+        ivo = aid(got, "Ivo")
+        old = {"key": got["key"], "badges": {"Ivo": badge(got, "Ivo")}, "room": got["room"],
                "engine": got["engine"]}                      # a keychain record from before engine-issued ids
         self.kc.set(kn("codex", self.home), json.dumps(old))
-        self.assertEqual(self.cli(["connect", "antigravity", "--new-agent", "Luca"]), 0)
-        second = aid(self.stored("antigravity"), "Luca")
+        self.assertEqual(self.cli(["connect", "antigravity", "--new-agent", "Ivo"]), 0)
+        second = aid(self.stored("antigravity"), "Ivo")
         self.out.clear()
-        self.assertEqual(self.cli(["connect", "codex", "--agent", "Luca"]), 2)
-        self.assertIn(luca, self.text())
+        self.assertEqual(self.cli(["connect", "codex", "--agent", "Ivo"]), 2)
+        self.assertIn(ivo, self.text())
         self.assertIn(second, self.text())
 
     def test_bare_connect_never_shares_an_existing_agent_of_the_apps_name(self):
@@ -433,14 +433,14 @@ class SameEngine(Case):
         self.assertEqual(self.stored("codex")["agents"], before)
 
     def test_owner_picks_existing_or_new_agents_when_asked(self):
-        self.cli(["connect", "claude-code", "--agent", "Luca"])
-        luca = aid(self.stored("claude-code"), "Luca")
+        self.cli(["connect", "claude-code", "--agent", "Ivo"])
+        ivo = aid(self.stored("claude-code"), "Ivo")
         s = self.setup(answers=["1, scout"])
         self.assertEqual(s.connect("codex"), 0)
-        self.assertIn(f"Luca  ({luca}, in 1 app)", self.text())
+        self.assertIn(f"Ivo  ({ivo}, in 1 app)", self.text())
         got = self.stored("codex")
-        self.assertEqual(aid(got, "Luca"), luca)
-        self.assertNotEqual(aid(got, "scout"), luca)
+        self.assertEqual(aid(got, "Ivo"), ivo)
+        self.assertNotEqual(aid(got, "scout"), ivo)
         self.assertEqual(self.setup(answers=[""]).connect("antigravity"), 0)   # Enter: one agent named after the app
         self.assertEqual(set(self.stored("antigravity")["agents"].values()), {"antigravity"})
 
@@ -578,55 +578,55 @@ class Join(Case):
                          200)                                              # its key works from the laptop
 
     def test_code_with_agents_gives_the_joining_app_the_owners_agent(self):
-        self.cli(["connect", "claude-code", "--agent", "Luca"])
+        self.cli(["connect", "claude-code", "--agent", "Ivo"])
         here = self.stored("claude-code")
-        luca = self.reg().identify(here["key"], badge(here, "Luca")).agent_id
+        ivo = self.reg().identify(here["key"], badge(here, "Ivo")).agent_id
         if "public_url" not in _read(self.paths.settings):
             self.give_https_address()
         self.out.clear()
-        self.assertEqual(self.cli(["engine", "code", "codex", "--agents", "Luca"]), 0)
-        self.assertIn(f"Luca ({luca})", self.text())
+        self.assertEqual(self.cli(["engine", "code", "codex", "--agents", "Ivo"]), 0)
+        self.assertIn(f"Ivo ({ivo})", self.text())
         code = re.search(r"Join code for .*: (\S+)", self.text()).group(1)
         home, world, http, kc = self.other_computer()
-        self.assertEqual(self.cli(["connect", "codex", "--join", code, "--agent", "Luca", "--new-agent", "scout"],
+        self.assertEqual(self.cli(["connect", "codex", "--join", code, "--agent", "Ivo", "--new-agent", "scout"],
                                   home=home, world=world, http=http, kc=kc), 0)
         got = self.stored("codex", kc)
-        self.assertEqual(self.reg().identify(got["key"], badge(got, "Luca")).agent_id, luca)
-        self.assertEqual(aid(got, "Luca"), luca)
-        self.assertNotEqual(aid(got, "scout"), luca)
+        self.assertEqual(self.reg().identify(got["key"], badge(got, "Ivo")).agent_id, ivo)
+        self.assertEqual(aid(got, "Ivo"), ivo)
+        self.assertNotEqual(aid(got, "scout"), ivo)
         self.assertEqual(self.cli(["engine", "code", "codex", "--agents", "Nobody"]), 2)
         self.assertIn("no agent is named Nobody", self.text())
 
-    def test_join_with_new_agent_keeps_both_lucas(self):
-        self.cli(["connect", "claude-code", "--agent", "Luca"])
-        luca = aid(self.stored("claude-code"), "Luca")
+    def test_join_with_new_agent_keeps_both_ivos(self):
+        self.cli(["connect", "claude-code", "--agent", "Ivo"])
+        ivo = aid(self.stored("claude-code"), "Ivo")
         if "public_url" not in _read(self.paths.settings):
             self.give_https_address()
         self.out.clear()
-        self.assertEqual(self.cli(["engine", "code", "codex", "--agents", "Luca"]), 0)
+        self.assertEqual(self.cli(["engine", "code", "codex", "--agents", "Ivo"]), 0)
         code = re.search(r"Join code for .*: (\S+)", self.text()).group(1)
         home, world, http, kc = self.other_computer()
-        self.assertEqual(self.cli(["connect", "codex", "--join", code, "--new-agent", "Luca"],
+        self.assertEqual(self.cli(["connect", "codex", "--join", code, "--new-agent", "Ivo"],
                                   home=home, world=world, http=http, kc=kc), 0)
         got = self.stored("codex", kc)
-        lucas = [i for i, n in got["agents"].items() if n == "Luca"]
-        self.assertEqual(len(lucas), 2)
-        self.assertIn(luca, lucas)
-        self.assertEqual(set(got["badges"]) >= set(lucas), True)
+        ivos = [i for i, n in got["agents"].items() if n == "Ivo"]
+        self.assertEqual(len(ivos), 2)
+        self.assertIn(ivo, ivos)
+        self.assertEqual(set(got["badges"]) >= set(ivos), True)
 
-    def test_join_without_the_owner_choosing_luca_makes_a_new_luca(self):
-        self.cli(["connect", "claude-code", "--agent", "Luca"])
+    def test_join_without_the_owner_choosing_ivo_makes_a_new_ivo(self):
+        self.cli(["connect", "claude-code", "--agent", "Ivo"])
         here = self.stored("claude-code")
-        luca = self.reg().identify(here["key"], badge(here, "Luca")).agent_id
+        ivo = self.reg().identify(here["key"], badge(here, "Ivo")).agent_id
         code = self.code("codex")
         home, world, http, kc = self.other_computer()
-        self.assertEqual(self.cli(["connect", "codex", "--join", code, "--agent", luca],
+        self.assertEqual(self.cli(["connect", "codex", "--join", code, "--agent", ivo],
                                   home=home, world=world, http=http, kc=kc), 6)     # an id alone is refused
-        self.assertEqual(self.cli(["connect", "codex", "--join", code, "--agent", "Luca"],
+        self.assertEqual(self.cli(["connect", "codex", "--join", code, "--agent", "Ivo"],
                                   home=home, world=world, http=http, kc=kc), 0)
         got = self.stored("codex", kc)
-        self.assertNotIn(luca, got["agents"])
-        self.assertNotEqual(self.reg().identify(got["key"], badge(got, "Luca")).agent_id, luca)
+        self.assertNotIn(ivo, got["agents"])
+        self.assertNotEqual(self.reg().identify(got["key"], badge(got, "Ivo")).agent_id, ivo)
 
     def test_engine_refuses_hosts_it_does_not_know(self):
         self.cli(["connect", "claude-code"])
@@ -1451,37 +1451,37 @@ class Removal(Case):
         import antechamber_recall as recall
         import mcp_http
 
-        # 1. Connect claude-code on this setup with owner agent Wren
-        self.assertEqual(self.cli(["connect", "claude-code", "--agent", "Wren"]), 0)
+        # 1. Connect claude-code on this setup with owner agent Tamsin
+        self.assertEqual(self.cli(["connect", "claude-code", "--agent", "Tamsin"]), 0)
         owner = self.kc.get("owner")
         old = self.stored("claude-code")
-        wren_id = aid(old, "Wren")
-        old_key, old_badge = old["key"], old["badges"][wren_id]
+        tamsin_id = aid(old, "Tamsin")
+        old_key, old_badge = old["key"], old["badges"][tamsin_id]
         setup_id = connect.resolve_setup("claude-code", {}, self.home).id
 
-        # 2. Set up real notes (shared + siloed session) and Wren's journal under pen/wren/
+        # 2. Set up real notes (shared + siloed session) and Tamsin's journal under pen/tamsin/
         notes_dir = os.path.join(self.tmp, "vault-notes")
         pen_dir = os.path.join(self.tmp, "pen")
         os.makedirs(notes_dir, exist_ok=True)
-        os.makedirs(os.path.join(pen_dir, "wren"), exist_ok=True)
+        os.makedirs(os.path.join(pen_dir, "tamsin"), exist_ok=True)
         os.makedirs(os.path.join(pen_dir, "other"), exist_ok=True)
         reg = self.reg()
-        # Claim a live session with Wren's first badge before writing & indexing the session note
+        # Claim a live session with Tamsin's first badge before writing & indexing the session note
         old_caller = reg.identify(old_key, old_badge)
-        reg.claim_session(old_caller, "sess-wren", setup_id, held=lambda sid: False)
+        reg.claim_session(old_caller, "sess-tamsin", setup_id, held=lambda sid: False)
         _write(os.path.join(notes_dir, "shared.md"),
-               "Wren shared note: the silver astrolabe sits on the cedar bench.\n")
-        _write(os.path.join(notes_dir, "wren-session.md"),
-               f"---\nsession: sess-wren\nroom: {old['room']}\nsetup: {setup_id}\n---\n\n"
-               "Wren session note: the cobalt astrolabe blueprint was revised today.\n")
-        _write(os.path.join(pen_dir, "wren", "2026-12-08.md"),
-               "Wren journal: the amber lantern burned late by the harbour window.\n")
+               "Tamsin shared note: the silver astrolabe sits on the cedar bench.\n")
+        _write(os.path.join(notes_dir, "tamsin-session.md"),
+               f"---\nsession: sess-tamsin\nroom: {old['room']}\nsetup: {setup_id}\n---\n\n"
+               "Tamsin session note: the cobalt astrolabe blueprint was revised today.\n")
+        _write(os.path.join(pen_dir, "tamsin", "2026-12-08.md"),
+               "Tamsin journal: the amber lantern burned late by the harbour window.\n")
         _write(os.path.join(pen_dir, "other", "2026-12-08.md"),
                "Other journal: the crimson compass stays locked away.\n")
         other_room = reg.enrol(owner, "codex", "other-pc", "Other Mac", agents=["Other"])
         other_id = next(a["id"] for a in other_room["agents"] if a["name"] == "Other")
         _write(os.path.join(pen_dir, ".agents.json"),
-               json.dumps({"agents": {wren_id: "wren", other_id: "other"}}))
+               json.dumps({"agents": {tamsin_id: "tamsin", other_id: "other"}}))
 
         cfg = {
             "_config_dir": self.tmp,
@@ -1518,7 +1518,7 @@ class Removal(Case):
             refreshed = adapters.refresh_all(recall.PUBLIC_SHELVES)
             self.assertTrue(all("error" not in r for r in refreshed.values()), refreshed)
 
-            # Before cancel: Wren reads shared note, siloed session note, and Wren's journal
+            # Before cancel: Tamsin reads shared note, siloed session note, and Tamsin's journal
             code, resp = mcp_call(old_key, "search_store", old_badge, store="notes", query="silver astrolabe")
             self.assertEqual(code, 200)
             self.assertIn("silver astrolabe", resp["result"]["content"][0]["text"])
@@ -1533,31 +1533,31 @@ class Removal(Case):
             self.assertEqual(mcp_call(old_key, "search_store", old_badge, store="notes", query="silver astrolabe")[0], 401)
             self.assertEqual(mcp_call(old_key, "search_store", old_badge, store="journal", query="amber lantern")[0], 401)
 
-            # 4. Interactive connect on the same setup offers Wren by name and re-binds the SAME agent id
+            # 4. Interactive connect on the same setup offers Tamsin by name and re-binds the SAME agent id
             self.out.clear()
 
-            def pick_wren(prompt):
+            def pick_tamsin(prompt):
                 self.out.append(prompt)
                 found = re.search(
-                    r"^\s*(\d+)\s+Wren\s+\(" + re.escape(wren_id) + r", in no app now\)", prompt, re.M
+                    r"^\s*(\d+)\s+Tamsin\s+\(" + re.escape(tamsin_id) + r", in no app now\)", prompt, re.M
                 )
                 self.assertIsNotNone(found, prompt)
                 return found.group(1)
 
             s = connect.Setup(self.home, run=self.world.run, http=self.http, keychain=self.kc,
-                              system="darwin", ask=pick_wren, say=self.out.append, sleep=lambda sec: None,
+                              system="darwin", ask=pick_tamsin, say=self.out.append, sleep=lambda sec: None,
                               uid=501, interactive=True, health_timeout=1, environ={})
             self.assertEqual(s.connect("claude-code"), 0)
             prompt_out = self.text()
-            self.assertIn(f"Wren  ({wren_id}, in no app now)", prompt_out)
+            self.assertIn(f"Tamsin  ({tamsin_id}, in no app now)", prompt_out)
             reconnected = self.stored("claude-code")
             self.assertNotEqual(reconnected["room"], old["room"])
             self.assertNotEqual(reconnected["key"], old_key)
-            self.assertEqual(aid(reconnected, "Wren"), wren_id)
-            new_key, new_badge = reconnected["key"], reconnected["badges"][wren_id]
+            self.assertEqual(aid(reconnected, "Tamsin"), tamsin_id)
+            new_key, new_badge = reconnected["key"], reconnected["badges"][tamsin_id]
             self.assertNotEqual(new_badge, old_badge)
             caller = reg.identify(new_key, new_badge)
-            self.assertEqual((caller.agent_id, caller.agent, caller.private), (wren_id, "Wren", False))
+            self.assertEqual((caller.agent_id, caller.agent, caller.private), (tamsin_id, "Tamsin", False))
 
             # 5. Old key & old badge stay refused; new key + new badge reads notes (shared & siloed) and journal
             self.assertEqual(mcp_call(old_key, "recall", old_badge, query="silver astrolabe")[0], 401)
@@ -1568,7 +1568,7 @@ class Removal(Case):
             self.assertEqual(code, 200)
             self.assertIn("silver astrolabe", resp["result"]["content"][0]["text"])
 
-            # Even when the notes shelf is siloed, Wren's claimed session note stays readable
+            # Even when the notes shelf is siloed, Tamsin's claimed session note stays readable
             reg.set_shelf_siloed(owner, "notes", True, recall.SHELVES.values())
             code, resp = mcp_call(new_key, "search_store", new_badge, store="notes", query="cobalt astrolabe")
             self.assertEqual(code, 200)
@@ -1589,13 +1589,13 @@ class Removal(Case):
             self.assertTrue(resp["result"]["content"][0]["text"].startswith("No matches for:"))
             self.assertNotIn("stays locked away", resp["result"]["content"][0]["text"])
 
-            # Non-interactive reconnect by --agent Wren after a second cancel also re-binds the SAME agent id
+            # Non-interactive reconnect by --agent Tamsin after a second cancel also re-binds the SAME agent id
             reg.cancel_room_key(owner, reconnected["room"])
-            self.assertEqual(self.cli(["connect", "claude-code", "--agent", "Wren"]), 0)
+            self.assertEqual(self.cli(["connect", "claude-code", "--agent", "Tamsin"]), 0)
             again = self.stored("claude-code")
-            self.assertEqual(aid(again, "Wren"), wren_id)
+            self.assertEqual(aid(again, "Tamsin"), tamsin_id)
             self.assertEqual(mcp_call(new_key, "recall", new_badge, query="amber lantern")[0], 401)
-            code, resp = mcp_call(again["key"], "search_store", again["badges"][wren_id],
+            code, resp = mcp_call(again["key"], "search_store", again["badges"][tamsin_id],
                                   store="journal", query="amber lantern")
             self.assertEqual(code, 200)
             self.assertIn("amber lantern", resp["result"]["content"][0]["text"])
@@ -1969,64 +1969,64 @@ class JournalBind(Case):
     def test_uninstall_then_reconnect_rebinds_orphaned_journal_and_protects_live_agents(self):
         import access
 
-        # 1. Connect Wren and create pen/wren bound to Wren's first agent id
-        self.assertEqual(self.cli(["connect", "claude-code", "--agent", "Wren"]), 0, self.text())
-        old_wren_id = aid(self.stored("claude-code"), "Wren")
+        # 1. Connect Tamsin and create pen/tamsin bound to Tamsin's first agent id
+        self.assertEqual(self.cli(["connect", "claude-code", "--agent", "Tamsin"]), 0, self.text())
+        old_tamsin_id = aid(self.stored("claude-code"), "Tamsin")
         pen_dir = os.path.join(self.tmp, "pen")
-        wren_dir = os.path.join(pen_dir, "wren")
+        tamsin_dir = os.path.join(pen_dir, "tamsin")
         other_dir = os.path.join(pen_dir, "other")
         free_dir = os.path.join(pen_dir, "free")
-        for d in (wren_dir, other_dir, free_dir):
+        for d in (tamsin_dir, other_dir, free_dir):
             os.makedirs(d, exist_ok=True)
-        _write(os.path.join(wren_dir, "2026-12-08.md"), "Wren's journal entry.")
-        _write(os.path.join(pen_dir, ".agents.json"), json.dumps({"agents": {old_wren_id: "wren"}}))
+        _write(os.path.join(tamsin_dir, "2026-12-08.md"), "Tamsin's journal entry.")
+        _write(os.path.join(pen_dir, ".agents.json"), json.dumps({"agents": {old_tamsin_id: "tamsin"}}))
 
-        # 2. Uninstall deletes rooms.json; reconnect creates a brand-new agent id for Wren
+        # 2. Uninstall deletes rooms.json; reconnect creates a brand-new agent id for Tamsin
         self.assertEqual(self.cli(["uninstall"]), 0, self.text())
-        self.assertEqual(self.cli(["connect", "claude-code", "--agent", "Wren"]), 0, self.text())
+        self.assertEqual(self.cli(["connect", "claude-code", "--agent", "Tamsin"]), 0, self.text())
         self.assertEqual(self.cli(["connect", "codex", "--agent", "Other"]), 0, self.text())
-        wren_stored = self.stored("claude-code")
+        tamsin_stored = self.stored("claude-code")
         other_stored = self.stored("codex")
-        new_wren_id = aid(wren_stored, "Wren")
+        new_tamsin_id = aid(tamsin_stored, "Tamsin")
         other_id = aid(other_stored, "Other")
-        self.assertNotEqual(new_wren_id, old_wren_id)
+        self.assertNotEqual(new_tamsin_id, old_tamsin_id)
 
         shelf = types.SimpleNamespace(name="journal", root=pen_dir)
-        item = {"id": "wren/2026-12-08.md#1", "metadata": {}}
+        item = {"id": "tamsin/2026-12-08.md#1", "metadata": {}}
         reg = self.reg()
-        wren_caller = reg.identify(wren_stored["key"], wren_stored["badges"][new_wren_id])
+        tamsin_caller = reg.identify(tamsin_stored["key"], tamsin_stored["badges"][new_tamsin_id])
         other_caller = reg.identify(other_stored["key"], other_stored["badges"][other_id])
 
-        # Before binding: orphaned journal is unreadable by the new Wren
-        self.assertFalse(access.can_read(wren_caller, item, shelf))
+        # Before binding: orphaned journal is unreadable by the new Tamsin
+        self.assertFalse(access.can_read(tamsin_caller, item, shelf))
 
-        # 3. Owner command binds the orphaned pen/wren folder to the new Wren
+        # 3. Owner command binds the orphaned pen/tamsin folder to the new Tamsin
         self.out.clear()
-        self.assertEqual(self.cli(["journal", "bind", wren_dir, "Wren"]), 0, self.text())
-        self.assertIn(new_wren_id, self.text())
-        self.assertIn(old_wren_id, self.text())
+        self.assertEqual(self.cli(["journal", "bind", tamsin_dir, "Tamsin"]), 0, self.text())
+        self.assertIn(new_tamsin_id, self.text())
+        self.assertIn(old_tamsin_id, self.text())
         saved = json.loads(_read(os.path.join(pen_dir, ".agents.json")))
-        self.assertEqual(saved["agents"], {new_wren_id: "wren"})
+        self.assertEqual(saved["agents"], {new_tamsin_id: "tamsin"})
 
-        # After binding: Wren reads pen/wren, Other cannot
-        self.assertTrue(access.can_read(wren_caller, item, shelf))
+        # After binding: Tamsin reads pen/tamsin, Other cannot
+        self.assertTrue(access.can_read(tamsin_caller, item, shelf))
         self.assertFalse(access.can_read(other_caller, item, shelf))
 
-        # Idempotent when already bound to Wren
+        # Idempotent when already bound to Tamsin
         self.out.clear()
-        self.assertEqual(self.cli(["journal", "bind", wren_dir, new_wren_id]), 0, self.text())
+        self.assertEqual(self.cli(["journal", "bind", tamsin_dir, new_tamsin_id]), 0, self.text())
         self.assertIn("already bound", self.text())
 
         # Refuses to take over a folder that belongs to a DIFFERENT LIVE agent
         self.out.clear()
-        self.assertEqual(self.cli(["journal", "bind", wren_dir, "Other"]), 2, self.text())
+        self.assertEqual(self.cli(["journal", "bind", tamsin_dir, "Other"]), 2, self.text())
         self.assertIn("already belongs to another agent", self.text())
 
         # Binds an unbound folder to Other
         self.out.clear()
         self.assertEqual(self.cli(["journal", "bind", other_dir, "Other"]), 0, self.text())
         saved = json.loads(_read(os.path.join(pen_dir, ".agents.json")))
-        self.assertEqual(saved["agents"], {new_wren_id: "wren", other_id: "other"})
+        self.assertEqual(saved["agents"], {new_tamsin_id: "tamsin", other_id: "other"})
 
         # Refuses if target agent already has a different folder
         self.out.clear()
@@ -2035,42 +2035,42 @@ class JournalBind(Case):
 
         # Refuses without the owner credential
         self.out.clear()
-        self.assertEqual(self.cli(["journal", "bind", free_dir, "Wren"], kc=FakeKeychain()), 4, self.text())
+        self.assertEqual(self.cli(["journal", "bind", free_dir, "Tamsin"], kc=FakeKeychain()), 4, self.text())
 
     def test_rebind_succeeds_after_read_only_default_and_refuses_when_default_has_entries(self):
         import access
 
-        # 1. Initial install: Wren writes to pen/wren
-        self.assertEqual(self.cli(["connect", "claude-code", "--agent", "Wren"]), 0, self.text())
-        old_wren_id = aid(self.stored("claude-code"), "Wren")
+        # 1. Initial install: Tamsin writes to pen/tamsin
+        self.assertEqual(self.cli(["connect", "claude-code", "--agent", "Tamsin"]), 0, self.text())
+        old_tamsin_id = aid(self.stored("claude-code"), "Tamsin")
         pen_dir = os.path.join(self.tmp, "pen")
-        wren_dir = os.path.join(pen_dir, "wren")
-        os.makedirs(wren_dir, exist_ok=True)
-        _write(os.path.join(wren_dir, "2026-12-08.md"), "Wren's earlier journal entry.")
-        _write(os.path.join(pen_dir, ".agents.json"), json.dumps({"agents": {old_wren_id: "wren"}}))
+        tamsin_dir = os.path.join(pen_dir, "tamsin")
+        os.makedirs(tamsin_dir, exist_ok=True)
+        _write(os.path.join(tamsin_dir, "2026-12-08.md"), "Tamsin's earlier journal entry.")
+        _write(os.path.join(pen_dir, ".agents.json"), json.dumps({"agents": {old_tamsin_id: "tamsin"}}))
 
-        # 2. Uninstall, then reconnect -> new Wren agent id
+        # 2. Uninstall, then reconnect -> new Tamsin agent id
         self.assertEqual(self.cli(["uninstall"]), 0, self.text())
-        self.assertEqual(self.cli(["connect", "claude-code", "--agent", "Wren"]), 0, self.text())
+        self.assertEqual(self.cli(["connect", "claude-code", "--agent", "Tamsin"]), 0, self.text())
         self.assertEqual(self.cli(["connect", "codex", "--agent", "Scout"]), 0, self.text())
-        wren_stored = self.stored("claude-code")
+        tamsin_stored = self.stored("claude-code")
         scout_stored = self.stored("codex")
-        new_wren_id = aid(wren_stored, "Wren")
+        new_tamsin_id = aid(tamsin_stored, "Tamsin")
         scout_id = aid(scout_stored, "Scout")
 
-        # 3. Simulate one journal read by the new Wren: Scriptorium records its own default folder with no entries
+        # 3. Simulate one journal read by the new Tamsin: Scriptorium records its own default folder with no entries
         _write(os.path.join(pen_dir, ".agents.json"),
-               json.dumps({"agents": {old_wren_id: "wren", new_wren_id: new_wren_id}}))
+               json.dumps({"agents": {old_tamsin_id: "tamsin", new_tamsin_id: new_tamsin_id}}))
 
-        # Rebind succeeds even though new_wren_id already recorded its empty default folder
+        # Rebind succeeds even though new_tamsin_id already recorded its empty default folder
         self.out.clear()
-        self.assertEqual(self.cli(["journal", "bind", wren_dir, "Wren"]), 0, self.text())
+        self.assertEqual(self.cli(["journal", "bind", tamsin_dir, "Tamsin"]), 0, self.text())
         saved = json.loads(_read(os.path.join(pen_dir, ".agents.json")))
-        self.assertEqual(saved["agents"], {new_wren_id: "wren"})
+        self.assertEqual(saved["agents"], {new_tamsin_id: "tamsin"})
         shelf = types.SimpleNamespace(name="journal", root=pen_dir)
-        item = {"id": "wren/2026-12-08.md#1", "metadata": {}}
-        wren_caller = self.reg().identify(wren_stored["key"], wren_stored["badges"][new_wren_id])
-        self.assertTrue(access.can_read(wren_caller, item, shelf))
+        item = {"id": "tamsin/2026-12-08.md#1", "metadata": {}}
+        tamsin_caller = self.reg().identify(tamsin_stored["key"], tamsin_stored["badges"][new_tamsin_id])
+        self.assertTrue(access.can_read(tamsin_caller, item, shelf))
 
         # An empty default folder on disk (with only dotfiles) also allows binding
         scout_old = os.path.join(pen_dir, "scout-old")
@@ -2079,7 +2079,7 @@ class JournalBind(Case):
         os.makedirs(scout_default, exist_ok=True)
         _write(os.path.join(scout_default, ".lock"), "")
         _write(os.path.join(pen_dir, ".agents.json"),
-               json.dumps({"agents": {new_wren_id: "wren", scout_id: scout_id}}))
+               json.dumps({"agents": {new_tamsin_id: "tamsin", scout_id: scout_id}}))
         self.out.clear()
         self.assertEqual(self.cli(["journal", "bind", scout_old, "Scout"]), 0, self.text())
         saved = json.loads(_read(os.path.join(pen_dir, ".agents.json")))
@@ -2094,7 +2094,7 @@ class JournalBind(Case):
         os.makedirs(scribe_old, exist_ok=True)
         _write(os.path.join(scribe_default, "2026-12-08.md"), "Already wrote an entry here.")
         _write(os.path.join(pen_dir, ".agents.json"),
-               json.dumps({"agents": {new_wren_id: "wren", scout_id: "scout-old", scribe_id: scribe_id}}))
+               json.dumps({"agents": {new_tamsin_id: "tamsin", scout_id: "scout-old", scribe_id: scribe_id}}))
         self.out.clear()
         self.assertEqual(self.cli(["journal", "bind", scribe_old, "Scribe"]), 2, self.text())
         self.assertIn("already has entries", self.text())
@@ -2104,18 +2104,18 @@ class JournalBind(Case):
     def test_journal_bind_takes_agents_lock(self):
         import fcntl
 
-        self.assertEqual(self.cli(["connect", "claude-code", "--agent", "Wren"]), 0, self.text())
-        wren_id = aid(self.stored("claude-code"), "Wren")
+        self.assertEqual(self.cli(["connect", "claude-code", "--agent", "Tamsin"]), 0, self.text())
+        tamsin_id = aid(self.stored("claude-code"), "Tamsin")
         pen_dir = os.path.join(self.tmp, "pen")
-        wren_dir = os.path.join(pen_dir, "wren")
-        os.makedirs(wren_dir, exist_ok=True)
+        tamsin_dir = os.path.join(pen_dir, "tamsin")
+        os.makedirs(tamsin_dir, exist_ok=True)
         lock_path = os.path.join(pen_dir, connect.JOURNAL_LOCK)
         fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
         result = []
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
             t = threading.Thread(
-                target=lambda: result.append(self.cli(["journal", "bind", wren_dir, "Wren"])),
+                target=lambda: result.append(self.cli(["journal", "bind", tamsin_dir, "Tamsin"])),
                 daemon=True,
             )
             t.start()
@@ -2129,7 +2129,7 @@ class JournalBind(Case):
             os.close(fd)
         self.assertEqual(result, [0])
         saved = json.loads(_read(os.path.join(pen_dir, ".agents.json")))
-        self.assertEqual(saved["agents"], {wren_id: "wren"})
+        self.assertEqual(saved["agents"], {tamsin_id: "tamsin"})
 
 
 if __name__ == "__main__":

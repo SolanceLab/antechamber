@@ -1,5 +1,19 @@
 # Changelog
 
+## 2.0.0 — 8 December 2026
+
+- **One engine per computer.** Run `antechamber connect claude-code` (or `codex`, or `antigravity`) once in a terminal. The first run starts a background engine and makes that app's key; each later app adds only its own key. Nothing to paste.
+- **Rooms and agents.** Each app setup on each computer is a room with its own key. Agents get ids from the engine, so a room that types a name gets a new agent with an empty journal, never someone else's.
+- **One read rule for every path.** Shelves are shared unless you mark one siloed; you can let one agent read another's siloed records. An agent's own journal opens in every room that carries it. Private facts reach only rooms whose private switch is on.
+- **A sealed marker.** A room without private access may see that something private matched, never what it says or its topic. The marker is randomized and limited per hour, so guessing is slow and unreliable.
+- **The Rooms page** lists apps, agents and shelves: cancel a key, set a shelf siloed, make a one-time code for a second computer (15 minutes).
+- **Your folders from a terminal:** `antechamber store look`, `store add`, `store list`, `store remove`, and `antechamber engine status`.
+- **Antigravity plugin**, beside Claude Code and Codex.
+- **Scriptorium on the same engine:** `connect <app> --plugin scriptorium` adds Scriptorium's journal and people tools to the one engine, with the same key.
+- **The first install looks for an embedder** in Ollama and says plainly when search works by words only.
+- **Upgrading from 1.5.0:** run `connect` once; it moves your install over and keeps your notes (see `docs/updating.md`). The shared key, channel keys and the per-session engine are retired.
+- Limits: reaching the engine from claude.ai or a phone (tunnel or cloud) comes later. On one computer under one user account, a program with shell access can read the files directly. Agents that share one app setup share one key and can speak as each other.
+
 ## 1.5.0 — 5 December 2026
 
 - A **User info** shelf: it reads the notebook about you that Scriptorium 2.1.0 writes (`[[adapters.user_info]]`, see `docs/settings.md`). Each fact and each starting-page section is one item, ranked like everything else, with no reserved place.
