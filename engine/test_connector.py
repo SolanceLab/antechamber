@@ -1,0 +1,472 @@
+# Antechamber — Copyright (c) 2026 House of Solance. PolyForm Noncommercial 1.0.0. Required Notice: Copyright (c) 2026 House of Solance (https://github.com/SolanceLab)
+"""The connector (`antechamber-mcp`) and the plugin hooks (`antechamber-hook`): a fake keychain and a fake engine
+on 127.0.0.1, never the real keychain, service manager or network."""
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import connect as K
+import connector as X
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+INIT = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}}
+ROOT = os.path.dirname(HERE)
+CALL = {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "recall", "arguments": {"query": "x"}}}
+LIST = {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}
+
+
+class Keys:
+    def __init__(self, values=None):
+        self.values = dict(values or {})
+        self.asked = []
+
+    def get(self, name):
+        self.asked.append(name)
+        return self.values.get(name)
+
+
+def record(key="ak_room_test", badges=None, agents=None, engine=None):
+    d = {"key": key, "badges": badges if badges is not None else {"agent_a": "badge_a"},
+         "agents": agents if agents is not None else {"agent_a": "Ada"}, "room": "room_1"}
+    if engine:
+        d["engine"] = engine
+    return json.dumps(d)
+
+
+class FakeEngine:
+    """An HTTP engine on 127.0.0.1 that records every request and answers from `answers`."""
+
+    def __init__(self):
+        self.seen = []
+        self.status = {"/mcp": 200, "/antechamber/rooms/claim": 200, "/antechamber/recall": 200, "/health": 200}
+        self.delay = 0
+        outer = self
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def _answer(self, body):
+                path = self.path.split("?")[0]
+                outer.seen.append({"method": self.command, "path": self.path, "headers": dict(self.headers),
+                                   "body": body})
+                if outer.delay:
+                    threading.Event().wait(outer.delay)
+                code = outer.status.get(path, 404)
+                if path == "/health":
+                    obj = {"ok": True}
+                elif path == "/mcp":
+                    msg = json.loads(body or b"null")
+                    obj = {"jsonrpc": "2.0", "id": msg.get("id"), "result": {"echo": msg.get("method")}}
+                    if msg.get("id") is None:
+                        code, obj = 202, None
+                elif path == "/antechamber/recall":
+                    obj = {"winners": [{"date": "2026-12-01", "source": "notes", "title": "Plan", "text": "zebra plan"}]}
+                else:
+                    obj = {"error": "claim refused"} if code != 200 else {"bound": True}
+                data = b"" if obj is None else json.dumps(obj).encode()
+                try:
+                    self.send_response(code)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                except OSError:
+                    pass
+
+            def do_GET(self):
+                self._answer(b"")
+
+            def do_POST(self):
+                self._answer(self.rfile.read(int(self.headers.get("Content-Length") or 0)))
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.server.daemon_threads = True
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        threading.Thread(target=self.server.serve_forever, args=(0.05,), daemon=True).start()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.home = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.home, True)
+        self.engine = FakeEngine()
+        self.addCleanup(self.engine.close)
+        self.default = K.resolve_setup("claude-code", {}, self.home)
+
+    def keys_for(self, app="claude-code", environ=None, **kw):
+        setup = K.resolve_setup(app, environ or {}, self.home)
+        return Keys({K.key_name(app, setup.id): record(engine=self.engine.url, **kw)})
+
+    def run_mcp(self, messages, environ, keys, run=None):
+        out, err = io.StringIO(), io.StringIO()
+        stdin = io.StringIO("".join(json.dumps(m) + "\n" for m in messages))
+        X.main(environ=environ, home=self.home, keys=keys, run=run or self.no_run, system="darwin",
+               sleep=lambda s: None, stdin=stdin, stdout=out, stderr=err)
+        return [json.loads(l) for l in out.getvalue().splitlines() if l.strip()], err.getvalue()
+
+    def no_run(self, cmd):
+        raise AssertionError(f"nothing may be run: {cmd}")
+
+
+class Forwarder(Base):
+    def test_forwards_with_room_key_and_badge(self):
+        env = {"ANTECHAMBER_APP": "claude-code"}
+        out, err = self.run_mcp([INIT, {"jsonrpc": "2.0", "method": "notifications/initialized"}, CALL], env,
+                                self.keys_for())
+        self.assertEqual([o["result"]["echo"] for o in out], ["initialize", "tools/call"])
+        posts = [s for s in self.engine.seen if s["path"] == "/mcp"]
+        self.assertEqual(len(posts), 3)
+        for p in posts:
+            self.assertEqual(p["headers"]["Authorization"], "Bearer ak_room_test")
+            self.assertEqual(p["headers"]["X-Antechamber-Badge"], "badge_a")
+        self.assertIn("forwarding to the engine", err.splitlines()[0])
+
+    def test_never_starts_a_private_engine(self):
+        code = ("import sys; sys.path.insert(0, %r); import connector; "
+                "print(sorted(m for m in ('mcp_stdio', 'antechamber_recall', 'setup_stores', 'recall_service') "
+                "if m in sys.modules))" % HERE)
+        p = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=30)
+        self.assertEqual(p.stdout.strip(), "[]", p.stderr)
+        with open(os.path.join(ROOT, "antechamber_launch", "__init__.py")) as f:
+            src = f.read()
+        self.assertNotIn("mcp_stdio.main", src)
+
+    def test_not_connected_says_how_and_exposes_one_tool(self):
+        env = {"ANTECHAMBER_APP": "codex"}
+        out, err = self.run_mcp([INIT, LIST, CALL], env, Keys())
+        want = "Antechamber is not connected in this app yet. Run once in a terminal: uvx antechamber connect codex"
+        self.assertEqual(err.splitlines()[0], "antechamber: " + want)
+        self.assertIn("result", out[0])
+        self.assertEqual([t["name"] for t in out[1]["result"]["tools"]], ["antechamber_status"])
+        self.assertEqual(out[2]["result"]["content"][0]["text"], want)
+        self.assertEqual(self.engine.seen, [])
+
+    def test_disconnected_key_says_run_connect_again(self):
+        self.engine.status["/mcp"] = 401
+        out, _ = self.run_mcp([CALL], {"ANTECHAMBER_APP": "claude-code"}, self.keys_for())
+        self.assertIn("disconnected", out[0]["result"]["content"][0]["text"])
+        self.assertTrue(out[0]["result"]["isError"])
+
+    def test_engine_down_starts_the_installed_service_and_waits(self):
+        env = {"ANTECHAMBER_APP": "claude-code"}
+        url = self.engine.url
+        self.engine.close()               # nothing answers at the stored address
+        svc = K.Launchd(K.Paths(self.home), None, 501)
+        os.makedirs(os.path.dirname(svc.file))
+        open(svc.file, "w").close()
+        ran = []
+        out, err = self.run_mcp([CALL], env, self.keys_for(), run=lambda cmd: ran.append(cmd) or 0)
+        self.assertTrue(ran and ran[0][:2] == ["launchctl", "kickstart"], ran)
+        self.assertIn("isn't answering", out[0]["result"]["content"][0]["text"])
+        self.assertIn(url.rsplit(":", 1)[0], err)
+
+    def test_engine_down_without_service_runs_nothing(self):
+        self.engine.close()
+        out, _ = self.run_mcp([CALL], {"ANTECHAMBER_APP": "claude-code"}, self.keys_for())
+        self.assertIn("isn't answering", out[0]["result"]["content"][0]["text"])
+
+
+    def test_note_is_said_once_and_no_badge_header_is_sent(self):
+        keys = self.keys_for(badges={"agent_a": "b1", "agent_b": "b2"}, agents={"agent_a": "Ada", "agent_b": "Bo"})
+        _, err = self.run_mcp([CALL, CALL], {"ANTECHAMBER_APP": "claude-code"}, keys)
+        self.assertEqual(err.count("ANTECHAMBER_AGENT"), 1)
+        posts = [s for s in self.engine.seen if s["path"] == "/mcp"]
+        self.assertTrue(posts and all("X-Antechamber-Badge" not in p["headers"] for p in posts))
+        self.run_mcp([CALL], {"ANTECHAMBER_APP": "claude-code", "ANTECHAMBER_AGENT": "Bo"}, keys)
+        self.assertEqual(self.engine.seen[-1]["headers"]["X-Antechamber-Badge"], "b2")
+
+
+class Badges(unittest.TestCase):
+    def test_one_agent_uses_its_badge(self):
+        self.assertEqual(X.choose_badge({"badges": {"agent_a": "b1"}, "agents": {"agent_a": "Ada"}}), ("b1", None))
+
+    def test_several_agents_without_choice_get_none_and_a_note(self):
+        stored = {"badges": {"agent_a": "b1", "agent_b": "b2"}, "agents": {"agent_a": "Ada", "agent_b": "Bo"}}
+        badge, note = X.choose_badge(stored)
+        self.assertIsNone(badge)
+        self.assertIn("ANTECHAMBER_AGENT", note)
+        self.assertIn("shared shelves only", note)
+
+    def test_antechamber_agent_by_name_or_id(self):
+        stored = {"badges": {"agent_a": "b1", "agent_b": "b2"}, "agents": {"agent_a": "Ada", "agent_b": "Bo"}}
+        self.assertEqual(X.choose_badge(stored, "Bo"), ("b2", None))
+        self.assertEqual(X.choose_badge(stored, "agent_a"), ("b1", None))
+
+    def test_antechamber_agent_only_among_this_setups_badges(self):
+        stored = {"badges": {"agent_a": "b1", "agent_b": "b2"}, "agents": {"agent_a": "Ada", "agent_b": "Bo"}}
+        self.assertIsNone(X.choose_badge(stored, "agent_zz")[0])           # another setup's agent
+        twins = {"badges": {"agent_a": "b1", "agent_b": "b2"}, "agents": {"agent_a": "Ada", "agent_b": "Ada"}}
+        badge, note = X.choose_badge(twins, "Ada")
+        self.assertIsNone(badge)
+        self.assertIn("several agents", note)
+
+    def test_one_agent_ignores_a_stale_antechamber_agent(self):
+        stored = {"badges": {"agent_a": "b1"}, "agents": {"agent_a": "Ada"}}
+        self.assertEqual(X.choose_badge(stored, "Gone"), ("b1", None))
+        self.assertEqual(X.choose_badge(stored, "agent_old"), ("b1", None))
+
+
+class Setups(Base):
+    def test_config_folders_select_different_setups(self):
+        a, b = os.path.join(self.home, "claude-a"), os.path.join(self.home, "codex-b")
+        os.makedirs(a), os.makedirs(b)
+        ca = X.resolve({"ANTECHAMBER_APP": "claude-code", "CLAUDE_CONFIG_DIR": a}, self.home, Keys())
+        cd = X.resolve({"ANTECHAMBER_APP": "claude-code"}, self.home, Keys())
+        xb = X.resolve({"ANTECHAMBER_APP": "codex", "CODEX_HOME": b}, self.home, Keys())
+        xd = X.resolve({"ANTECHAMBER_APP": "codex"}, self.home, Keys())
+        self.assertEqual(len({ca.setup.id, cd.setup.id, xb.setup.id, xd.setup.id}), 4)
+        self.assertFalse(ca.setup.default)
+        self.assertTrue(cd.setup.default)
+
+    def test_each_setup_reads_its_own_key(self):
+        a = os.path.join(self.home, "claude-a")
+        os.makedirs(a)
+        env_a = {"ANTECHAMBER_APP": "claude-code", "CLAUDE_CONFIG_DIR": a}
+        keys = self.keys_for(environ=env_a, key="ak_room_a")
+        self.assertEqual(X.resolve(env_a, self.home, keys).key, "ak_room_a")
+        other = X.resolve({"ANTECHAMBER_APP": "claude-code"}, self.home, keys)
+        self.assertIsNone(other.key)
+        self.assertIn("not connected", other.problem)
+
+    def test_app_from_the_apps_own_variables(self):
+        self.assertEqual(X.detect_app({"CLAUDECODE": "1"}), "claude-code")
+        self.assertEqual(X.detect_app({"CODEX_THREAD_ID": "t"}), "codex")
+        self.assertEqual(X.detect_app({"CODEX_THREAD_ID": "t"}, "claude-code"), "claude-code")   # --app wins
+        both = {"CLAUDECODE": "1", "CODEX_THREAD_ID": "t"}
+        self.assertEqual(X.detect_app(both, "codex"), "codex")
+        self.assertEqual(X.detect_app({**both, "ANTECHAMBER_APP": "codex"}), "codex")
+        self.assertEqual(X.detect_app({}, "codex"), "codex")
+        self.assertIsNone(X.detect_app({}))
+
+    def test_key_file_is_used_when_connect_chose_it(self):
+        kf = K.KeyFile(os.path.join(self.home, "keys.json"))
+        kf.set(K.key_name("codex", K.resolve_setup("codex", {}, self.home).id), record(key="ak_room_file"))
+        os.makedirs(K.Paths(self.home).config_dir, exist_ok=True)
+        with open(K.Paths(self.home).state, "w") as f:
+            json.dump({"key_file": kf.path}, f)
+        self.assertEqual(X.resolve({"ANTECHAMBER_APP": "codex"}, self.home).key, "ak_room_file")
+
+
+class Hooks(Base):
+    def hook(self, what, event, environ=None, keys=None):
+        out = io.StringIO()
+        code = X.hook([what, "--app", "claude-code"], environ=environ or {}, home=self.home,
+                      keys=keys or self.keys_for(), stdin=io.StringIO(json.dumps(event)), stdout=out)
+        self.assertEqual(code, 0)
+        return out.getvalue()
+
+    def log(self):
+        try:
+            with open(os.path.join(K.Paths(self.home).logs, "hooks.log")) as f:
+                return f.read()
+        except FileNotFoundError:
+            return ""
+
+    def test_session_start_claims_with_the_badge(self):
+        said = self.hook("claim", {"session_id": "s-1", "hook_event_name": "SessionStart"})
+        self.assertEqual(said, "")
+        claim = [s for s in self.engine.seen if s["path"] == "/antechamber/rooms/claim"][0]
+        self.assertEqual(json.loads(claim["body"]), {"session": "s-1", "setup": self.default.id})
+        self.assertEqual(claim["headers"]["X-Antechamber-Badge"], "badge_a")
+        self.assertEqual(claim["headers"]["Authorization"], "Bearer ak_room_test")
+
+    def test_refused_claim_is_silent_and_logged(self):
+        self.engine.status["/antechamber/rooms/claim"] = 409
+        self.assertEqual(self.hook("claim", {"session_id": "s-2"}), "")
+        log = self.log()
+        self.assertIn("s-2", log)
+        self.assertIn("409", log)
+        self.assertNotIn("ak_room_test", log)
+        self.assertNotIn("badge_a", log)
+
+    def test_recall_injects_context(self):
+        said = json.loads(self.hook("recall", {"prompt": "the zebra plan", "hook_event_name": "UserPromptSubmit"}))
+        ctx = said["hookSpecificOutput"]
+        self.assertEqual(ctx["hookEventName"], "UserPromptSubmit")
+        self.assertIn("zebra plan", ctx["additionalContext"])
+        get = [s for s in self.engine.seen if s["path"].startswith("/antechamber/recall")][0]
+        self.assertIn("q=the+zebra+plan", get["path"])
+        self.assertEqual(get["headers"]["X-Antechamber-Badge"], "badge_a")
+
+    def test_recall_without_a_clear_badge_sends_none(self):
+        keys = self.keys_for(badges={"agent_a": "b1", "agent_b": "b2"}, agents={"agent_a": "Ada", "agent_b": "Bo"})
+        self.hook("recall", {"prompt": "zebra"}, keys=keys)
+        get = [s for s in self.engine.seen if s["path"].startswith("/antechamber/recall")][0]
+        self.assertNotIn("X-Antechamber-Badge", get["headers"])
+        self.assertEqual(get["headers"]["Authorization"], "Bearer ak_room_test")
+
+    def test_recall_times_out_quietly(self):
+        self.engine.delay = 1.0
+        old = X.HOOK_SECONDS
+        X.HOOK_SECONDS = 0.2
+        try:
+            self.assertEqual(self.hook("recall", {"prompt": "zebra"}), "")
+        finally:
+            X.HOOK_SECONDS = old
+        self.assertIn("recall gave nothing", self.log())
+
+    def test_recall_engine_down_lets_the_prompt_go(self):
+        self.engine.close()
+        self.assertEqual(self.hook("recall", {"prompt": "zebra"}), "")
+
+    def test_recall_off_switch(self):
+        keys = Keys()
+        self.assertEqual(self.hook("recall", {"prompt": "zebra"}, {"ANTECHAMBER_AUTO_RECALL": "0"}, keys), "")
+        self.assertEqual(self.engine.seen, [])
+        self.assertEqual(keys.asked, [])             # not even the keychain is read
+
+    def test_not_connected_hooks_do_nothing(self):
+        self.assertEqual(self.hook("recall", {"prompt": "zebra"}, keys=Keys()), "")
+        self.assertEqual(self.hook("claim", {"session_id": "s"}, keys=Keys()), "")
+        self.assertEqual(self.engine.seen, [])
+
+
+class DownThenUp:
+    """An HTTP stand-in for an engine that answers only after its service was started (`up`)."""
+
+    def __init__(self, up=False):
+        self.up, self.seen = up, []
+
+    def get(self, url, timeout=2, headers=None):
+        self.seen.append(("GET", url, dict(headers or {})))
+        if not self.up:
+            return None, None
+        if url.endswith("/health"):
+            return 200, {"ok": True}
+        return 200, {"winners": [{"title": "Plan", "text": "zebra plan"}]}
+
+    def post(self, url, body, timeout=10, headers=None):
+        self.seen.append(("POST", url, dict(headers or {})))
+        return (200, {"bound": True}) if self.up else (None, None)
+
+
+class Sessions(Base):
+    TWO = dict(badges={"agent_a": "b1", "agent_b": "b2"}, agents={"agent_a": "Ada", "agent_b": "Bo"})
+
+    def hook(self, what, event, environ=None, keys=None, http=None, run=None):
+        out = io.StringIO()
+        X.hook([what, "--app", "claude-code"], environ=environ or {}, home=self.home, keys=keys or self.keys_for(),
+               http=http, stdin=io.StringIO(json.dumps(event)), stdout=out, run=run or self.no_run, system="darwin",
+               sleep=lambda s: None)
+        return out.getvalue()
+
+    def service(self):
+        svc = K.Launchd(K.Paths(self.home), None, 501)
+        os.makedirs(os.path.dirname(svc.file))
+        open(svc.file, "w").close()
+
+    def claims(self, http):
+        return [h for m, u, h in http.seen if m == "POST" and u.endswith("/antechamber/rooms/claim")]
+
+    def recall_badge(self):
+        get = [s for s in self.engine.seen if s["path"].startswith("/antechamber/recall")][-1]
+        return get["headers"].get("X-Antechamber-Badge")
+
+    def test_cold_start_claim_starts_the_service_and_claims(self):
+        self.service()
+        http = DownThenUp()
+        self.hook("claim", {"session_id": "s-cold"}, http=http, run=lambda cmd: setattr(http, "up", True) or 0)
+        got = self.claims(http)
+        self.assertEqual(len(got), 2)
+        self.assertEqual(got[-1]["X-Antechamber-Badge"], "badge_a")
+
+    def test_badge_follows_the_setup_rules_with_no_local_state(self):
+        keys = self.keys_for(**self.TWO)
+        self.hook("claim", {"session_id": "s-ada"}, {"ANTECHAMBER_AGENT": "Ada"}, keys)
+        self.hook("recall", {"session_id": "s-ada", "prompt": "zebra"}, {"ANTECHAMBER_AGENT": "Bo"}, keys)
+        self.assertEqual(self.recall_badge(), "b2")         # the setup rules decide, not a stored binding
+        self.hook("recall", {"session_id": "s-ada", "prompt": "zebra"}, {}, keys)
+        self.assertIsNone(self.recall_badge())
+        self.hook("recall", {"session_id": "s-one", "prompt": "zebra"})
+        self.assertEqual(self.recall_badge(), "badge_a")
+        cfg = K.Paths(self.home).config_dir
+        self.assertFalse(os.path.exists(os.path.join(cfg, "sessions.json")))
+        self.assertFalse(os.path.exists(os.path.join(cfg, "sessions.d")))
+
+    def test_a_refused_claim_does_not_change_what_is_sent(self):
+        self.engine.status["/antechamber/rooms/claim"] = 409       # another agent owns the session
+        self.hook("claim", {"session_id": "s-theirs"})
+        self.assertIn("s-theirs", self.log_text())
+        self.hook("recall", {"session_id": "s-theirs", "prompt": "zebra"})
+        self.assertEqual(self.recall_badge(), "badge_a")           # the engine's read rule decides what it reads
+        claims = [s for s in self.engine.seen if s["path"] == "/antechamber/rooms/claim"]
+        self.assertEqual(len(claims), 1)                           # recall never claims
+
+    def test_claim_with_several_agents_and_no_choice_sends_nothing(self):
+        self.hook("claim", {"session_id": "s-none"}, keys=self.keys_for(**self.TWO))
+        self.assertEqual([s for s in self.engine.seen if s["path"] == "/antechamber/rooms/claim"], [])
+        self.assertIn("claim skipped for session s-none", self.log_text())
+
+    def log_text(self):
+        try:
+            with open(os.path.join(K.Paths(self.home).logs, "hooks.log")) as f:
+                return f.read()
+        except FileNotFoundError:
+            return ""
+
+    def test_hook_reads_the_key_of_its_own_app(self):
+        codex = K.resolve_setup("codex", {}, self.home)
+        keys = Keys({K.key_name("codex", codex.id): record(engine=self.engine.url, key="ak_codex"),
+                     K.key_name("claude-code", self.default.id): record(engine=self.engine.url, key="ak_claude")})
+        X.hook(["claim", "--app", "codex"], environ={"CLAUDECODE": "1", "CODEX_THREAD_ID": "t"}, home=self.home,
+               keys=keys, stdin=io.StringIO(json.dumps({"session_id": "s-x"})), stdout=io.StringIO())
+        claim = [s for s in self.engine.seen if s["path"] == "/antechamber/rooms/claim"][0]
+        self.assertEqual(claim["headers"]["Authorization"], "Bearer ak_codex")
+
+    def test_the_whole_recall_hook_is_bounded_keychain_included(self):
+        class SlowKeys(Keys):
+            def get(self, name):
+                time.sleep(1.0)
+                return super().get(name)
+        old = X.HOOK_SECONDS
+        X.HOOK_SECONDS = 0.2
+        try:
+            began = time.monotonic()
+            said = self.hook("recall", {"prompt": "zebra"}, keys=SlowKeys())
+            took = time.monotonic() - began
+        finally:
+            X.HOOK_SECONDS = old
+        self.assertEqual(said, "")
+        self.assertLess(took, 0.8)
+
+
+class PluginFiles(unittest.TestCase):
+    def read(self, *parts):
+        with open(os.path.join(ROOT, "plugin", *parts)) as f:
+            return json.load(f)
+
+    def test_claude_code_hooks_keep_update_check_and_add_claim_and_recall(self):
+        hooks = self.read("hooks", "hooks.json")["hooks"]
+        start = json.dumps(hooks["SessionStart"])
+        self.assertIn("update_check.py", start)
+        self.assertIn("antechamber-hook claim --app claude-code", start)
+        self.assertIn("antechamber-hook recall --app claude-code", json.dumps(hooks["UserPromptSubmit"]))
+        self.assertLessEqual(hooks["UserPromptSubmit"][0]["hooks"][0]["timeout"], 3)
+
+    def test_codex_plugin_carries_its_hooks_and_server_variables(self):
+        plugin = self.read(".codex-plugin", "plugin.json")
+        self.assertIn("antechamber-hook claim --app codex", json.dumps(plugin["hooks"]["hooks"]["SessionStart"]))
+        self.assertIn("antechamber-hook recall --app codex", json.dumps(plugin["hooks"]["hooks"]["UserPromptSubmit"]))
+        self.assertLessEqual(plugin["hooks"]["hooks"]["UserPromptSubmit"][0]["hooks"][0]["timeout"], 3)
+        server = self.read(".mcp.json")["mcpServers"]["antechamber"]
+        self.assertEqual(server["env"]["ANTECHAMBER_APP"], "codex")
+        self.assertIn("CODEX_HOME", server["env_vars"])
+        claude = self.read(".claude-plugin", "plugin.json")["mcpServers"]["antechamber"]
+        self.assertEqual(claude["env"]["ANTECHAMBER_APP"], "claude-code")
+
+
+if __name__ == "__main__":
+    unittest.main()

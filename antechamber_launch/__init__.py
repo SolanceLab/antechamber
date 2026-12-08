@@ -1,5 +1,5 @@
 # Antechamber — Copyright (c) 2026 House of Solance. PolyForm Noncommercial 1.0.0. Required Notice: Copyright (c) 2026 House of Solance (https://github.com/SolanceLab)
-"""Launcher for `antechamber-mcp`: puts the bundled engine on the path and runs the stdio MCP server."""
+"""Launcher for `antechamber-mcp` (the connector into the one engine), `antechamber-hook` and `antechamber`."""
 import os
 import sys
 
@@ -9,16 +9,16 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 def engine_dir():
     """The bundled engine (installed: _engine next to this file; from a checkout: the repo's engine folder)."""
     for d in (os.path.join(HERE, "_engine"), os.path.join(os.path.dirname(HERE), "engine")):
-        if os.path.isfile(os.path.join(d, "mcp_stdio.py")):
+        if os.path.isfile(os.path.join(d, "connector.py")):
             return d
     raise SystemExit("antechamber: the bundled engine is missing")
 
 
 USAGE = """usage: antechamber-mcp [--help] [--where]
 
-Antechamber's stdio MCP server: the app starts it, it speaks MCP on stdin and stdout.
-Settings file: ~/.config/antechamber/plugin.toml (or $ANTECHAMBER_CONFIG).
-The plugin never picks up a service settings file (config.toml) on its own; only an $ANTECHAMBER_CONFIG you set points it elsewhere.
+Antechamber's connector: the app starts it, it speaks MCP on stdin and stdout and forwards every message to your one
+Antechamber engine, with this app's room key from the keychain. It never runs an engine of its own.
+Connect this app once first, in a terminal: uvx antechamber connect claude-code (or codex).
   --where   print the bundled engine folder
   -h, --help  show this text"""
 
@@ -40,10 +40,15 @@ def main():
         print(d)
         return
     sys.path.insert(0, d)
-    import stdio_env
-    stdio_env.apply()
-    import mcp_stdio
-    mcp_stdio.main()
+    import connector
+    connector.main()
+
+
+def hook():
+    """`antechamber-hook claim|recall`: the plugin's SessionStart and UserPromptSubmit hooks (engine/connector.py)."""
+    sys.path.insert(0, engine_dir())
+    import connector
+    sys.exit(connector.hook())
 
 
 def cli():

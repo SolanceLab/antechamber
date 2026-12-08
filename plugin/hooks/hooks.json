@@ -1,5 +1,5 @@
 {
-  "description": "Says in one line, at most once a day, when a newer version of this plugin is out. Off with PLUGIN_UPDATE_CHECK=0.",
+  "description": "Claims each session for this app's agent, adds what Antechamber recalls to each prompt (3 seconds at most; off with ANTECHAMBER_AUTO_RECALL=0), and says in one line, at most once a day, when a newer version of this plugin is out (off with PLUGIN_UPDATE_CHECK=0).",
   "hooks": {
     "SessionStart": [
       {
@@ -9,6 +9,26 @@
             "type": "command",
             "command": "command -v python3 >/dev/null 2>&1 && python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/update_check.py\" https://raw.githubusercontent.com/SolanceLab/antechamber/main/plugin/.claude-plugin/plugin.json antechamber || true",
             "timeout": 10
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "command -v uvx >/dev/null 2>&1 && uvx --from git+https://github.com/SolanceLab/antechamber@v1.5.0 antechamber-hook claim --app claude-code || true",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "command -v uvx >/dev/null 2>&1 && uvx --from git+https://github.com/SolanceLab/antechamber@v1.5.0 antechamber-hook recall --app claude-code || true",
+            "timeout": 3
           }
         ]
       }

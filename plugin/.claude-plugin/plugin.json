@@ -1,6 +1,6 @@
 {
   "name": "antechamber",
-  "description": "Antechamber on your own computer: one question searches the folders you choose (notes, chats, memories) and returns only the best matches. Nothing to start or configure: ask, and it sets itself up.",
+  "description": "Antechamber in Claude Code: connects this app to your one Antechamber engine, which searches the folders you choose (notes, chats, memories) and returns only the best matches. Connect once with: uvx antechamber connect claude-code",
   "version": "1.5.0",
   "author": {
     "name": "House of Solance"
@@ -13,7 +13,10 @@
         "--from",
         "git+https://github.com/SolanceLab/antechamber@v1.5.0",
         "antechamber-mcp"
-      ]
+      ],
+      "env": {
+        "ANTECHAMBER_APP": "claude-code"
+      }
     }
   }
 }

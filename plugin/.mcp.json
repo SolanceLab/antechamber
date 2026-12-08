@@ -6,6 +6,13 @@
         "--from",
         "git+https://github.com/SolanceLab/antechamber@v1.5.0",
         "antechamber-mcp"
+      ],
+      "env": {
+        "ANTECHAMBER_APP": "codex"
+      },
+      "env_vars": [
+        "CODEX_HOME",
+        "ANTECHAMBER_AGENT"
       ]
     }
   }

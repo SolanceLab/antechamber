@@ -87,7 +87,7 @@ claude plugin marketplace add SolanceLab/plugins
 claude plugin install antechamber@solancelab
 ```
 
-In Codex: `codex plugin marketplace add SolanceLab/plugins`, then `codex plugin add antechamber@solancelab`.
+In Codex: `codex plugin marketplace add SolanceLab/plugins`, then `codex plugin add antechamber@solancelab`. Codex runs plugin hooks only after you trust them: after `uvx antechamber connect codex`, trust the Antechamber hooks when Codex asks, or the session claim and auto-recall stay off (the tools still work).
 
 Then ask anything. The first time, your assistant asks where you keep notes and chat exports and sets Antechamber up for you: no service, no key, no settings file to write. Your folders stay on your computer. Details: [Setting up the plugin](docs/plugin-setup.md).
 

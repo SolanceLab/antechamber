@@ -61,6 +61,8 @@ SUGGESTED_MODEL = "qwen3-embedding:4b"
 SHARED_KEY = rooms.SHARED_KEY
 SETUP_FOLDERS = {"claude-code": ("CLAUDE_CONFIG_DIR", ".claude"), "codex": ("CODEX_HOME", ".codex"),
                  "antigravity": (None, os.path.join(".gemini", "antigravity"))}
+CODEX_HOOKS = ("Codex runs the plugin's hooks (session claim and auto-recall) only after you trust them: "
+               "when Codex asks, trust the Antechamber hooks. Until then, the Antechamber tools still work.")
 
 
 class AppSetup:
@@ -699,6 +701,12 @@ class Setup:
     def connect(self, app, join=None, engine=None, agents=(), plugin=None, where=None, new_agents=()):
         """`agents`: existing agents to reuse, by id or name (a name no agent has makes a new one); `new_agents`:
         names for new agents. Neither given: the owner picks when asked, else one agent named after the app."""
+        done = self._connect(app, join, engine, agents, plugin, where, new_agents)
+        if done == 0 and parse_app(app)[0] == "codex":
+            self.say(CODEX_HOOKS)
+        return done
+
+    def _connect(self, app, join, engine, agents, plugin, where, new_agents):
         original = app
         app, kind, room_name = parse_app(app)
         setup = self.setup_of(app)

@@ -13,6 +13,7 @@ license = { file = "LICENSE.md" }   # PolyForm Noncommercial 1.0.0
 
 [project.scripts]
 antechamber-mcp = "antechamber_launch:main"
+antechamber-hook = "antechamber_launch:hook"
 antechamber = "antechamber_launch:cli"
 
 [tool.setuptools]
@@ -20,3 +21,8 @@ packages = ["antechamber_launch", "antechamber_launch._engine", "antechamber_lau
 
 [tool.setuptools.package-dir]
 "antechamber_launch._engine" = "engine"
+
+[tool.uv]
+# uv rebuilds a local checkout when one of these changes (https://docs.astral.sh/uv/concepts/cache/#dynamic-metadata).
+# A deleted file may not count as a change, so the pre-release plugin runs uvx with --no-cache instead.
+cache-keys = [{ file = "pyproject.toml" }, { file = "setup.py" }, { file = "**/*.py" }]
