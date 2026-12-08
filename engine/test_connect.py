@@ -196,6 +196,8 @@ class FakeKeychain:
 
 class Case(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.dict(os.environ))
+        os.environ.pop("ANTECHAMBER_CONFIG", None)
         self.tmp = self.enterContext(tempfile.TemporaryDirectory())
         self.home = os.path.join(self.tmp, "desk")
         self.world = World()
@@ -2130,6 +2132,311 @@ class JournalBind(Case):
         self.assertEqual(result, [0])
         saved = json.loads(_read(os.path.join(pen_dir, ".agents.json")))
         self.assertEqual(saved["agents"], {tamsin_id: "tamsin"})
+
+
+class ConfigEnvAndPort(Case):
+    """ANTECHAMBER_CONFIG chooses the engine's config folder; --port chooses a new engine's port and refuses busy ports."""
+
+    def test_paths_uses_antechamber_config_folder_and_unset_is_unchanged(self):
+        default_dir = os.path.join(self.home, ".config", "antechamber")
+        for env in ({}, {"ANTECHAMBER_CONFIG": ""}, {"ANTECHAMBER_CONFIG": "   "}):
+            p = connect.Paths(self.home, environ=env)
+            self.assertEqual(p.config_dir, default_dir)
+            self.assertEqual(p.settings, os.path.join(default_dir, "engine.toml"))
+            self.assertEqual(p.rooms, os.path.join(default_dir, "rooms.json"))
+            self.assertEqual(p.state, os.path.join(default_dir, "engine.json"))
+            self.assertEqual(p.lock, os.path.join(default_dir, "connect.lock"))
+            self.assertEqual(p.index, os.path.join(default_dir, "engine-index"))
+            self.assertEqual(p.logs, os.path.join(default_dir, "logs"))
+            self.assertEqual(p.extensions, os.path.join(default_dir, "extensions"))
+            self.assertEqual(p.scriptorium_ext, os.path.join(default_dir, "extensions", "scriptorium"))
+
+        alt_dir = os.path.join(self.tmp, "second-engine")
+        alt_cfg = os.path.join(alt_dir, "custom.toml")
+        p = connect.Paths(self.home, environ={"ANTECHAMBER_CONFIG": alt_cfg})
+        self.assertEqual(p.config_dir, alt_dir)
+        self.assertEqual(p.settings, alt_cfg)
+        self.assertEqual(p.rooms, os.path.join(alt_dir, "rooms.json"))
+        self.assertEqual(p.state, os.path.join(alt_dir, "engine.json"))
+        self.assertEqual(p.lock, os.path.join(alt_dir, "connect.lock"))
+        self.assertEqual(p.index, os.path.join(alt_dir, "engine-index"))
+        self.assertEqual(p.logs, os.path.join(alt_dir, "logs"))
+        self.assertEqual(p.extensions, os.path.join(alt_dir, "extensions"))
+        self.assertEqual(p.scriptorium_ext, os.path.join(alt_dir, "extensions", "scriptorium"))
+
+        # Also works from os.environ when environ is not explicitly passed
+        with patch.dict(os.environ, {"ANTECHAMBER_CONFIG": alt_cfg}):
+            p_env = connect.Paths(self.home)
+            self.assertEqual(p_env.config_dir, alt_dir)
+            self.assertEqual(p_env.settings, alt_cfg)
+
+    def test_antechamber_config_isolates_legacy_and_leaves_default_folder_untouched(self):
+        # Put a 1.5.0 config.toml in the default ~/.config/antechamber folder
+        os.makedirs(self.paths.config_dir, exist_ok=True)
+        default_legacy = os.path.join(self.paths.config_dir, "config.toml")
+        default_notes = os.path.join(self.tmp, "default-notes")
+        os.makedirs(default_notes, exist_ok=True)
+        default_body = f'[mcp]\nkey = "old"\n\n[[adapters.notes]]\nid = "default-n"\nfolder = {json.dumps(default_notes)}\n'
+        _write(default_legacy, default_body)
+
+        # With ANTECHAMBER_CONFIG pointing at an empty second folder, --dry-run must NOT find default config.toml
+        alt_dir = os.path.join(self.tmp, "second")
+        alt_cfg = os.path.join(alt_dir, "engine.toml")
+        env = {"ANTECHAMBER_CONFIG": alt_cfg}
+        self.assertIsNone(connect.find_legacy(connect.Paths(self.home, environ=env)))
+        self.assertEqual(self.cli(["connect", "claude-code", "--dry-run"], environ=env), 0, self.text())
+        self.assertIn("nothing to move", self.text())
+        self.assertNotIn("default-n", self.text())
+        self.assertFalse(os.path.exists(alt_dir))
+
+        # Put a separate 1.5.0 config.toml in the second folder: find_legacy & dry-run see ONLY that one
+        os.makedirs(alt_dir, exist_ok=True)
+        alt_notes = os.path.join(self.tmp, "alt-notes")
+        os.makedirs(alt_notes, exist_ok=True)
+        alt_legacy = os.path.join(alt_dir, "config.toml")
+        _write(alt_legacy, f'[mcp]\nkey = "old2"\n\n[[adapters.notes]]\nid = "alt-n"\nfolder = {json.dumps(alt_notes)}\n')
+        self.out.clear()
+        self.assertEqual(self.cli(["connect", "claude-code", "--dry-run"], environ=env), 0, self.text())
+        self.assertIn("notes:alt-n", self.text())
+        self.assertNotIn("default-n", self.text())
+        self.assertEqual(os.listdir(self.paths.config_dir), ["config.toml"])
+        self.assertEqual(_read(default_legacy), default_body)
+
+        # With ANTECHAMBER_CONFIG unset, default folder's legacy IS still found as before
+        self.out.clear()
+        self.assertEqual(self.cli(["connect", "claude-code", "--dry-run"], environ={}), 0, self.text())
+        self.assertIn("notes:default-n", self.text())
+        self.assertNotIn("alt-n", self.text())
+
+    def test_port_flag_used_for_fresh_engine_beside_existing_one(self):
+        # Start engine 1 in the default folder on port 8790
+        self.assertEqual(self.cli(["connect", "claude-code"]), 0, self.text())
+        default_before = {n: _read(os.path.join(self.paths.config_dir, n))
+                          for n in ("engine.toml", "engine.json", "rooms.json")}
+        plist1_path = connect.Launchd(self.paths, self.world.run, 501).file
+        with open(plist1_path, "rb") as f:
+            plist1_before = f.read()
+
+        # Start engine 2 under a separate user home/keychain on port 8791 beside running engine 1
+        alt_home = os.path.join(self.tmp, "second-user")
+        alt_dir = os.path.join(self.tmp, "second")
+        alt_cfg = os.path.join(alt_dir, "engine.toml")
+        env = {"ANTECHAMBER_CONFIG": alt_cfg}
+        alt_paths = connect.Paths(alt_home, environ=env)
+        alt_world = World()
+        alt_kc = FakeKeychain()
+        alt_url = "http://127.0.0.1:8791"
+        http = FakeHttp({LOCAL: (self.world, self.paths), alt_url: (alt_world, alt_paths)}, ollama=None)
+
+        self.out.clear()
+        rc = self.cli(["connect", "claude-code", "--port", "8791"], home=alt_home, world=alt_world,
+                      http=http, kc=alt_kc, environ=env)
+        self.assertEqual(rc, 0, self.text())
+        self.assertEqual(alt_world.installs, 1)
+        with open(alt_paths.settings, "rb") as f:
+            cfg = tomllib.load(f)
+        self.assertEqual(cfg["service"]["port"], 8791)
+        self.assertEqual(cfg["rooms"]["path"], alt_paths.rooms)
+        self.assertEqual(cfg["index"]["dir"], alt_paths.index)
+        alt_state = json.loads(_read(alt_paths.state))
+        self.assertEqual(alt_state["port"], 8791)
+        self.assertEqual(alt_state["engine"], alt_url)
+        self.assertEqual(self.stored("claude-code", kc=alt_kc, home=alt_home)["engine"], alt_url)
+        # Service file in alt_home passes ANTECHAMBER_CONFIG=alt_paths.settings
+        svc = connect.Launchd(alt_paths, alt_world.run, 501)
+        self.assertEqual(svc.read()["env"]["ANTECHAMBER_CONFIG"], alt_paths.settings)
+        # Engine 1's plist and default folder files were not modified
+        with open(plist1_path, "rb") as f:
+            self.assertEqual(f.read(), plist1_before)
+        for n, body in default_before.items():
+            self.assertEqual(_read(os.path.join(self.paths.config_dir, n)), body)
+
+    def test_second_engine_under_same_account_refused_and_preserves_first_engine(self):
+        # Start engine 1 in the default folder on port 8790
+        self.assertEqual(self.cli(["connect", "claude-code"]), 0, self.text())
+        owner1 = self.kc.get("owner")
+        app1 = self.stored("claude-code")
+        default_before = {n: _read(os.path.join(self.paths.config_dir, n))
+                          for n in ("engine.toml", "engine.json", "rooms.json")}
+        plist1_path = connect.Launchd(self.paths, self.world.run, 501).file
+        with open(plist1_path, "rb") as f:
+            plist1_before = f.read()
+        cmds_before = list(self.world.cmds)
+
+        # 1. Shared home, keychain, and World with a free port (8791): refused before anything is written
+        alt_dir = os.path.join(self.tmp, "second-same-account")
+        alt_cfg = os.path.join(alt_dir, "engine.toml")
+        env = {"ANTECHAMBER_CONFIG": alt_cfg}
+        alt_paths = connect.Paths(self.home, environ=env)
+        alt_url = "http://127.0.0.1:8791"
+        http = FakeHttp({LOCAL: (self.world, self.paths), alt_url: (self.world, alt_paths)}, ollama=None)
+        self.out.clear()
+        rc = self.cli(["connect", "claude-code", "--port", "8791"], world=self.world, http=http, kc=self.kc, environ=env)
+        self.assertEqual(rc, 4, self.text())
+        self.assertIn("Nothing was changed.", self.text())
+        self.assertFalse(os.path.exists(alt_dir))
+        self.assertEqual(self.kc.get("owner"), owner1)
+        self.assertTrue(self.reg().is_owner(owner1))
+        self.assertEqual(self.stored("claude-code"), app1)
+        self.assertEqual(self.world.installs, 1)
+        self.assertTrue(self.world.running)
+        self.assertEqual(self.world.cmds, cmds_before)
+        with open(plist1_path, "rb") as f:
+            self.assertEqual(f.read(), plist1_before)
+        for n, body in default_before.items():
+            self.assertEqual(_read(os.path.join(self.paths.config_dir, n)), body)
+
+        # 2. Installed service pointing to another config refuses even with an empty keychain
+        alt_dir2 = os.path.join(self.tmp, "second-service-only")
+        env2 = {"ANTECHAMBER_CONFIG": os.path.join(alt_dir2, "engine.toml")}
+        fresh_kc = FakeKeychain()
+        self.out.clear()
+        rc = self.cli(["connect", "claude-code", "--port", "8791"], world=self.world, http=http,
+                      kc=fresh_kc, environ=env2)
+        self.assertEqual(rc, 4, self.text())
+        self.assertIn("Nothing was changed.", self.text())
+        self.assertFalse(os.path.exists(alt_dir2))
+        self.assertEqual(fresh_kc.data, {})
+        self.assertEqual(self.world.installs, 1)
+        with open(plist1_path, "rb") as f:
+            self.assertEqual(f.read(), plist1_before)
+
+        # 3. Existing owner credential refuses even when no service file is installed under that home
+        other_home = os.path.join(self.tmp, "other-home-shared-kc")
+        alt_dir3 = os.path.join(self.tmp, "second-owner-only")
+        env3 = {"ANTECHAMBER_CONFIG": os.path.join(alt_dir3, "engine.toml")}
+        self.out.clear()
+        rc = self.cli(["connect", "claude-code", "--port", "8791"], home=other_home, world=self.world,
+                      http=http, kc=self.kc, environ=env3)
+        self.assertEqual(rc, 4, self.text())
+        self.assertIn("Nothing was changed.", self.text())
+        self.assertFalse(os.path.exists(alt_dir3))
+        self.assertEqual(self.kc.get("owner"), owner1)
+        self.assertEqual(self.world.installs, 1)
+
+        # 4. Linux systemd: installed service for another config also refuses and preserves engine 1
+        lin_home = os.path.join(self.tmp, "lin-same")
+        lin_paths = connect.Paths(lin_home)
+        lin_world = World()
+        lin_kc = FakeKeychain()
+        lin_alt_dir = os.path.join(self.tmp, "lin-second")
+        lin_env = {"ANTECHAMBER_CONFIG": os.path.join(lin_alt_dir, "engine.toml")}
+        lin_alt_paths = connect.Paths(lin_home, environ=lin_env)
+        lin_http = FakeHttp({LOCAL: (lin_world, lin_paths), alt_url: (lin_world, lin_alt_paths)}, ollama=None)
+        self.assertEqual(self.cli(["connect", "claude-code"], home=lin_home, world=lin_world,
+                                  http=lin_http, kc=lin_kc, system="linux"), 0, self.text())
+        lin_owner = lin_kc.get("owner")
+        lin_unit_path = connect.Systemd(lin_paths, lin_world.run).file
+        lin_unit_before = _read(lin_unit_path)
+        self.out.clear()
+        rc = self.cli(["connect", "claude-code", "--port", "8791"], home=lin_home, world=lin_world,
+                      http=lin_http, kc=lin_kc, system="linux", environ=lin_env)
+        self.assertEqual(rc, 4, self.text())
+        self.assertIn("Nothing was changed.", self.text())
+        self.assertFalse(os.path.exists(lin_alt_dir))
+        self.assertEqual(lin_kc.get("owner"), lin_owner)
+        self.assertEqual(_read(lin_unit_path), lin_unit_before)
+        self.assertEqual(lin_world.installs, 1)
+
+    def test_busy_foreign_port_stops_with_exit_4_and_writes_nothing(self):
+        class ForeignHttp:
+            def __init__(self, responses):
+                self.responses = responses
+
+            def get(self, url, timeout=2, headers=None):
+                return self.responses.get(url, (None, None))
+
+            def post(self, url, body, timeout=10, headers=None):
+                return None, None
+
+        # 1. Non-Antechamber service answering on default port 8790 (404, non-Antechamber 200 JSON, non-JSON 200)
+        for label, resp in (("404", (404, None)), ("other-json", (200, {"status": "up"})), ("html", (200, None))):
+            with self.subTest(foreign=label):
+                alt_dir = os.path.join(self.tmp, f"foreign-{label}")
+                env = {"ANTECHAMBER_CONFIG": os.path.join(alt_dir, "engine.toml")}
+                world = World()
+                kc = FakeKeychain()
+                self.out.clear()
+                rc = self.cli(["connect", "claude-code"], world=world,
+                              http=ForeignHttp({LOCAL + "/health": resp}), kc=kc, environ=env)
+                self.assertEqual(rc, 4, self.text())
+                self.assertIn("8790", self.text())
+                self.assertIn("Nothing was changed.", self.text())
+                self.assertEqual(world.installs, 0)
+                self.assertFalse(os.path.exists(alt_dir))
+                self.assertEqual(kc.data, {})
+
+        # 2. Non-Antechamber service answering on an explicit --port 8795
+        alt_dir = os.path.join(self.tmp, "foreign-explicit")
+        env = {"ANTECHAMBER_CONFIG": os.path.join(alt_dir, "engine.toml")}
+        world = World()
+        kc = FakeKeychain()
+        self.out.clear()
+        rc = self.cli(["connect", "claude-code", "--port", "8795"], world=world,
+                      http=ForeignHttp({"http://127.0.0.1:8795/health": (200, {"hello": "world"})}),
+                      kc=kc, environ=env)
+        self.assertEqual(rc, 4, self.text())
+        self.assertIn("8795", self.text())
+        self.assertIn("Nothing was changed.", self.text())
+        self.assertEqual(world.installs, 0)
+        self.assertFalse(os.path.exists(alt_dir))
+        self.assertEqual(kc.data, {})
+
+        # 3. Another Antechamber engine (engine 1) answering on 8790 stops a fresh second engine even with shared keychain
+        self.assertEqual(self.cli(["connect", "claude-code"]), 0, self.text())
+        alt_dir2 = os.path.join(self.tmp, "second-blocked")
+        env2 = {"ANTECHAMBER_CONFIG": os.path.join(alt_dir2, "engine.toml")}
+        alt_world = World()
+        self.out.clear()
+        rc = self.cli(["connect", "claude-code"], world=alt_world, http=self.http, kc=self.kc, environ=env2)
+        self.assertEqual(rc, 4, self.text())
+        self.assertIn("8790", self.text())
+        self.assertIn("Nothing was changed.", self.text())
+        self.assertEqual(alt_world.installs, 0)
+        self.assertFalse(os.path.exists(alt_dir2))
+
+    def test_existing_engine_keeps_port_and_refuses_differing_port_flag(self):
+        url = "http://127.0.0.1:8791"
+        http = FakeHttp({url: (self.world, self.paths)}, ollama=None)
+        self.assertEqual(self.cli(["connect", "claude-code", "--port", "8791"], http=http), 0, self.text())
+        before_settings = _read(self.paths.settings)
+        before_state = _read(self.paths.state)
+
+        # Different --port stops with a plain message and changes nothing
+        self.out.clear()
+        rc = self.cli(["connect", "codex", "--port", "8792"], http=http)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("8791", self.text())
+        self.assertIn("8792", self.text())
+        self.assertIn("Nothing was changed.", self.text())
+        self.assertEqual(_read(self.paths.settings), before_settings)
+        self.assertEqual(_read(self.paths.state), before_state)
+        self.assertIsNone(self.stored("codex"))
+
+        # Matching --port (or omitting --port) succeeds and keeps port 8791
+        self.out.clear()
+        self.assertEqual(self.cli(["connect", "codex", "--port", "8791"], http=http), 0, self.text())
+        self.assertEqual(self.stored("codex")["engine"], url)
+        self.assertEqual(self.cli(["connect", "antigravity"], http=http), 0, self.text())
+        self.assertEqual(self.stored("antigravity")["engine"], url)
+
+    def test_invalid_port_and_port_with_join_refused_without_writing(self):
+        for bad in ("0", "65536", "-5"):
+            alt_dir = os.path.join(self.tmp, f"bad-port-{bad}")
+            env = {"ANTECHAMBER_CONFIG": os.path.join(alt_dir, "engine.toml")}
+            self.out.clear()
+            rc = self.cli(["connect", "claude-code", "--port", bad], environ=env)
+            self.assertEqual(rc, 2, self.text())
+            self.assertIn("Nothing was changed.", self.text())
+            self.assertFalse(os.path.exists(alt_dir))
+
+        alt_dir = os.path.join(self.tmp, "join-port")
+        env = {"ANTECHAMBER_CONFIG": os.path.join(alt_dir, "engine.toml")}
+        self.out.clear()
+        rc = self.cli(["connect", "claude-code", "--join", "CODE@https://desk.example", "--port", "8791"], environ=env)
+        self.assertEqual(rc, 2, self.text())
+        self.assertIn("Nothing was changed.", self.text())
+        self.assertFalse(os.path.exists(alt_dir))
 
 
 if __name__ == "__main__":

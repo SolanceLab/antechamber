@@ -19,6 +19,16 @@ uvx --from git+https://github.com/SolanceLab/antechamber@v2.0.0 antechamber engi
 
 `store add` accepts `notes`, `chats` (`--format claude` or `chatgpt`), `chatnotes` (alias `memories`), and `vault` (Obsidian vault containing `.obsidian`). Only folders inside your home folder are accepted — never the home folder itself or private folders such as `.ssh`, `.config`, or `Library/Keychains`. Hand edits to `engine.toml` are kept until you run `uvx --from git+https://github.com/SolanceLab/antechamber@v2.0.0 antechamber uninstall`.
 
+## Running a second engine beside another
+
+The background service label and keychain service name are currently shared per OS user account, so running a second engine beside an existing one requires a separate OS user account (with its own keychain and service manager). On that account, point `ANTECHAMBER_CONFIG` at a settings file in its own folder and pass `--port` with a free port (1–65535):
+
+```
+ANTECHAMBER_CONFIG=~/second-engine/engine.toml uvx --from git+https://github.com/SolanceLab/antechamber@v2.0.0 antechamber connect claude-code --port 8791
+```
+
+`connect` keeps `rooms.json`, `engine.json`, `connect.lock`, `engine-index`, `logs`, and `extensions` beside that settings file and leaves `~/.config/antechamber` untouched. If something else already answers on the chosen port (or on 8790 when `--port` is omitted), or if the same account already has an installed Antechamber service or owner credential, `connect` stops without changing anything. An existing engine keeps its port; pass the same `ANTECHAMBER_CONFIG` for later commands (`store`, `engine status`, `rooms`).
+
 ## Sections in `engine.toml`
 
 | Section | What it sets |

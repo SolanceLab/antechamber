@@ -109,6 +109,8 @@ class FakeEngine:
 
 class Base(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.dict(os.environ))
+        os.environ.pop("ANTECHAMBER_CONFIG", None)
         self.home = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.home, True)
         self.engine = FakeEngine()

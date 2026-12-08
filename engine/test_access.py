@@ -802,7 +802,7 @@ class ReadRule(unittest.TestCase):
         said = []
         home = self.enterContext(tempfile.TemporaryDirectory())
         self.assertEqual(connect.main(["read", "lighthouse keeper", "--store", "notes"], home=home, http=Http(),
-                                      keychain=Keys(), say=said.append, run=lambda *a, **k: None), 0)
+                                      keychain=Keys(), say=said.append, run=lambda *a, **k: None, environ={}), 0)
         self.assertIn("lighthouse keeper", "".join(said))
 
     def test_a_private_markdown_or_journal_match_feeds_the_sealed_marker(self):

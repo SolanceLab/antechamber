@@ -385,6 +385,8 @@ class LiveHttpLoopbackFlow(RoomsPageCase):
 
 class CliOpenRooms(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.dict(os.environ))
+        os.environ.pop("ANTECHAMBER_CONFIG", None)
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.key_file = str(self.home / "keys.json")
         self.paths = connect.Paths(str(self.home))

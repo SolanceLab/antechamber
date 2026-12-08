@@ -1,8 +1,8 @@
 # Antechamber — Copyright (c) 2026 House of Solance. PolyForm Noncommercial 1.0.0. Required Notice: Copyright (c) 2026 House of Solance (https://github.com/SolanceLab)
 """`antechamber connect`: one engine per person, one key per app setup.
 
-    antechamber connect <app> [--join CODE] [--engine URL] [--agent NAME]... [--plugin NAME] [--local|--cloud]
-                              [--dry-run]
+    antechamber connect <app> [--join CODE] [--engine URL] [--port PORT] [--agent NAME]... [--plugin NAME]
+                              [--local|--cloud] [--dry-run]
     antechamber disconnect <app> [--plugin NAME]
     antechamber uninstall [--delete-notes [--yes]]
     antechamber engine code [app]
@@ -139,10 +139,16 @@ class KeychainUnavailable(Stop):
 
 # ---------------------------------------------------------------- where things live
 class Paths:
-    def __init__(self, home):
+    def __init__(self, home, environ=None):
         self.home = home
-        self.config_dir = os.path.join(home, ".config", "antechamber")
-        self.settings = os.path.join(self.config_dir, "engine.toml")
+        env = os.environ if environ is None else environ
+        cfg = str(env.get("ANTECHAMBER_CONFIG") or "").strip()
+        if cfg:
+            self.settings = os.path.abspath(os.path.expanduser(cfg))
+            self.config_dir = os.path.dirname(self.settings)
+        else:
+            self.config_dir = os.path.join(home, ".config", "antechamber")
+            self.settings = os.path.join(self.config_dir, "engine.toml")
         self.rooms = os.path.join(self.config_dir, "rooms.json")
         self.state = os.path.join(self.config_dir, "engine.json")
         self.lock = os.path.join(self.config_dir, "connect.lock")
@@ -334,7 +340,11 @@ class Http:
         opener = self._direct if _loopback(req.full_url) else self._open
         try:
             with opener(req, timeout=timeout) as r:
-                return r.status, json.loads(r.read() or b"null")
+                raw = r.read()
+                try:
+                    return r.status, json.loads(raw or b"null")
+                except ValueError:
+                    return r.status, None
         except urllib.error.HTTPError as e:
             try:
                 return e.code, json.loads(e.read() or b"null")
@@ -345,6 +355,22 @@ class Http:
 
     def get(self, url, timeout=2, headers=None):
         return self._call(urllib.request.Request(url, headers=headers or {}), timeout)
+
+    def probe(self, url, timeout=2):
+        """(status, body, answered) for GET url: answered is True when anything accepted a connection on that port."""
+        status, body = self.get(url, timeout=timeout)
+        if status is not None:
+            return status, body, True
+        import socket
+        import urllib.parse
+        u = urllib.parse.urlsplit(url)
+        host = u.hostname or "127.0.0.1"
+        port = u.port or (443 if u.scheme == "https" else 80)
+        try:
+            with socket.create_connection((host, port), timeout=min(timeout, 1)):
+                return None, None, True
+        except OSError:
+            return None, None, False
 
     def post(self, url, body, timeout=10, headers=None):
         return self._call(urllib.request.Request(url, data=json.dumps(body).encode(), method="POST",
@@ -590,10 +616,11 @@ class Systemd:
         self.run(["systemctl", "--user", "daemon-reload"])
 
 
-def remove_own_service(home=None, run=None, system=None):
+def remove_own_service(home=None, run=None, system=None, environ=None):
     """Called inside the engine when its last room key was cancelled from another computer: remove the service files
     first, then stop it (stopping ends this very process, so nothing may come after)."""
-    paths, run, system = Paths(home or os.path.expanduser("~")), run or _real_run, system or sys.platform
+    paths = Paths(home or os.path.expanduser("~"), environ=environ)
+    run, system = run or _real_run, system or sys.platform
     if system == "darwin":
         svc = Launchd(paths, run, os.getuid() if hasattr(os, "getuid") else None)
         with contextlib.suppress(FileNotFoundError):
@@ -635,11 +662,11 @@ def _close_engine(rooms_path, only_if_empty):
     return True
 
 
-def remove_own_service_if_unused(home=None, run=None, system=None, sleep=time.sleep, hold=30.0):
+def remove_own_service_if_unused(home=None, run=None, system=None, sleep=time.sleep, hold=30.0, environ=None):
     """Attempt to remove the service if no rooms remain, returning False if the process survives."""
     # Hold the connect and registry locks until the stop ends this process. If it survives the hold,
     # clear the closing flag before unlocking.
-    paths = Paths(home or os.path.expanduser("~"))
+    paths = Paths(home or os.path.expanduser("~"), environ=environ)
     try:
         os.makedirs(paths.config_dir, mode=0o700, exist_ok=True)
         fd = os.open(paths.lock, os.O_WRONLY | os.O_CREAT, 0o600)
@@ -662,7 +689,7 @@ def remove_own_service_if_unused(home=None, run=None, system=None, sleep=time.sl
                     return _real_run(cmd, timeout=remaining) if remaining > 0 else 127
 
                 try:
-                    remove_own_service(paths.home, run=run or bounded_run, system=system)
+                    remove_own_service(paths.home, run=run or bounded_run, system=system, environ=environ)
                     sleep(max(0, deadline - time.monotonic()))
                 finally:
                     reg = rooms.Registry(paths.rooms)
@@ -766,12 +793,21 @@ def _old_port(v):
     return v if isinstance(v, int) and not isinstance(v, bool) and 1 <= v <= 65535 else None
 
 
+def _validate_port(port):
+    """Validate --port: None or an integer from 1 to 65535."""
+    if port is None:
+        return None
+    if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
+        raise Stop(f"Port must be a number from 1 to 65535 (got {port}). Nothing was changed.", 2)
+    return port
+
+
 def _toml_table(header, table):
     return [header] + [f"{_toml_key(k)} = {_toml_value(v)}" for k, v in table.items()] + [""]
 
 
 def find_legacy(paths):
-    """The earlier install's settings in ~/.config/antechamber, or None. A file that cannot be read is skipped."""
+    """The earlier install's settings in paths.config_dir, or None. A file that cannot be read is skipped."""
     legacy, ids, raw_channels, port_seen = Legacy(), set(), [], False
     for name in LEGACY_FILES:
         path = os.path.join(paths.config_dir, name)
@@ -842,8 +878,8 @@ class Setup:
     def __init__(self, home, run=None, http=None, keychain=None, system=None, ask=None, say=print,
                  sleep=time.sleep, uid=None, interactive=None, health_timeout=60.0, key_file=None, environ=None,
                  open_url=None):
-        self.paths = Paths(home)
         self.environ = os.environ if environ is None else environ
+        self.paths = Paths(home, environ=self.environ)
         self.system = system or sys.platform
         self.http = http or Http()
         self.say = say
@@ -911,6 +947,72 @@ class Setup:
         status, body = self.http.get(url + "/health")
         return body if status == 200 and isinstance(body, dict) and ("ok" in body or "indexing" in body) else None
 
+    def _probe_health(self, url):
+        """(health, answered) for url + '/health': health is the Antechamber /health dict when an Antechamber engine
+        answered, else None; answered is True whenever anything answered on that port (Antechamber or not)."""
+        if hasattr(self.http, "probe"):
+            status, body, answered = self.http.probe(url + "/health")
+        else:
+            status, body = self.http.get(url + "/health")
+            answered = status is not None
+        health = body if status == 200 and isinstance(body, dict) and ("ok" in body or "indexing" in body) else None
+        return health, answered
+
+    def _is_other_engine(self, health):
+        """True when `health` is an Antechamber engine running from a different settings file than ours."""
+        if not isinstance(health, dict):
+            return False
+        cfg = health.get("config")
+        if not isinstance(cfg, str) or not cfg or cfg == "MISSING":
+            return False
+        return os.path.realpath(os.path.expanduser(cfg)) != os.path.realpath(self.paths.settings)
+
+    def _existing_port(self, state):
+        if state.get("port"):
+            return int(state["port"])
+        try:
+            with open(self.paths.settings, "rb") as f:
+                p = (tomllib.load(f).get("service") or {}).get("port")
+            if _old_port(p) is not None:
+                return p
+        except (OSError, tomllib.TOMLDecodeError):
+            pass
+        return DEFAULT_PORT
+
+    def _service_other_config(self):
+        """The settings path of an installed background service belonging to another engine, or None."""
+        if not (self.service and self.service.installed()):
+            return None
+        cur = self.service.read()
+        if cur is None:
+            return None
+        cfg = cur["env"].get("ANTECHAMBER_CONFIG")
+        if not isinstance(cfg, str) or not cfg.strip():
+            return None
+        cfg = cfg.strip()
+        if os.path.realpath(os.path.expanduser(cfg)) != os.path.realpath(self.paths.settings):
+            return cfg
+        return None
+
+    def _service_matches_paths(self):
+        if not (self.service and self.service.installed()):
+            return False
+        return self._service_other_config() is None
+
+    def _check_fresh_engine_conflict(self, owner=None, have_owner=False):
+        """Stop (exit 4) before writing anything if starting a fresh engine would overwrite an existing
+        background service or owner credential under this user account."""
+        other_cfg = self._service_other_config()
+        if other_cfg:
+            raise Stop(f"Another Antechamber engine is already installed as this account's {self.service.name} "
+                       f"({other_cfg}). Starting a second engine under the same user account would overwrite "
+                       "that service. Use a separate OS user account or uninstall the existing engine first. "
+                       "Nothing was changed.", 4)
+        if have_owner and owner:
+            raise Stop(f"An owner credential is already saved in {self.keys.where}. Starting a fresh engine here "
+                       "would overwrite it. Use a separate OS user account or uninstall the existing engine first. "
+                       "Nothing was changed.", 4)
+
     def wait_for_health(self, url):
         """Returns once /health says ok or indexing; anything else after the timeout stops connect (nothing is registered)."""
         tries = max(1, int(self.health_timeout / 0.5))
@@ -939,8 +1041,7 @@ class Setup:
             return self._restart(state, "isn't healthy")
 
     def _engine_here(self, state):
-        return state.get("role") == "host" or os.path.exists(self.paths.rooms) or bool(
-            self.service and self.service.installed())
+        return state.get("role") == "host" or os.path.exists(self.paths.rooms) or self._service_matches_paths()
 
     def _program(self):
         return service_program(self.paths)
@@ -1019,14 +1120,14 @@ class Setup:
             f.write("\n".join(lines))
         os.replace(tmp, self.paths.settings)
 
-    def _start_new_engine(self, state, legacy=None):
+    def _start_new_engine(self, state, legacy=None, port=None, port_given=False):
         service = self._need_service()
         if legacy and "embedder" in legacy.tables:
             embedder = None
             self.say("Kept the embedder from your earlier settings.")
         else:
             embedder = self.find_embedder()
-        port = int(state.get("port") or (legacy.port if legacy else None) or DEFAULT_PORT)
+        port = int(port or state.get("port") or (legacy.port if legacy else None) or DEFAULT_PORT)
         self._write_settings(port, embedder, legacy)
         cid, cname = self._computer(state)
         owner = rooms.Registry(self.paths.rooms).create_owner(computer_id=cid, computer_name=cname)
@@ -1049,7 +1150,7 @@ class Setup:
         if legacy:
             self.say(f"Moved your earlier settings into the engine ({', '.join(legacy.files)}, left as they were): "
                      f"stores {', '.join(legacy.store_ids()) or 'none'}.")
-            if legacy.port:
+            if legacy.port and not port_given:
                 self.say(f"Kept the port from your earlier settings: {legacy.port}.")
             if legacy.skipped:
                 self.say("Not moved (service-only settings; add them to the engine's settings by hand if you need "
@@ -1069,26 +1170,73 @@ class Setup:
         self.wait_for_health(state.get("engine") or self.local_url(state))
         self.say("The engine is running again.")
 
+    def _check_port_conflict(self, state, here, legacy, port, owner=None, have_owner=False):
+        """Validate --port against an existing engine and stop (exit 4) before writing anything if something other
+        than this engine already answers on the chosen port. Returns (chosen_port, url, health)."""
+        if here:
+            current_port = self._existing_port(state)
+            if port is not None and port != current_port:
+                raise Stop(f"This engine is already set up on port {current_port}, not {port}. "
+                           "An existing engine keeps its port. Nothing was changed.", 2)
+            url = state.get("engine") or self.local_url({"port": current_port})
+            health, answered = self._probe_health(url)
+            if answered and (health is None or self._is_other_engine(health)):
+                raise Stop(f"Port {current_port} is already in use by something other than this engine ({url}). "
+                           f"Stop what is listening on port {current_port}, then run connect again. "
+                           "Nothing was changed.", 4)
+            return current_port, url, health
+        chosen_port = port or int(state.get("port") or (legacy.port if legacy else None) or DEFAULT_PORT)
+        url = self.local_url({"port": chosen_port})
+        if legacy and not state.get("port") and legacy.port:
+            old = self.local_url({"port": legacy.port})
+            if self.answers(old) is not None:
+                raise Stop(OLD_SERVICE.format(url=old), 4)
+        health, answered = self._probe_health(url)
+        if legacy and health is not None and not self._is_other_engine(health):
+            raise Stop(OLD_SERVICE.format(url=url), 4)
+        if answered:
+            if health is None:
+                raise Stop(f"Port {chosen_port} is already in use (something else answered at {url}). "
+                           "Pick a free port with --port PORT, or stop what is listening there, then run "
+                           "connect again. Nothing was changed.", 4)
+            if self._is_other_engine(health):
+                raise Stop(f"Port {chosen_port} is already in use by another Antechamber engine ({url}). "
+                           "Pick a free port with --port PORT, or stop it first, then run connect again. "
+                           "Nothing was changed.", 4)
+            if have_owner:
+                if not owner:
+                    raise Stop(f"An Antechamber engine is already running at {url} (port {chosen_port}), but this "
+                               "computer doesn't hold its owner credential, so it can't add a key here. Get a join "
+                               f"code from the computer that set it up ({run_command(['engine', 'code'])}), then "
+                               "run connect again with --join and the code. Nothing was changed.", 4)
+                raise Stop(f"Port {chosen_port} is already in use by another Antechamber engine ({url}). "
+                           "Pick a free port with --port PORT, or stop it first, then run connect again. "
+                           "Nothing was changed.", 4)
+        return chosen_port, url, health
+
     # ---- connect
     def connect(self, app, join=None, engine=None, agents=(), plugin=None, where=None, new_agents=(), dry_run=False,
-                extension_dir=None):
+                extension_dir=None, port=None):
         """`agents`: existing agents to reuse, by id or name (a name no agent has makes a new one); `new_agents`:
         names for new agents. Neither given: the owner picks when asked, else one agent named after the app.
         `dry_run`: say what the upgrade from an earlier install would change, and change nothing."""
         if dry_run:
-            return self.dry_run(app)
+            return self.dry_run(app, port=port)
         self._first_install = False
         self._noted_older = False
-        done = self._connect(app, join, engine, agents, plugin, where, new_agents, extension_dir)
+        done = self._connect(app, join, engine, agents, plugin, where, new_agents, extension_dir, port=port)
         if done == 0 and parse_app(app)[0] == "codex":
             self.say(CODEX_HOOKS)
         if done == 0 and self._first_install:
             self.say(f"To add your own notes or chat folders, start with: {run_command('store look <path>')}")
         return done
 
-    def _connect(self, app, join, engine, agents, plugin, where, new_agents, extension_dir=None):
+    def _connect(self, app, join, engine, agents, plugin, where, new_agents, extension_dir=None, port=None):
         original = app
         app, kind, room_name = parse_app(app)
+        port = _validate_port(port)
+        if port is not None and join:
+            raise Stop("--port is only used when starting a new local engine, not with --join. Nothing was changed.", 2)
         setup = self.setup_of(app)
         raw_app = original.strip() if room_name else app
         chosen = [a.strip() for a in agents if a and a.strip()] + \
@@ -1107,13 +1255,35 @@ class Setup:
                 extensions.check_install(extension_dir, self.paths.scriptorium_ext)
             except ValueError as e:
                 raise Stop(f"{e} Nothing was changed.", 2) from None
+        pre_state, pre_here, pre_legacy, pre_health = None, False, None, None
+        if not join:
+            pre_state = self._state()
+            if pre_state.get("role") == "joined":
+                if port is not None:
+                    raise Stop("This computer joined an engine on another computer, so --port does not apply here. "
+                               "Nothing was changed.", 2)
+            else:
+                pre_here = self._engine_here(pre_state)
+                pre_legacy = find_legacy(self.paths)
+                _, _, pre_health = self._check_port_conflict(pre_state, pre_here, pre_legacy, port)
+                if not pre_here:
+                    self._check_fresh_engine_conflict()
         self.keys.check()
+        if not join and pre_state.get("role") != "joined" and not pre_here:
+            pre_owner = self.keys.get("owner")
+            if not self._engine_here(self._state()):
+                if pre_health is not None:
+                    self._check_port_conflict(pre_state, pre_here, pre_legacy, port,
+                                              owner=pre_owner, have_owner=True)
+                self._check_fresh_engine_conflict(owner=pre_owner, have_owner=True)
         with self._locked():
             state = self._state()
             if join:
                 return self._join(state, app, setup, room_name, join, engine, agents, plugin, raw_app)
-            url = state.get("engine") or self.local_url(state)
             if state.get("role") == "joined":
+                if port is not None:
+                    raise Stop("This computer joined an engine on another computer, so --port does not apply here. "
+                               "Nothing was changed.", 2)
                 if extension_dir is not None:
                     raise Stop("This computer joined an engine on another computer. Install the Scriptorium add-on "
                                "on the engine's computer, not here. Nothing was changed.", 2)
@@ -1130,16 +1300,13 @@ class Setup:
                 except ValueError as e:
                     raise Stop(f"{e} Nothing was changed.", 2) from None
             owner = self.keys.get("owner")
-            health = self.answers(url)
             here = self._engine_here(state)
             legacy = find_legacy(self.paths)
             channels = self._channel_rooms(legacy) if legacy else []   # checked before anything is started or written
-            if legacy and not here and not state.get("port") and legacy.port:
-                old = self.local_url({"port": legacy.port})
-                if self.answers(old) is not None:
-                    raise Stop(OLD_SERVICE.format(url=old), 4)
-            if legacy and health is not None and not here:
-                raise Stop(OLD_SERVICE.format(url=url), 4)
+            chosen_port, url, health = self._check_port_conflict(state, here, legacy, port,
+                                                                 owner=owner, have_owner=True)
+            if not here:
+                self._check_fresh_engine_conflict(owner=owner, have_owner=True)
             if here and not owner:
                 raise Stop(f"The engine on this computer is set up, but its owner credential is missing from "
                            f"{self.keys.where}, so no app can be added. Run {run_command(['uninstall'])} (your notes are "
@@ -1154,11 +1321,6 @@ class Setup:
             if not _health_ok(health):
                 if here:
                     self._make_healthy(state, url, health)
-                elif health is not None:
-                    raise Stop(f"An Antechamber engine is already running at {url}, but this computer doesn't hold "
-                               "its owner credential, so it can't add a key here. Get a join code from the computer "
-                               f"that set it up ({run_command(['engine', 'code'])}), then run connect again with --join and the "
-                               "code.", 4)
                 else:
                     if not owner and self.interactive and where is None:
                         pick = self._ask_choice(
@@ -1175,15 +1337,11 @@ class Setup:
                     if where == "cloud":
                         raise Stop("The cloud engine isn't available yet in this version. Run connect again and "
                                    "pick local.", 2)
-                    owner = self._start_new_engine(state, legacy)
+                    owner = self._start_new_engine(state, legacy, port=chosen_port, port_given=(port is not None))
                     self._owner_made = True
                     self._first_install = True
                     state = self._state()
                     health = self.answers(state["engine"])
-            elif not owner:
-                raise Stop(f"An Antechamber engine is already running at {url}, but this computer doesn't hold its "
-                           "owner credential, so it can't add a key here. Get a join code from the computer that "
-                           f"set it up ({run_command(['engine', 'code'])}), then run connect again with --join and the code.", 4)
             if here:
                 try:
                     rooms.Registry(self.paths.rooms).reopen(owner)
@@ -1333,10 +1491,11 @@ class Setup:
             self.say(RETIRED_KEYS)
         self.say(NO_PRIVATE_ENGINE)
 
-    def dry_run(self, app):
+    def dry_run(self, app, port=None):
         """What connect would move from an earlier install, said plainly. Reads files only: no keychain, no network,
         no service, and nothing written."""
         parse_app(app)
+        port = _validate_port(port)
         state = self._state()
         legacy = find_legacy(self.paths)
         self.say("Dry run: nothing was changed.")
@@ -1351,7 +1510,9 @@ class Setup:
             self.say("The new engine would carry these stores: " + (", ".join(legacy.store_ids()) or "none") + ".")
             self.say("It would keep the embedder from those settings." if "embedder" in legacy.tables
                      else "It would look for an embedder in Ollama.")
-            if legacy.port:
+            if port is not None:
+                self.say(f"It would listen on port {port}.")
+            elif legacy.port:
                 self.say(f"It would keep the port from those settings: {legacy.port}.")
             if legacy.skipped:
                 self.say("Not moved (service-only settings): " + ", ".join(legacy.skipped) + ".")
@@ -2336,6 +2497,8 @@ def parser():
     c.add_argument("app", help="claude-code, codex, antigravity, or a name for a remote room")
     c.add_argument("--join", metavar="CODE", help="join an existing engine with a code from `antechamber engine code`")
     c.add_argument("--engine", metavar="URL", help="the engine's address, for --join")
+    c.add_argument("--port", type=int, metavar="PORT",
+                   help="local port for a new engine (1-65535; default 8790)")
     c.add_argument("--agent", action="append", default=[], metavar="ID_OR_NAME",
                    help="an existing agent this app carries, by id or name (a name reaches only agents you made, never one "
                         "a joining room made; a name no such agent has makes a new one)")
@@ -2412,7 +2575,8 @@ def main(argv=None, **deps):
         if args.cmd == "connect":
             return s.connect(args.app, join=args.join, engine=args.engine, agents=args.agent,
                              new_agents=args.new_agent, plugin=args.plugin,
-                             where=args.where, dry_run=args.dry_run, extension_dir=args.extension_dir)
+                             where=args.where, dry_run=args.dry_run, extension_dir=args.extension_dir,
+                             port=args.port)
         if args.cmd == "disconnect":
             return s.disconnect(args.app, plugin=args.plugin)
         if args.cmd == "uninstall":

@@ -51,6 +51,8 @@ def _snapshot_tree(root):
 
 class StoreCase(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.dict(os.environ))
+        os.environ.pop("ANTECHAMBER_CONFIG", None)
         self.tmp = self.enterContext(tempfile.TemporaryDirectory())
         self.home = os.path.join(self.tmp, "home")
         os.makedirs(self.home)
@@ -159,6 +161,8 @@ class StoreAddListRemoveEndToEnd(unittest.TestCase):
     reloads the engine, and the added store is immediately searchable; remove drops it from search."""
 
     def setUp(self):
+        self.enterContext(patch.dict(os.environ))
+        os.environ.pop("ANTECHAMBER_CONFIG", None)
         self.tmp = self.enterContext(tempfile.TemporaryDirectory())
         self.home = os.path.join(self.tmp, "home")
         os.makedirs(self.home)
