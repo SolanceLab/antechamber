@@ -16,7 +16,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "command -v uvx >/dev/null 2>&1 && uvx --from git+https://github.com/SolanceLab/antechamber@v2.0.1 antechamber-hook claim --app claude-code || true",
+            "command": "command -v uvx >/dev/null 2>&1 && uvx --from git+https://github.com/SolanceLab/antechamber@v2.0.2 antechamber-hook claim --app claude-code || true",
             "timeout": 10
           }
         ]
@@ -27,7 +27,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "command -v uvx >/dev/null 2>&1 && uvx --from git+https://github.com/SolanceLab/antechamber@v2.0.1 antechamber-hook recall --app claude-code || true",
+            "command": "command -v uvx >/dev/null 2>&1 && uvx --from git+https://github.com/SolanceLab/antechamber@v2.0.2 antechamber-hook recall --app claude-code || true",
             "timeout": 3
           }
         ]

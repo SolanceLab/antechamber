@@ -9,7 +9,7 @@ Every app plugin (Claude Code, Codex, Antigravity) connects to **one shared Ante
 After installing the plugin, connect it once in a terminal:
 
 ```
-uvx --from git+https://github.com/SolanceLab/antechamber@v2.0.1 antechamber connect claude-code
+uvx --from git+https://github.com/SolanceLab/antechamber@v2.0.2 antechamber connect claude-code
 ```
 
 Use `codex` or `antigravity` in place of `claude-code` for those apps. On the first connect on a computer, Antechamber checks Ollama for an embedding model (or starts words-only), creates your owner credential and this app's room key in your keychain, and starts the background service (launchd on macOS, systemd user service on Linux).
@@ -17,13 +17,13 @@ Use `codex` or `antigravity` in place of `claude-code` for those apps. On the fi
 To check whether the engine is running, its port, and its indexing state:
 
 ```
-uvx --from git+https://github.com/SolanceLab/antechamber@v2.0.1 antechamber engine status
+uvx --from git+https://github.com/SolanceLab/antechamber@v2.0.2 antechamber engine status
 ```
 
 To manage connected rooms, agents, shelf siloing, and private access in your browser:
 
 ```
-uvx --from git+https://github.com/SolanceLab/antechamber@v2.0.1 antechamber rooms
+uvx --from git+https://github.com/SolanceLab/antechamber@v2.0.2 antechamber rooms
 ```
 
 ## 2. Add your own folders
@@ -33,17 +33,17 @@ Stores are managed by you from a terminal using owner commands (your assistant n
 First, inspect the paths you want to search (read-only — it identifies notes folders, Obsidian vaults, Scriptorium chat notes, and Claude or ChatGPT exports, and prints the exact command to add each one):
 
 ```
-uvx --from git+https://github.com/SolanceLab/antechamber@v2.0.1 antechamber store look ~/notes ~/exports/claude
+uvx --from git+https://github.com/SolanceLab/antechamber@v2.0.2 antechamber store look ~/notes ~/exports/claude
 ```
 
 Then add each store. `store add` validates the path, writes the table into `~/.config/antechamber/engine.toml`, and reloads the engine right away so the store is searchable with no extra step:
 
 ```
-uvx --from git+https://github.com/SolanceLab/antechamber@v2.0.1 antechamber store add notes ~/notes --name "My notes"
-uvx --from git+https://github.com/SolanceLab/antechamber@v2.0.1 antechamber store add chats ~/exports/claude --format claude
-uvx --from git+https://github.com/SolanceLab/antechamber@v2.0.1 antechamber store add chats ~/exports/chatgpt --format chatgpt
-uvx --from git+https://github.com/SolanceLab/antechamber@v2.0.1 antechamber store add vault ~/Documents/Vault
-uvx --from git+https://github.com/SolanceLab/antechamber@v2.0.1 antechamber store add chatnotes ~/chatnotes
+uvx --from git+https://github.com/SolanceLab/antechamber@v2.0.2 antechamber store add notes ~/notes --name "My notes"
+uvx --from git+https://github.com/SolanceLab/antechamber@v2.0.2 antechamber store add chats ~/exports/claude --format claude
+uvx --from git+https://github.com/SolanceLab/antechamber@v2.0.2 antechamber store add chats ~/exports/chatgpt --format chatgpt
+uvx --from git+https://github.com/SolanceLab/antechamber@v2.0.2 antechamber store add vault ~/Documents/Vault
+uvx --from git+https://github.com/SolanceLab/antechamber@v2.0.2 antechamber store add chatnotes ~/chatnotes
 ```
 
 For a folder of chat notes from [Scriptorium](https://github.com/SolanceLab/scriptorium), `store add` accepts `chatnotes` and its legacy alias `memories`.
@@ -51,8 +51,8 @@ For a folder of chat notes from [Scriptorium](https://github.com/SolanceLab/scri
 List or remove configured stores at any time (removing a store only updates `engine.toml`; your files on disk are never touched):
 
 ```
-uvx --from git+https://github.com/SolanceLab/antechamber@v2.0.1 antechamber store list
-uvx --from git+https://github.com/SolanceLab/antechamber@v2.0.1 antechamber store remove <id>
+uvx --from git+https://github.com/SolanceLab/antechamber@v2.0.2 antechamber store list
+uvx --from git+https://github.com/SolanceLab/antechamber@v2.0.2 antechamber store remove <id>
 ```
 
 Only folders inside your home folder are accepted — never the home folder itself or private folders such as `.ssh`, `.gnupg`, `.aws`, `.config`, or `Library/Keychains`.

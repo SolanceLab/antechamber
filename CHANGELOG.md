@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.0.2 — 9 December 2026
+
+- Recall through an app (the MCP `recall` tool) is fast again. In a room that may not see private records, the sealed marker is now decided from the ranked answer: recall ranks once with private records included, and if one of them would have been among the answers it is left out and the room gets the one marker. The old second pass read every note on each question and took 10 to 75 seconds on a large vault; now about a second.
+- A private record counts toward the marker only when it is hidden solely for being private and holds at least two words of the question; another agent's siloed record, an unreadable file or a refused read never counts. The random reply and the hourly limit are unchanged, and the visible answers are the same as before.
+
 ## 2.0.1 — 9 December 2026
 
 - `antechamber connect` now respects `ANTECHAMBER_CONFIG`: when set, the settings file, `rooms.json`, `engine.json`, `connect.lock`, `engine-index`, `logs`, and `extensions` all live in that file's folder, and legacy upgrade detection reads only that folder.
