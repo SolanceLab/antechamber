@@ -1,9 +1,10 @@
 # Changelog
 
-## Unreleased
+## 2.0.1 — 9 December 2026
 
 - `antechamber connect` now respects `ANTECHAMBER_CONFIG`: when set, the settings file, `rooms.json`, `engine.json`, `connect.lock`, `engine-index`, `logs`, and `extensions` all live in that file's folder, and legacy upgrade detection reads only that folder.
 - Added `antechamber connect --port N` (1–65535) to choose the local port for a new engine. If something other than this engine already answers on the chosen port (or default 8790), or if the same account already holds an owner credential or an installed service for another settings file, `connect` stops without changing anything (exit 4). An existing engine keeps its port and stops if given a differing `--port`.
+- With `ANTECHAMBER_CONFIG` unset, `connect` behaves exactly as 2.0.0, including restarting an engine that is not answering; the 1.5.0 upgrade guard still protects an older engine on its port.
 
 ## 2.0.0 — 8 December 2026
 

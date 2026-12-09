@@ -5,13 +5,13 @@
   },
   "metadata": {
     "description": "Antechamber: recall for your AI, over every store you connect.",
-    "version": "2.0.0"
+    "version": "2.0.1"
   },
   "plugins": [
     {
       "name": "antechamber",
       "description": "On your own computer: one question searches the folders you choose (notes, chats, memories) and returns only the best matches. Installs and starts itself; needs only uv.",
-      "version": "2.0.0",
+      "version": "2.0.1",
       "author": {
         "name": "House of Solance"
       },
