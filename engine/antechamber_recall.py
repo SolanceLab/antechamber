@@ -43,6 +43,7 @@ def check_main(argv):
 if __name__ == "__main__" and sys.argv[1:2] == ["--check"]:
     sys.exit(check_main(sys.argv[2:]))     # before `import config`: a broken settings file must not crash --check
 
+from adapters import index as ix
 import config as C   # machine settings (~/.config/antechamber/config.toml), never in code
 from query import STOP, terms, clean_query, is_list_question, META_PATTERNS, _META_RE, _EMOJI_RE, _LIST_Q  # noqa: F401
 from dates import resolve_relative, day_label, _day, _NUM, _WEEKDAYS, _REL  # noqa: F401
@@ -239,25 +240,29 @@ def _fuse(pools, ctx):
     return order, item, pins
 
 
-def _private_in_winning_list(visibility, pools, order, ctx, n):
+def _private_in_winning_list(visibility, pools, order, ctx, n, asked=None):
     """True when a record held back only for being private would have been among the first n regular seats of
-    the same ranked search run with those records left in. Nothing else held back counts. Runs the same work
-    whatever the coin says."""
+    the same ranked search run with those records left in, and its own text holds at least two distinct words of
+    the asked question (index word rules; filler never counts). Nothing else held back counts. Runs the same work
+    whatever the coin says and whether or not any record is held: every seat's words are counted."""
+    asked = ix.words(asked or "") - STOP
     ranked = {s: visibility.ranked_pools.get(s, pool) for s, pool in pools.items()}
-    held = {SHELVES[s].key(it) for s, pool in ranked.items()
-            for it in pool if id(it) in visibility.private_held.get(s, ())}
-    full, _, _ = _fuse(ranked, ctx)
+    keyed = [(SHELVES[s].key(it), id(it) in visibility.private_held.get(s, ()))
+             for s, pool in ranked.items() for it in pool]       # a key for every row, held or not
+    held = {k for k, is_held in keyed if is_held}
+    full, item, _ = _fuse(ranked, ctx)
     held -= set(order)                    # a key that is also shown to the room is not a withheld record
-    seats = 0
+    seats, found = 0, False
     for key in full:
         if key[0] in EXTRA_SEAT_NS:       # side-seat kinds never take a regular seat
             continue
         if seats >= n:
             break
-        if key in held:
-            return True
+        shared = len(ix.words((item.get(key) or {}).get("text")) & asked)
+        if key in held and shared >= 2:
+            found = True
         seats += 1
-    return False
+    return found
 
 
 def recall(q, db=None, n=N_DEFAULT, shelves=None, windows=True, links=None, solo=False, channel=None, room=None,
@@ -318,7 +323,7 @@ def recall(q, db=None, n=N_DEFAULT, shelves=None, windows=True, links=None, solo
         # A failure here only means the notebook adds nothing to the marker; the answer is unaffected.
         with_private = visibility.with_private_notebook(ctx)
         for s in pools:
-            if s in visibility.items and visibility.hidden.get(s):
+            if s in visibility.items:          # the same work whether or not private items exist
                 try:
                     ranked_raw[s] = SHELVES[s].search(with_private)
                 except Exception:
@@ -377,7 +382,7 @@ def recall(q, db=None, n=N_DEFAULT, shelves=None, windows=True, links=None, solo
         if deg:
             out["degraded"] = deg             # adapters that answered by words only (their question embedding failed)
     if sealed_marker and probe_spent and visibility.sealed_marker(
-            q_asked, _private_in_winning_list(visibility, pools, order, ctx, n)):
+            q_asked, _private_in_winning_list(visibility, pools, order, ctx, n, q_asked)):
         out["sealed"] = SEALED_MARKER
         # The shared winners beside it lose their source metadata (date, source, title, thread), all of them alike,
         # so none of them can point at where or when the sealed record was said.

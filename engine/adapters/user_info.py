@@ -259,8 +259,10 @@ class Visibility:
                         meta = checked.get("metadata") if isinstance(checked.get("metadata"), dict) else {}
                         if self.access.private_only_refusal(dict(checked, metadata=dict(meta, private=True)),
                                                             shelf, paths):
-                            ranked.append(raw)
-                            held.add(id(raw))
+                            # the hit's rank and keys, the checked live text
+                            kept = dict(raw, text=checked.get("text", raw.get("text")))
+                            ranked.append(kept)
+                            held.add(id(kept))
                 continue
             checked, paths = self._as_file_says(shelf, item)
             if checked is None:

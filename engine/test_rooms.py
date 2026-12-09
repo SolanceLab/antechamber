@@ -565,16 +565,17 @@ class EnginePaths(unittest.TestCase):
             self.text(key, "recall", query="zqxmadeup xyzunknown")
             read.assert_called_once()
 
-    def test_a_private_fact_that_ranks_marks_whatever_words_it_shares(self):
-        # Replaces the rare-word rule (two rare words in one fact): the marker now follows the ranked search, so a
-        # private fact that would win a seat marks the answer; the coin still sees the full word sets.
+    def test_a_private_fact_marks_only_when_it_ranks_and_holds_two_words_of_the_question(self):
+        # The marker follows the ranked search, and the fact must hold two distinct words of the question: one shared
+        # word plus filler marks nothing. The coin still sees the full word sets.
         self.doc["facts"][0]["private"] = True
         self.notebook.write_text(json.dumps(self.doc), encoding="utf-8")
         with patch.object(rooms.Registry, "_sealed_coin", return_value=1) as coin:
             for query in ("garnet astrolabes", "garnet zeppelin"):
-                self.assertIn(SEALED_MARKER, self.text(self.barred["key"], "recall", query=query))
+                self.assertNotIn(SEALED_MARKER, self.text(self.barred["key"], "recall", query=query))
+            self.assertIn(SEALED_MARKER, self.text(self.barred["key"], "recall", query="garnet drawer astrolabes"))
             self.assertEqual([call.args[1] for call in coin.call_args_list],
-                             [{"garnet", "astrolabes"}, {"garnet", "zeppelin"}])
+                             [{"garnet", "astrolabes"}, {"garnet", "zeppelin"}, {"garnet", "drawer", "astrolabes"}])
 
     def test_a_private_notebook_fact_on_a_siloed_or_unreadable_shelf_never_marks(self):
         # The silo (or an unreadable registry) refuses the private fact too, so privacy is not the only reason it

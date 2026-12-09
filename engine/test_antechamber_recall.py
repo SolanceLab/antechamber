@@ -256,3 +256,46 @@ class ExtraSeats(unittest.TestCase):
              mock.patch.dict(A.KINDS, {"rawns": render_dated, "sumns": render_dated}):
             got = [w["snippet"] for w in A.recall("question words here", n=3, shelves=("raw", "sum"))["winners"]]
         self.assertEqual(got[-1], "summary 0")
+
+
+class WinningListMarker(unittest.TestCase):
+    """The marker's membership bar: a held record counts only in the first n regular seats AND with two distinct
+    words of the question in its own text; the second notebook search is the same work whether or not private
+    items exist."""
+    def _decide(self, texts, held_ids, asked, n=2):
+        from types import SimpleNamespace
+        pool = [{"id": i, "text": t} for i, t in texts]
+        shelf = FnShelf("nb", lambda c: pool, "tst")
+        vis = SimpleNamespace(ranked_pools={"nb": pool}, private_held={"nb": {id(it) for it in pool if it["id"] in held_ids}})
+        with mock.patch.dict(A.SHELVES, {"nb": shelf}, clear=True):
+            return A._private_in_winning_list(vis, {"nb": pool}, [], None, n, asked)
+
+    def test_one_query_word_in_a_held_record_ranking_first_is_no_match(self):
+        self.assertFalse(self._decide([("h", "the garnet is here"), ("v", "other")], {"h"}, "garnet drawer moving"))
+
+    def test_two_query_words_in_a_held_record_in_the_top_n_match(self):
+        self.assertTrue(self._decide([("v", "other"), ("h", "garnet in the drawer")], {"h"}, "garnet drawer moving"))
+
+    def test_two_query_words_below_n_do_not_match(self):
+        self.assertFalse(self._decide([("a", "x"), ("b", "y"), ("h", "garnet in the drawer")], {"h"}, "garnet drawer", n=2))
+
+    def test_filler_and_stop_words_never_count(self):
+        self.assertFalse(self._decide([("h", "what about the garnet, you know, and the")], {"h"}, "what about the garnet and the you"))
+        self.assertFalse(self._decide([("h", "garnet is it")], {"h"}, "garnet is it"))
+
+    def test_the_second_notebook_search_runs_with_or_without_hidden_items(self):
+        from types import SimpleNamespace
+        for hidden in ({}, {"x": {"id": "x"}}):
+            calls = []
+            nb = FnShelf("nb", lambda c: calls.append(c) or [], "tst")
+            class Vis:
+                def __init__(s, *a, **k):
+                    s.items, s.hidden, s.ranked_pools, s.private_held = {"nb": {}}, {"nb": hidden}, {}, {}
+                def with_private_notebook(s, ctx): return SimpleNamespace(marker="second")
+                def filter_pool(s, shelf, pool, ranked=None): return pool
+                def sealed_marker(s, q, matched=False): return False
+            room = SimpleNamespace(spend_sealed_probe=lambda: True)
+            with mock.patch.dict(A.SHELVES, {"nb": nb}, clear=True), mock.patch.object(A, "Visibility", Vis):
+                A.recall("garnet drawer", room=room, shelves=("nb",), solo=True)
+            self.assertEqual(len(calls), 2, hidden)
+            self.assertTrue(any(getattr(c, "marker", None) == "second" for c in calls))

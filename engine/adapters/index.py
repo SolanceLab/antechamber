@@ -427,7 +427,7 @@ class Index:
         adapter's tie-break (see local_shelf): among equally ranked tops, the passage holding the question's rare words goes
         another adapter's best guess. Words this index has never seen count at the highest rarity."""
         qw = sorted(words(question))
-        if not qw or not ids:
+        if not qw:
             return {}
         with self._db() as db:
             total_n = db.execute("SELECT COUNT(*) FROM passages").fetchone()[0] or 1
@@ -437,21 +437,24 @@ class Index:
                 idf[w] = math.log(1 + total_n / (df or 0.5))
             whole = sum(idf.values()) or 1.0
             out = {i: 0.0 for i in ids}
-            for i in range(0, len(ids), 400):
-                chunk = ids[i:i + 400]
+            padded = list(ids) or [-1]       # one real lookup even for no ids (an empty IN () is skipped)
+            for i in range(0, len(padded), 400):
+                chunk = padded[i:i + 400]
                 q = (f"SELECT pid, term FROM terms WHERE pid IN ({','.join('?' * len(chunk))}) "
                      f"AND term IN ({','.join('?' * len(qw))})")
                 for pid, term in db.execute(q, chunk + qw):
-                    out[pid] += idf[term] / whole
+                    if pid in out:
+                        out[pid] += idf[term] / whole
         return out
 
     def rows(self, ids):
-        if not ids:
-            return []
+        # The lookup runs even for no ids (padded with an id that matches nothing: SQLite skips an empty IN ()),
+        # so its cost does not tell whether a search found anything.
+        probe = list(ids) or [-1]
         with self._db() as db:
             got = {r["id"]: dict(r) for r in db.execute(
                 f"SELECT id, path, source, title, section, date, text, thread, pos, sender, metadata FROM passages "
-                f"WHERE id IN ({','.join('?' * len(ids))})", ids)}
+                f"WHERE id IN ({','.join('?' * len(probe))})", probe)}
         return [got[i] for i in ids if i in got]
 
     def window(self, thread, pos, before=2, after=3):
