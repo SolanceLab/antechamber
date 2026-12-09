@@ -72,16 +72,37 @@ def route_recall(h, qs):
         return h._send(401, {"error": "unauthorized"})
     if room is None and (remote or C.get("service", "require_room_key", True) is not False):
         return h._send(401, {"error": "a room key is required"})     # keyless recall is off by default (and never remote)
+    # ?shelves= names exactly the shelves to search; ?since= is not supported and is never ignored.
+    full = dict(qs)
+    path = getattr(h, "path", None)
+    if isinstance(path, str):      # a blank value ("?since=") is still "present"
+        full.update({k: v for k, v in urllib.parse.parse_qs(urllib.parse.urlparse(path).query, keep_blank_values=True).items()
+                     if k in ("shelves", "since")})
+    if "since" in full:
+        return h._send(400, {"error": "since is not supported by this engine", "reason": "narrowing_not_applied"})
+    named = None
+    if "shelves" in full:
+        named = []
+        for part in ",".join(full["shelves"]).split(","):
+            part = part.strip()
+            if part and part not in named: named.append(part)
+        if not named: return h._send(400, {"error": "shelves is empty"})
+        if len(named) > 20: return h._send(400, {"error": "too many shelves (at most 20)"})
+        for name in named:
+            if name not in antechamber_recall.SHELVES: return h._send(400, {"error": f"unknown shelf: {name}"})
+    pick = {"shelves": named, "solo": True} if named is not None else {}
     extras={}
     for hook in HOOKS["before_recall"]:
         early, more = hook(q)
-        if early is not None: return h._send(200, early)
+        if early is not None:
+            if named is None: return h._send(200, early)
+            continue      # a named-shelf request always runs the filtered recall; the hook's early answer and extras are dropped
         extras.update(more or {})
     try:
         if room is not None:
-            out = antechamber_recall.recall(q, n=n, windows=False, room=room, sealed_marker=False)
+            out = antechamber_recall.recall(q, n=n, windows=False, room=room, sealed_marker=False, **pick)
         else:      # keyless, on a service without require_room_key: shared shelves, no private item
-            out = antechamber_recall.recall(q, n=n, windows=False, sealed_marker=False)
+            out = antechamber_recall.recall(q, n=n, windows=False, sealed_marker=False, **pick)
         # v2.2 DATES: the resolved dates ride inside the line text, so every renderer shows them with no
         # change of its own: "...yesterday...  (yesterday = Sunday 7 May 2023)"
         for w in out["winners"]:
@@ -94,6 +115,7 @@ def route_recall(h, qs):
         for hook in HOOKS["after_recall"]:
             hook(q, out)
         out.update(extras)
+        if named is not None: out["filtered"] = {"shelves": named, "since": None}
         return h._send(200,out)
     except Exception as e:
         code, obj = HOOKS["on_error"][0](q, e) if HOOKS["on_error"] else (500, {"error": str(e)[:200]})

@@ -8,14 +8,14 @@
       },
       {
         "type": "command",
-        "command": "command -v uvx >/dev/null 2>&1 && uvx --from git+https://github.com/SolanceLab/antechamber@v2.0.3 antechamber-hook claim --app antigravity || true",
+        "command": "command -v uvx >/dev/null 2>&1 && uvx --from git+https://github.com/SolanceLab/antechamber@v2.0.4 antechamber-hook claim --app antigravity || true",
         "timeout": 10
       }
     ],
     "PreInvocation": [
       {
         "type": "command",
-        "command": "command -v uvx >/dev/null 2>&1 && uvx --from git+https://github.com/SolanceLab/antechamber@v2.0.3 antechamber-hook recall --app antigravity || true",
+        "command": "command -v uvx >/dev/null 2>&1 && uvx --from git+https://github.com/SolanceLab/antechamber@v2.0.4 antechamber-hook recall --app antigravity || true",
         "timeout": 3
       }
     ]

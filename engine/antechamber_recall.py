@@ -90,9 +90,12 @@ def install(adapters):
         SHELVES[a.name] = a
 
 
-def default_shelves():
-    """The default pool, with User info first and other shelves in registry order."""
-    defaults = [a for a in SHELVES.values() if a.default]
+def default_shelves(room=None):
+    """The default pool, with User info first and other shelves in registry order. A shelf that is not a default
+    also joins when its `default_for_agents` lists the asking room's agent id (the id, never the display name)."""
+    agent_id = getattr(room, "agent_id", None)
+    defaults = [a for a in SHELVES.values()
+                if a.default or (agent_id is not None and agent_id in tuple(getattr(a, "default_for_agents", ()) or ()))]
     return tuple(a.name for a in sorted(defaults, key=lambda a: not hasattr(a, "notebook_path")))
 
 
@@ -287,7 +290,7 @@ def recall(q, db=None, n=N_DEFAULT, shelves=None, windows=True, links=None, solo
         n = max(n, min(20, WIDE_N))
     q_asked = q
     q = clean_query(q)                    # instructions to the assistant and laughter are not what to find
-    shelves = tuple(default_shelves() if shelves is None else shelves)
+    shelves = tuple(default_shelves(room) if shelves is None else shelves)
     for s, a in SHELVES.items():          # shelves that ride along with one being searched
         if not solo and a.rides_with and a.rides_with in shelves and s not in shelves and a.active():
             shelves += (s,)
@@ -298,7 +301,7 @@ def recall(q, db=None, n=N_DEFAULT, shelves=None, windows=True, links=None, solo
         # it is not retried per shelf, and it cannot hold the keyword shelves hostage.
         emb = ex.submit(qwen, q, EMBED_TIMEOUT) if any(SHELVES[s].needs_vector for s in shelves) else None
         vec = lambda: "[" + ",".join(str(x) for x in emb.result()) + "]"
-        ctx = Ctx(db, q, vec, q_raw=q_asked, pool=POOL)
+        ctx = Ctx(db, q, vec, q_raw=q_asked, pool=POOL, room=room)
         ctx.notebook_items = visibility.items
         futs = {s: ex.submit(SHELVES[s].search, ctx) for s in shelves}
         pools, failed = {}, []

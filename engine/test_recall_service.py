@@ -90,6 +90,20 @@ class Recall(unittest.TestCase):
             R.add_hook("before_recall", lambda q: ({"early": q}, {}))
             self.assertEqual(call("GET", "/antechamber/recall?q=hi", headers=self.auth)["obj"], {"early": "hi"})
 
+    def test_a_before_hook_cannot_answer_a_named_shelf_request(self):
+        calls = []
+        def fake(q, n, windows, room=None, **extra):
+            calls.append(extra)
+            return {"query": q, "searched": q, "winners": [], "shelves": {}, "failed": []}
+        with clean(), mock.patch.object(R.antechamber_recall, "recall", fake), \
+                mock.patch.object(R.antechamber_recall, "SHELVES", {"requested": object()}):
+            R.add_hook("before_recall", lambda q: ({"early": q}, {}))
+            res = call("GET", "/antechamber/recall?q=hi&shelves=requested", headers=self.auth)
+        self.assertEqual(res["code"], 200)
+        self.assertEqual(res["obj"]["filtered"], {"shelves": ["requested"], "since": None})
+        self.assertNotIn("early", res["obj"])
+        self.assertEqual(len(calls), 1)
+
     def test_errors_are_500_unless_a_hook_shapes_them(self):
         def boom(*a, **k): raise RuntimeError("down")
         with clean(), mock.patch.object(R.antechamber_recall, "recall", boom):
@@ -114,6 +128,60 @@ class Recall(unittest.TestCase):
             res = call("GET", "/antechamber/recall?q=hello", headers=self.auth)
         self.assertEqual(res["code"], 200)
         self.assertEqual(seen, [{"sealed_marker": False}])
+
+    def _shelf_recall(self, calls):
+        def fake(q, n, windows, room=None, **extra):
+            calls.append(extra)
+            names = extra.get("shelves") or ("default_a",)
+            return {"query": q, "searched": q, "winners": [], "shelves": {x: 1 for x in names}, "failed": []}
+        return mock.patch.object(R.antechamber_recall, "recall", fake)
+
+    def _known(self):
+        return mock.patch.dict(R.antechamber_recall.SHELVES, {"team_journal": object(), "other": object(), "default_a": object()})
+
+    def test_a_named_opt_in_shelf_is_searched_alone_and_echoed(self):
+        calls = []
+        with clean(), self._known(), self._shelf_recall(calls):
+            res = call("GET", "/antechamber/recall?q=q&shelves=%20team_journal,,other,team_journal", headers=self.auth)
+        self.assertEqual(res["code"], 200)
+        self.assertEqual(calls, [{"shelves": ["team_journal", "other"], "solo": True, "sealed_marker": False}])
+        self.assertEqual(list(res["obj"]["shelves"]), ["team_journal", "other"])
+        self.assertEqual(res["obj"]["filtered"], {"shelves": ["team_journal", "other"], "since": None})
+
+    def test_unknown_empty_and_too_many_shelves_are_400_with_no_search(self):
+        calls = []
+        with clean(), self._known(), self._shelf_recall(calls):
+            r = call("GET", "/antechamber/recall?q=q&shelves=team_journal,nope", headers=self.auth)
+            self.assertEqual((r["code"], r["obj"]), (400, {"error": "unknown shelf: nope"}))
+            for v in ("", "%20,%20"):
+                r = call("GET", f"/antechamber/recall?q=q&shelves={v}", headers=self.auth)
+                self.assertEqual((r["code"], r["obj"]), (400, {"error": "shelves is empty"}))
+            many = ",".join(f"s{i}" for i in range(21))
+            self.assertEqual(call("GET", f"/antechamber/recall?q=q&shelves={many}", headers=self.auth)["code"], 400)
+        self.assertEqual(calls, [])
+
+    def test_since_is_refused_never_ignored(self):
+        calls = []
+        with clean(), self._known(), self._shelf_recall(calls):
+            for tail in ("since=2026-01-01", "since=", "shelves=team_journal&since=x"):
+                r = call("GET", f"/antechamber/recall?q=q&{tail}", headers=self.auth)
+                self.assertEqual((r["code"], r["obj"]), (400, {"error": "since is not supported by this engine", "reason": "narrowing_not_applied"}))
+        self.assertEqual(calls, [])
+
+    def test_without_shelves_nothing_changes(self):
+        calls = []
+        with clean(), self._known(), self._shelf_recall(calls):
+            res = call("GET", "/antechamber/recall?q=q", headers=self.auth)
+        self.assertEqual(calls, [{"sealed_marker": False}])
+        self.assertNotIn("filtered", res["obj"])
+
+    def test_keyless_path_passes_the_named_shelves(self):
+        calls = []
+        with clean(), self._known(), self._shelf_recall(calls), \
+             mock.patch.dict(R.C._d, {"service": {"require_room_key": False}}):
+            res = call("GET", "/antechamber/recall?q=q&shelves=other")
+        self.assertEqual(res["code"], 200)
+        self.assertEqual(calls, [{"shelves": ["other"], "solo": True, "sealed_marker": False}])
 
 
 class Health(unittest.TestCase):

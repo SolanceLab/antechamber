@@ -37,9 +37,10 @@ def register_kind(ns, render):
 class Ctx:
     """What a shelf may read: the store handle, the cleaned question (and the question as asked), its content
     words, the shared fingerprint (lazy), the pool size each shelf should return, and a per-recall memo."""
-    def __init__(self, db, q, vec, q_raw=None, words=None, pool=20):
+    def __init__(self, db, q, vec, q_raw=None, words=None, pool=20, room=None):
         self.db, self.q, self._vec, self.q_raw = db, q, vec, q_raw or q
         self._words, self.pool, self.memo = words, pool, {}
+        self.room = room        # the rooms.Caller asking, or None
 
     def vec(self):
         return self._vec()

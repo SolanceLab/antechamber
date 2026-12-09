@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.0.4 — 10 December 2026
+
+- Recall honours shelves you name (`?shelves=` on the recall door, the MCP `search_store` tool): exactly those shelves are searched, and the answer says which. An unknown shelf, an empty list or a start date (`since`, not supported yet) is refused with a plain reason instead of quietly searching everything.
+- A shelf can join the default search for named agents: give it `default_for_agents` (agent ids) and automatic recall from a room whose badge names that agent searches it too. Matching is by agent id, never by display name, so a room that only calls its agent by the same name does not get the shelf. Shelves can also see which room is asking (`ctx.room`).
+
 ## 2.0.3 — 9 December 2026
 
 - On macOS, `antechamber connect` now waits until the old engine's background service has stopped before starting the new one. Before, an upgrade could be refused by macOS and leave the engine down until it was started by hand.
