@@ -141,14 +141,18 @@ class KeychainUnavailable(Stop):
 class Paths:
     def __init__(self, home, environ=None):
         self.home = home
+        default_dir = os.path.join(home, ".config", "antechamber")
         env = os.environ if environ is None else environ
         cfg = str(env.get("ANTECHAMBER_CONFIG") or "").strip()
         if cfg:
             self.settings = os.path.abspath(os.path.expanduser(cfg))
             self.config_dir = os.path.dirname(self.settings)
         else:
-            self.config_dir = os.path.join(home, ".config", "antechamber")
+            self.config_dir = default_dir
             self.settings = os.path.join(self.config_dir, "engine.toml")
+        self.default_config_dir = default_dir
+        self.default_settings = os.path.join(default_dir, "engine.toml")
+        self.is_alternate_dir = os.path.realpath(self.config_dir) != os.path.realpath(default_dir)
         self.rooms = os.path.join(self.config_dir, "rooms.json")
         self.state = os.path.join(self.config_dir, "engine.json")
         self.lock = os.path.join(self.config_dir, "connect.lock")
@@ -926,6 +930,14 @@ class Setup:
     @contextlib.contextmanager
     def _locked(self):
         """One connect, disconnect or uninstall at a time on this computer (other processes and threads alike)."""
+        created_dirs = []
+        cur = os.path.abspath(self.paths.config_dir)
+        while cur and not os.path.exists(cur):
+            created_dirs.append(cur)
+            parent = os.path.dirname(cur)
+            if parent == cur:
+                break
+            cur = parent
         os.makedirs(self.paths.config_dir, mode=0o700, exist_ok=True)
         fd = os.open(self.paths.lock, os.O_WRONLY | os.O_CREAT, 0o600)
         try:
@@ -933,9 +945,22 @@ class Setup:
             fcntl.flock(fd, fcntl.LOCK_EX)
         except ImportError:
             pass
+        failed = False
         try:
             yield
+        except BaseException:
+            failed = True
+            raise
         finally:
+            if failed and created_dirs:
+                with contextlib.suppress(OSError):
+                    if os.listdir(self.paths.config_dir) == [os.path.basename(self.paths.lock)]:
+                        os.unlink(self.paths.lock)
+                for d in created_dirs:
+                    try:
+                        os.rmdir(d)
+                    except OSError:
+                        break
             os.close(fd)
 
     # ---- the engine
@@ -948,15 +973,16 @@ class Setup:
         return body if status == 200 and isinstance(body, dict) and ("ok" in body or "indexing" in body) else None
 
     def _probe_health(self, url):
-        """(health, answered) for url + '/health': health is the Antechamber /health dict when an Antechamber engine
-        answered, else None; answered is True whenever anything answered on that port (Antechamber or not)."""
+        """(health, answered, status) for url + '/health': health is the Antechamber /health dict when an Antechamber
+        engine answered, else None; answered is True whenever anything answered on that port (Antechamber or not);
+        status is the HTTP status code or None."""
         if hasattr(self.http, "probe"):
             status, body, answered = self.http.probe(url + "/health")
         else:
             status, body = self.http.get(url + "/health")
             answered = status is not None
         health = body if status == 200 and isinstance(body, dict) and ("ok" in body or "indexing" in body) else None
-        return health, answered
+        return health, answered, status
 
     def _is_other_engine(self, health):
         """True when `health` is an Antechamber engine running from a different settings file than ours."""
@@ -980,15 +1006,16 @@ class Setup:
         return DEFAULT_PORT
 
     def _service_other_config(self):
-        """The settings path of an installed background service belonging to another engine, or None."""
+        """The settings path (or service file) of an installed background service belonging to another engine,
+        or None."""
         if not (self.service and self.service.installed()):
             return None
         cur = self.service.read()
         if cur is None:
-            return None
+            return self.service.file if self.paths.is_alternate_dir else None
         cfg = cur["env"].get("ANTECHAMBER_CONFIG")
         if not isinstance(cfg, str) or not cfg.strip():
-            return None
+            return self.paths.default_settings if self.paths.is_alternate_dir else None
         cfg = cfg.strip()
         if os.path.realpath(os.path.expanduser(cfg)) != os.path.realpath(self.paths.settings):
             return cfg
@@ -997,11 +1024,15 @@ class Setup:
     def _service_matches_paths(self):
         if not (self.service and self.service.installed()):
             return False
+        if not self.paths.is_alternate_dir:
+            return True
         return self._service_other_config() is None
 
     def _check_fresh_engine_conflict(self, owner=None, have_owner=False):
-        """Stop (exit 4) before writing anything if starting a fresh engine would overwrite an existing
-        background service or owner credential under this user account."""
+        """Stop (exit 4) before writing anything if starting a fresh engine in an alternate config folder would
+        overwrite an existing background service or owner credential under this user account."""
+        if not self.paths.is_alternate_dir:
+            return
         other_cfg = self._service_other_config()
         if other_cfg:
             raise Stop(f"Another Antechamber engine is already installed as this account's {self.service.name} "
@@ -1179,21 +1210,31 @@ class Setup:
                 raise Stop(f"This engine is already set up on port {current_port}, not {port}. "
                            "An existing engine keeps its port. Nothing was changed.", 2)
             url = state.get("engine") or self.local_url({"port": current_port})
-            health, answered = self._probe_health(url)
-            if answered and (health is None or self._is_other_engine(health)):
+            health, answered, status = self._probe_health(url)
+            if (status == 200 and health is None) or self._is_other_engine(health):
                 raise Stop(f"Port {current_port} is already in use by something other than this engine ({url}). "
                            f"Stop what is listening on port {current_port}, then run connect again. "
                            "Nothing was changed.", 4)
             return current_port, url, health
         chosen_port = port or int(state.get("port") or (legacy.port if legacy else None) or DEFAULT_PORT)
         url = self.local_url({"port": chosen_port})
-        if legacy and not state.get("port") and legacy.port:
-            old = self.local_url({"port": legacy.port})
-            if self.answers(old) is not None:
-                raise Stop(OLD_SERVICE.format(url=old), 4)
-        health, answered = self._probe_health(url)
-        if legacy and health is not None and not self._is_other_engine(health):
-            raise Stop(OLD_SERVICE.format(url=url), 4)
+        if legacy:
+            # 1.5.0 upgrade guard: any Antechamber /health on the legacy or default port stops connect whatever
+            # --port is and whatever config path that service reports (a 1.5.0 service reports config.toml).
+            for p in dict.fromkeys(p for p in (legacy.port, DEFAULT_PORT) if p):
+                if p == chosen_port:
+                    break
+                old = self.local_url({"port": p})
+                if self.answers(old) is not None:
+                    raise Stop(OLD_SERVICE.format(url=old), 4)
+        health, answered, status = self._probe_health(url)
+        if legacy:
+            if health is not None and (chosen_port in (legacy.port, DEFAULT_PORT) or not self._is_other_engine(health)):
+                raise Stop(OLD_SERVICE.format(url=url), 4)
+            if chosen_port == legacy.port and DEFAULT_PORT != chosen_port:
+                old = self.local_url({"port": DEFAULT_PORT})
+                if self.answers(old) is not None:
+                    raise Stop(OLD_SERVICE.format(url=old), 4)
         if answered:
             if health is None:
                 raise Stop(f"Port {chosen_port} is already in use (something else answered at {url}). "
@@ -1203,15 +1244,11 @@ class Setup:
                 raise Stop(f"Port {chosen_port} is already in use by another Antechamber engine ({url}). "
                            "Pick a free port with --port PORT, or stop it first, then run connect again. "
                            "Nothing was changed.", 4)
-            if have_owner:
-                if not owner:
-                    raise Stop(f"An Antechamber engine is already running at {url} (port {chosen_port}), but this "
-                               "computer doesn't hold its owner credential, so it can't add a key here. Get a join "
-                               f"code from the computer that set it up ({run_command(['engine', 'code'])}), then "
-                               "run connect again with --join and the code. Nothing was changed.", 4)
-                raise Stop(f"Port {chosen_port} is already in use by another Antechamber engine ({url}). "
-                           "Pick a free port with --port PORT, or stop it first, then run connect again. "
-                           "Nothing was changed.", 4)
+            if have_owner and not owner:
+                raise Stop(f"An Antechamber engine is already running at {url} (port {chosen_port}), but this "
+                           "computer doesn't hold its owner credential, so it can't add a key here. Get a join "
+                           f"code from the computer that set it up ({run_command(['engine', 'code'])}), then "
+                           "run connect again with --join and the code. Nothing was changed.", 4)
         return chosen_port, url, health
 
     # ---- connect
@@ -1255,7 +1292,6 @@ class Setup:
                 extensions.check_install(extension_dir, self.paths.scriptorium_ext)
             except ValueError as e:
                 raise Stop(f"{e} Nothing was changed.", 2) from None
-        pre_state, pre_here, pre_legacy, pre_health = None, False, None, None
         if not join:
             pre_state = self._state()
             if pre_state.get("role") == "joined":
@@ -1264,18 +1300,12 @@ class Setup:
                                "Nothing was changed.", 2)
             else:
                 pre_here = self._engine_here(pre_state)
-                pre_legacy = find_legacy(self.paths)
-                _, _, pre_health = self._check_port_conflict(pre_state, pre_here, pre_legacy, port)
-                if not pre_here:
-                    self._check_fresh_engine_conflict()
+                if pre_here and port is not None:
+                    current_port = self._existing_port(pre_state)
+                    if port != current_port:
+                        raise Stop(f"This engine is already set up on port {current_port}, not {port}. "
+                                   "An existing engine keeps its port. Nothing was changed.", 2)
         self.keys.check()
-        if not join and pre_state.get("role") != "joined" and not pre_here:
-            pre_owner = self.keys.get("owner")
-            if not self._engine_here(self._state()):
-                if pre_health is not None:
-                    self._check_port_conflict(pre_state, pre_here, pre_legacy, port,
-                                              owner=pre_owner, have_owner=True)
-                self._check_fresh_engine_conflict(owner=pre_owner, have_owner=True)
         with self._locked():
             state = self._state()
             if join:
@@ -1321,6 +1351,11 @@ class Setup:
             if not _health_ok(health):
                 if here:
                     self._make_healthy(state, url, health)
+                elif health is not None:
+                    raise Stop(f"An Antechamber engine is already running at {url}, but this computer doesn't hold "
+                               "its owner credential, so it can't add a key here. Get a join code from the computer "
+                               f"that set it up ({run_command(['engine', 'code'])}), then run connect again with --join and the "
+                               "code.", 4)
                 else:
                     if not owner and self.interactive and where is None:
                         pick = self._ask_choice(
@@ -1492,19 +1527,27 @@ class Setup:
         self.say(NO_PRIVATE_ENGINE)
 
     def dry_run(self, app, port=None):
-        """What connect would move from an earlier install, said plainly. Reads files only: no keychain, no network,
-        no service, and nothing written."""
+        """What connect would move from an earlier install, said plainly. Reads files only (except when --port is
+        given, which also checks that the port is free): no keychain, no service changes, and nothing written."""
         parse_app(app)
         port = _validate_port(port)
         state = self._state()
+        here = self._engine_here(state)
         legacy = find_legacy(self.paths)
+        if port is not None:
+            if state.get("role") == "joined":
+                raise Stop("This computer joined an engine on another computer, so --port does not apply here. "
+                           "Nothing was changed.", 2)
+            self._check_port_conflict(state, here, legacy, port)
         self.say("Dry run: nothing was changed.")
         if not legacy:
             self.say("No earlier Antechamber settings (1.5.0 or before) were found on this computer, so there is "
                      "nothing to move.")
+            if port is not None and not here:
+                self.say(f"It would listen on port {port}.")
             return 0
         self.say(f"Found earlier settings: {', '.join(legacy.files)}. They would be left as they are.")
-        if self._engine_here(state):
+        if here:
             self.say("The engine is already set up here, so its stores stay as they are.")
         else:
             self.say("The new engine would carry these stores: " + (", ".join(legacy.store_ids()) or "none") + ".")

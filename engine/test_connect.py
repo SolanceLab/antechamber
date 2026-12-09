@@ -2438,6 +2438,322 @@ class ConfigEnvAndPort(Case):
         self.assertIn("Nothing was changed.", self.text())
         self.assertFalse(os.path.exists(alt_dir))
 
+    def test_existing_install_restarts_when_stuck_and_stops_only_on_clearly_foreign(self):
+        # Start an existing install with ANTECHAMBER_CONFIG unset
+        self.assertEqual(self.cli(["connect", "claude-code"]), 0, self.text())
+        restarts_before = self.world.restarts
+
+        class StuckHttp:
+            """Simulates a stuck process before restart, then delegates to the real FakeHttp once restarted."""
+            def __init__(self, inner, world, stuck_probe):
+                self.inner = inner
+                self.world = world
+                self.stuck_probe = stuck_probe
+                self.start_restarts = world.restarts
+
+            def probe(self, url, timeout=2):
+                if self.world.restarts == self.start_restarts:
+                    return self.stuck_probe
+                st, body = self.inner.get(url, timeout=timeout)
+                return st, body, st is not None
+
+            def get(self, url, timeout=2, headers=None):
+                if self.world.restarts == self.start_restarts:
+                    return self.stuck_probe[0], self.stuck_probe[1]
+                return self.inner.get(url, timeout=timeout, headers=headers)
+
+            def post(self, url, body, timeout=10, headers=None):
+                return self.inner.post(url, body, timeout=timeout, headers=headers)
+
+        # 1. Stuck engine returning 500 HTML: connect restarts it instead of stopping as foreign
+        self.out.clear()
+        http_500 = StuckHttp(self.http, self.world, (500, None, True))
+        rc = self.cli(["connect", "codex"], http=http_500)
+        self.assertEqual(rc, 0, self.text())
+        self.assertEqual(self.world.restarts, restarts_before + 1)
+        self.assertIn("restarting it", self.text())
+        self.assertIsNotNone(self.stored("codex"))
+
+        # 2. Stuck engine accepting TCP socket with HTTP timeout (probe returns (None, None, True)): restarts
+        restarts_before = self.world.restarts
+        self.out.clear()
+        http_sock = StuckHttp(self.http, self.world, (None, None, True))
+        rc = self.cli(["connect", "antigravity"], http=http_sock)
+        self.assertEqual(rc, 0, self.text())
+        self.assertEqual(self.world.restarts, restarts_before + 1)
+        self.assertIn("restarting it", self.text())
+        self.assertIsNotNone(self.stored("antigravity"))
+
+        # 3. Clearly foreign non-Antechamber 200 (JSON or HTML) stops with exit 4 and does not restart
+        restarts_before = self.world.restarts
+        for label, resp in (("json-200", (200, {"status": "up"}, True)), ("html-200", (200, None, True))):
+            with self.subTest(foreign=label):
+                self.out.clear()
+                rc = self.cli(["connect", "codex"], http=StuckHttp(self.http, self.world, resp))
+                self.assertEqual(rc, 4, self.text())
+                self.assertIn("something other than this engine", self.text())
+                self.assertIn("Nothing was changed.", self.text())
+                self.assertEqual(self.world.restarts, restarts_before)
+
+        # 4. Another Antechamber engine reporting a different config path stops with exit 4 and does not restart
+        other_cfg = os.path.join(self.tmp, "other-engine", "engine.toml")
+        self.out.clear()
+        rc = self.cli(["connect", "codex"],
+                      http=StuckHttp(self.http, self.world, (200, {"ok": True, "config": other_cfg}, True)))
+        self.assertEqual(rc, 4, self.text())
+        self.assertIn("something other than this engine", self.text())
+        self.assertIn("Nothing was changed.", self.text())
+        self.assertEqual(self.world.restarts, restarts_before)
+
+    def test_legacy_150_guard_fires_with_config_toml_health_and_port_flag(self):
+        class OldServiceHttp:
+            def __init__(self, responses):
+                self.responses = responses
+
+            def get(self, url, timeout=2, headers=None):
+                return self.responses.get(url, (None, None))
+
+            def post(self, url, body, timeout=10, headers=None):
+                return None, None
+
+        os.makedirs(self.paths.config_dir, exist_ok=True)
+        old_cfg = os.path.join(self.paths.config_dir, "config.toml")
+        old_notes = os.path.join(self.tmp, "old-150-notes")
+        os.makedirs(old_notes, exist_ok=True)
+        _write(old_cfg, f'[mcp]\nkey = "old"\n\n[[adapters.notes]]\nid = "n"\nfolder = {json.dumps(old_notes)}\n')
+
+        # 1.5.0 service reports its own config.toml path in /health on default port 8790
+        old_http = OldServiceHttp({LOCAL + "/health": (200, {"ok": True, "config": old_cfg})})
+
+        # 1. Unset env, default port: must raise OLD_SERVICE (not "Pick a free port")
+        self.out.clear()
+        rc = self.cli(["connect", "claude-code"], http=old_http)
+        self.assertEqual(rc, 4, self.text())
+        self.assertIn("An older Antechamber service (1.5.0 or before) is running at " + LOCAL, self.text())
+        self.assertNotIn("Pick a free port", self.text())
+        self.assertFalse(os.path.exists(self.paths.rooms))
+        self.assertEqual(self.world.installs, 0)
+
+        # 2. Unset env, explicit free --port 8791: must STILL raise OLD_SERVICE for the 1.5.0 service on 8790
+        self.out.clear()
+        rc = self.cli(["connect", "claude-code", "--port", "8791"], http=old_http)
+        self.assertEqual(rc, 4, self.text())
+        self.assertIn("An older Antechamber service (1.5.0 or before) is running at " + LOCAL, self.text())
+        self.assertFalse(os.path.exists(self.paths.rooms))
+        self.assertEqual(self.world.installs, 0)
+
+        # 3. Custom legacy port 9123 reporting config.toml, even with explicit free --port 8791: raises OLD_SERVICE
+        _write(old_cfg, f'[service]\nport = 9123\n\n[mcp]\nkey = "old"\n\n[[adapters.notes]]\nid = "n"\nfolder = {json.dumps(old_notes)}\n')
+        old_9123 = "http://127.0.0.1:9123"
+        old_http_9123 = OldServiceHttp({old_9123 + "/health": (200, {"ok": True, "config": old_cfg})})
+        self.out.clear()
+        rc = self.cli(["connect", "claude-code", "--port", "8791"], http=old_http_9123)
+        self.assertEqual(rc, 4, self.text())
+        self.assertIn("An older Antechamber service (1.5.0 or before) is running at " + old_9123, self.text())
+        self.assertFalse(os.path.exists(self.paths.rooms))
+        self.assertEqual(self.world.installs, 0)
+
+        # 4. Alternate ANTECHAMBER_CONFIG folder containing its own config.toml: guard fires there too
+        alt_dir = os.path.join(self.tmp, "alt-legacy")
+        os.makedirs(alt_dir, exist_ok=True)
+        alt_old = os.path.join(alt_dir, "config.toml")
+        _write(alt_old, f'[service]\nport = 9124\n\n[mcp]\nkey = "old"\n\n[[adapters.notes]]\nid = "n"\nfolder = {json.dumps(old_notes)}\n')
+        alt_env = {"ANTECHAMBER_CONFIG": os.path.join(alt_dir, "engine.toml")}
+        old_9124 = "http://127.0.0.1:9124"
+        self.out.clear()
+        rc = self.cli(["connect", "claude-code", "--port", "8792"],
+                      http=OldServiceHttp({old_9124 + "/health": (200, {"ok": True, "config": alt_old})}),
+                      environ=alt_env)
+        self.assertEqual(rc, 4, self.text())
+        self.assertIn("An older Antechamber service (1.5.0 or before) is running at " + old_9124, self.text())
+        self.assertFalse(os.path.exists(os.path.join(alt_dir, "rooms.json")))
+
+    def test_unset_env_overwrites_stale_owner_when_no_engine_here(self):
+        # Stale owner in keychain with no rooms.json, no engine.json, no service: v2.0.0 starts fresh and overwrites it
+        self.kc.set("owner", "ak_owner_stale_leftover")
+        self.assertEqual(self.cli(["connect", "claude-code"]), 0, self.text())
+        self.assertEqual(self.world.installs, 1)
+        new_owner = self.kc.get("owner")
+        self.assertNotEqual(new_owner, "ak_owner_stale_leftover")
+        self.assertTrue(self.reg().is_owner(new_owner))
+        self.assertIsNotNone(self.stored("claude-code"))
+
+    def test_unset_env_proceeds_when_same_config_engine_answers_with_owner(self):
+        # Engine is running with our own config and owner credential, but not `here` (e.g. rooms.json/state/plist missing)
+        self.assertEqual(self.cli(["connect", "claude-code"]), 0, self.text())
+        owner = self.kc.get("owner")
+        plist = connect.Launchd(self.paths, self.world.run, 501).file
+        os.unlink(plist)
+        os.unlink(self.paths.state)
+        os.unlink(self.paths.rooms)
+        self.assertTrue(self.world.running)
+
+        s = self.setup()
+        self.assertFalse(s._engine_here(s._state()))
+        # _check_port_conflict must NOT raise Stop or claim "another Antechamber engine"
+        chosen_port, url, health = s._check_port_conflict({}, False, None, None, owner=owner, have_owner=True)
+        self.assertEqual((chosen_port, url), (connect.DEFAULT_PORT, LOCAL))
+        self.assertTrue(health["ok"])
+
+        # connect proceeds straight to _register (as v2.0.0 did), never stopping with "another Antechamber engine"
+        called = []
+        with patch.object(connect.Setup, "_register", lambda self, *a, **kw: (called.append(a), 0)[1]):
+            self.out.clear()
+            rc = self.cli(["connect", "codex"])
+        self.assertEqual(rc, 0, self.text())
+        self.assertEqual(len(called), 1)
+        self.assertNotIn("another Antechamber engine", self.text())
+
+    def test_in_lock_stop_removes_newly_created_folder_and_lock(self):
+        # Brand-new nested ANTECHAMBER_CONFIG folder that does not exist yet
+        parent_dir = os.path.join(self.tmp, "brand-new-parent")
+        alt_dir = os.path.join(parent_dir, "child-engine")
+        alt_cfg = os.path.join(alt_dir, "engine.toml")
+        env = {"ANTECHAMBER_CONFIG": alt_cfg}
+
+        # Pre-existing owner credential stops inside _locked(): folder and connect.lock must be removed
+        kc = FakeKeychain()
+        kc.set("owner", "ak_owner_existing")
+        world = World()
+        self.out.clear()
+        rc = self.cli(["connect", "claude-code", "--port", "8791"], world=world, kc=kc, environ=env)
+        self.assertEqual(rc, 4, self.text())
+        self.assertIn("Nothing was changed.", self.text())
+        self.assertFalse(os.path.exists(alt_dir))
+        self.assertFalse(os.path.exists(parent_dir))
+
+        # Busy port checked inside _locked(): folder and connect.lock must also be removed
+        class BusyHttp:
+            def get(self, url, timeout=2, headers=None):
+                return (200, {"status": "foreign"}) if url.endswith(":8795/health") else (None, None)
+
+            def post(self, url, body, timeout=10, headers=None):
+                return None, None
+
+        self.out.clear()
+        rc = self.cli(["connect", "claude-code", "--port", "8795"], world=world, http=BusyHttp(),
+                      kc=FakeKeychain(), environ=env)
+        self.assertEqual(rc, 4, self.text())
+        self.assertIn("Nothing was changed.", self.text())
+        self.assertFalse(os.path.exists(alt_dir))
+        self.assertFalse(os.path.exists(parent_dir))
+
+        # If the folder already existed before connect, an in-lock stop keeps the existing folder
+        os.makedirs(alt_dir, exist_ok=True)
+        marker = os.path.join(alt_dir, "keep.txt")
+        _write(marker, "keep")
+        self.out.clear()
+        rc = self.cli(["connect", "claude-code", "--port", "8795"], world=world, http=BusyHttp(),
+                      kc=FakeKeychain(), environ=env)
+        self.assertEqual(rc, 4, self.text())
+        self.assertTrue(os.path.isdir(alt_dir))
+        self.assertEqual(_read(marker), "keep")
+
+    def test_http_probe_socket_fallback_and_connect_handling(self):
+        # Exercise Http.probe's raw-socket fallback without real network
+        http = connect.Http()
+        with patch.object(connect.Http, "get", return_value=(None, None)), \
+                patch("socket.create_connection") as mock_conn:
+            mock_conn.return_value.__enter__.return_value = object()
+            self.assertEqual(http.probe("http://127.0.0.1:8790/health", timeout=2), (None, None, True))
+            mock_conn.assert_called_once_with(("127.0.0.1", 8790), timeout=1)
+
+        with patch.object(connect.Http, "get", return_value=(None, None)), \
+                patch("socket.create_connection", side_effect=ConnectionRefusedError) as mock_conn:
+            self.assertEqual(http.probe("http://127.0.0.1:8790/health", timeout=0.5), (None, None, False))
+            mock_conn.assert_called_once_with(("127.0.0.1", 8790), timeout=0.5)
+
+        # End-to-end: a fresh install hitting a raw-socket-only listener (probe returns (None, None, True)) stops with 4
+        class RawSocketHttp:
+            def probe(self, url, timeout=2):
+                return (None, None, True) if url == LOCAL + "/health" else (None, None, False)
+
+            def get(self, url, timeout=2, headers=None):
+                return None, None
+
+            def post(self, url, body, timeout=10, headers=None):
+                return None, None
+
+        alt_dir = os.path.join(self.tmp, "raw-sock-fresh")
+        env = {"ANTECHAMBER_CONFIG": os.path.join(alt_dir, "engine.toml")}
+        world = World()
+        kc = FakeKeychain()
+        self.out.clear()
+        rc = self.cli(["connect", "claude-code"], world=world, http=RawSocketHttp(), kc=kc, environ=env)
+        self.assertEqual(rc, 4, self.text())
+        self.assertIn("8790", self.text())
+        self.assertIn("Nothing was changed.", self.text())
+        self.assertEqual(world.installs, 0)
+        self.assertFalse(os.path.exists(alt_dir))
+
+    def test_service_without_antechamber_config_does_not_match_alternate_dir(self):
+        # Install a service plist with no ANTECHAMBER_CONFIG env var
+        svc = connect.Launchd(self.paths, self.world.run, 501)
+        svc.install(connect.service_program(self.paths)[0], {"ANTECHAMBER_VERSION": connect.package_version()})
+        with open(svc.file, "rb") as f:
+            plist_before = f.read()
+
+        # Under default config (env unset): counts as ours (v2.0.0 behavior)
+        self.assertTrue(self.setup()._engine_here({}))
+
+        # Under an alternate ANTECHAMBER_CONFIG: must NOT count as ours, and connect stops without touching it
+        alt_dir = os.path.join(self.tmp, "alt-no-env-plist")
+        env = {"ANTECHAMBER_CONFIG": os.path.join(alt_dir, "engine.toml")}
+        alt_setup = self.setup(environ=env)
+        self.assertFalse(alt_setup._engine_here({}))
+        self.assertIsNotNone(alt_setup._service_other_config())
+        self.out.clear()
+        rc = self.cli(["connect", "claude-code", "--port", "8791"], environ=env)
+        self.assertEqual(rc, 4, self.text())
+        self.assertIn("Nothing was changed.", self.text())
+        self.assertFalse(os.path.exists(alt_dir))
+        with open(svc.file, "rb") as f:
+            self.assertEqual(f.read(), plist_before)
+
+    def test_connect_probes_health_only_once(self):
+        # Second connect on a running engine should probe /health only once (not pre-lock + in-lock)
+        self.assertEqual(self.cli(["connect", "claude-code"]), 0, self.text())
+        self.http.requests.clear()
+        self.assertEqual(self.cli(["connect", "codex"]), 0, self.text())
+        health_calls = [r for r in self.http.requests if r == ("GET", LOCAL + "/health")]
+        self.assertEqual(len(health_calls), 1)
+
+    def test_dry_run_with_port_reports_port_checks_busy_and_refuses_differing_port(self):
+        # 1. Free --port with no legacy says "It would listen on port N" and writes nothing
+        alt_dir = os.path.join(self.tmp, "dry-port-free")
+        env = {"ANTECHAMBER_CONFIG": os.path.join(alt_dir, "engine.toml")}
+        self.out.clear()
+        rc = self.cli(["connect", "claude-code", "--dry-run", "--port", "8791"], environ=env)
+        self.assertEqual(rc, 0, self.text())
+        self.assertIn("It would listen on port 8791.", self.text())
+        self.assertFalse(os.path.exists(alt_dir))
+
+        # 2. Busy --port is refused by dry run just like a real run
+        class BusyHttp:
+            def get(self, url, timeout=2, headers=None):
+                return (200, {"hello": "world"}) if url == "http://127.0.0.1:8795/health" else (None, None)
+
+            def post(self, url, body, timeout=10, headers=None):
+                return None, None
+
+        self.out.clear()
+        rc = self.cli(["connect", "claude-code", "--dry-run", "--port", "8795"], http=BusyHttp(), environ=env)
+        self.assertEqual(rc, 4, self.text())
+        self.assertIn("8795", self.text())
+        self.assertIn("Nothing was changed.", self.text())
+        self.assertFalse(os.path.exists(alt_dir))
+
+        # 3. Existing engine on 8791 refuses a dry run with differing --port 8792
+        url = "http://127.0.0.1:8791"
+        http = FakeHttp({url: (self.world, self.paths)}, ollama=None)
+        self.assertEqual(self.cli(["connect", "claude-code", "--port", "8791"], http=http), 0, self.text())
+        self.out.clear()
+        rc = self.cli(["connect", "codex", "--dry-run", "--port", "8792"], http=http)
+        self.assertEqual(rc, 2, self.text())
+        self.assertIn("8791", self.text())
+        self.assertIn("8792", self.text())
+        self.assertIn("Nothing was changed.", self.text())
+
 
 if __name__ == "__main__":
     unittest.main()
