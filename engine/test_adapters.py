@@ -13,6 +13,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 from unittest import mock
 
@@ -355,7 +356,15 @@ class Embedders(unittest.TestCase):
         self.assertTrue(e.is_local)
         self.assertEqual(len(e.embed_batch(["a", "b", "c"])), 3)
         self.assertEqual([c[0] for c in s.calls], ["/api/embed", "/api/embed"])   # batches of 2
-        self.assertEqual(s.calls[0][1], {"model": "m", "input": ["a", "b"]})
+        self.assertEqual(s.calls[0][1], {"model": "m", "input": ["a", "b"], "dimensions": 3})
+        s2 = self.serve(lambda p, b, h: (200, {"embeddings": [[1.0, 0.0, 0.0]] * len(b["input"])}, None))
+        e2 = embedders.from_config({"embedder": {"backend": "ollama", "url": s2.url + "/api/embed", "model": "m",
+                                                 "dims": 3}})
+        e2.embed("a")
+        self.assertEqual(s2.calls[0][1]["dimensions"], 3)          # dims set: the model is asked for that size
+        e3 = embedders.OllamaEmbedder({"url": s2.url, "model": "m", "dims": 3})
+        e3.dims = 0                                                # no size configured: nothing is asked
+        self.assertNotIn("dimensions", e3._body(["a"]))
 
     def test_openai_backend_with_key_and_order(self):
         os.environ["TEST_EMBED_KEY"] = "k-123"
@@ -529,6 +538,74 @@ class Degraded(TempDirCase):
         got = shelf.search(c)
         self.assertEqual(got[0]["section"], "Rear wheel")
         self.assertEqual(adapters.degraded(c), ["n"])
+
+
+class WrongSize(embedders.HashEmbedder):
+    """Settings say 64 numbers; the model answers with 32."""
+    def probe(self, timeout=None):
+        return 32
+
+
+class SizeAndEmbeddingHealth(TempDirCase):
+    def shelf(self, emb):
+        cfg = {"_config_dir": self.tmp, "index": {"dir": self.tmp},
+               "adapters": {"notes": [{"id": "n", "folder": os.path.join(FIX, "notes")}]}}
+        [shelf] = notes.from_config(cfg, emb)
+        return shelf
+
+    def test_probe_length_mismatch_blocks_vectors_and_searches_by_words(self):
+        shelf = self.shelf(WrongSize(64))
+        shelf.index.refresh()
+        st = shelf.index.embedding_status()
+        self.assertFalse(st["ok"])
+        self.assertIn("returns 32 numbers; the settings expect 64", st["error"])
+        self.assertIn("change dims or the model", st["error"])
+        with shelf.index._db() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM passages WHERE vec IS NOT NULL").fetchone()[0], 0)
+        c = ctx("derailleur cable")
+        self.assertEqual(shelf.search(c)[0]["section"], "Rear wheel")
+        self.assertEqual(adapters.degraded(c), ["n"])
+        import recall_service, antechamber_recall
+        with mock.patch.object(antechamber_recall, "PUBLIC_SHELVES", [shelf]):
+            self.assertFalse(recall_service._embedding_health()["ok"])
+
+    def test_pgvector_shelf_with_matching_probe_becomes_ready(self):
+        import recall_service, antechamber_recall
+        emb = types.SimpleNamespace(dims=3, probe=lambda: 3)
+        shelf = types.SimpleNamespace(name="pg", index=pgvector._SizeStatus(emb))
+        with mock.patch.object(antechamber_recall, "PUBLIC_SHELVES", [shelf]), \
+                mock.patch.object(recall_service, "REFRESHED", set()), \
+                mock.patch.object(recall_service, "REFRESH_ERRORS", set()):
+            recall_service._note_round(adapters.refresh_all([shelf]))
+            self.assertTrue(recall_service.public_ready())
+
+    def test_health_names_only_the_shelves_that_failed(self):
+        import recall_service, antechamber_recall
+        good = types.SimpleNamespace(name="good", index=types.SimpleNamespace(embedding_status=lambda: {"ok": True}))
+        bad = types.SimpleNamespace(name="bad", index=types.SimpleNamespace(
+            embedding_status=lambda: {"ok": False, "error": "down"}))
+        with mock.patch.object(antechamber_recall, "PUBLIC_SHELVES", [good, bad]):
+            h = recall_service._embedding_health()
+        self.assertEqual((h["failed_shelves"], h["shelves"]), (["bad"], 2))
+
+    def test_all_items_failed_is_reported_and_partial_counts(self):
+        emb = FailingEmbedder()
+        emb.fail = True
+        shelf = self.shelf(emb)
+        shelf.index.refresh()
+        st = shelf.index.embedding_status()
+        self.assertFalse(st["ok"])
+        self.assertIn("embedder down", st["error"])
+        import recall_service, antechamber_recall
+        with mock.patch.object(antechamber_recall, "PUBLIC_SHELVES", [shelf]):
+            h = recall_service._embedding_health()
+        self.assertEqual(h["ok"], False)
+        self.assertIn("embedder down", h["error"])
+        emb.fail = False
+        shelf.index.refresh()
+        self.assertEqual(shelf.index.embedding_status(), {"ok": True})
+        shelf.index.embed_partial = (2, 5)
+        self.assertEqual(shelf.index.embedding_status()["failed"], 2)
 
 
 # ---------------------------------------------------------------------------------------------- stranger
@@ -713,7 +790,7 @@ class ReviewFixes(TempDirCase):
         self.assertEqual(base, fp("http://LOCALHOST:8080/v1/"))
         for url in ("http://localhost:8080/other/v1", "http://localhost:9090/v1", "https://localhost:8080/v1"):
             self.assertNotEqual(fp(url), base, url)
-        self.assertNotEqual(fp("http://localhost:8080/v1", send_dimensions=True), base)
+        self.assertEqual(fp("http://localhost:8080/v1", send_dimensions=False), base)
         e1 = embedders.OpenAIEmbedder({"url": "http://localhost:8080/v1", "model": "m", "dims": 4})
         e2 = embedders.OpenAIEmbedder({"url": "http://localhost:8080/other/v1", "model": "m", "dims": 4})
         i1 = ix.Index(os.path.join(self.tmp, "a.sqlite"), {"r": 1}, e1, dict, lambda p: [])

@@ -191,6 +191,13 @@ class Embedder:
     def fingerprint(self):
         return {"backend": self.backend, "model": self.model, "dims": self.dims}
 
+    PROBE_TEXT = "antechamber size check"
+
+    def probe(self, timeout=None):
+        """How many numbers the model returns for one short text (None when it gives no vector)."""
+        v = self.embed_batch([self.PROBE_TEXT], timeout=timeout)[0]
+        return len(v)
+
     def query(self, text, timeout=10.0):
         with self._qlock:            # one call per question; the others wait for its answer
             hit = self._qcache.get(text)
@@ -218,7 +225,7 @@ class _HTTPEmbedder(Embedder):
         self.dims = int(cfg.get("dims") or cfg.get("dimensions") or 0)
         self.timeout = float(cfg.get("timeout", 30))
         self.batch_size = max(1, int(cfg.get("batch_size", 32)))
-        self.send_dims = bool(cfg.get("send_dimensions", False))
+        self.send_dims = True   # dims is required, so the model is always asked for that size (the old send_dimensions switch is ignored)
         if not self.model:
             raise ConfigError("[embedder] model is missing")
         if self.dims <= 0:
@@ -239,6 +246,18 @@ class _HTTPEmbedder(Embedder):
         return {"backend": self.backend, "model": self.model, "dims": self.dims, "send_dimensions": self.send_dims,
                 "endpoint": {"scheme": scheme.lower(), "host": host.lower(), "port": port,
                              "path": path.rstrip("/") or "/", "query": query}}
+
+    def _body(self, texts):
+        body = {"model": self.model, "input": texts}
+        if self.send_dims and self.dims > 0:
+            body["dimensions"] = self.dims
+        return body
+
+    def probe(self, timeout=None):
+        vecs = self._call([self.PROBE_TEXT], timeout or self.timeout)
+        if not isinstance(vecs, list) or not vecs or not isinstance(vecs[0], list):
+            raise EmbedError("embedder returned no vector for the size check")
+        return len(vecs[0])
 
     def embed_batch(self, texts, timeout=None):
         out = []
@@ -263,9 +282,7 @@ class OllamaEmbedder(_HTTPEmbedder):
         self.endpoint = base + "/api/embed"
 
     def _call(self, texts, timeout):
-        body = {"model": self.model, "input": texts}
-        if self.send_dims:
-            body["dimensions"] = self.dims
+        body = self._body(texts)
         hdr = {"Authorization": "Bearer " + self.key} if self.key else {}
         r = post_json(self.endpoint, body, hdr, timeout, self.max_bytes, allow_local=self.allow_local, what="embedder", allow_loopback=True)
         v = r.get("embeddings") if isinstance(r, dict) else None
@@ -285,9 +302,7 @@ class OpenAIEmbedder(_HTTPEmbedder):
         self.endpoint = base + "/embeddings"
 
     def _call(self, texts, timeout):
-        body = {"model": self.model, "input": texts}
-        if self.send_dims:
-            body["dimensions"] = self.dims
+        body = self._body(texts)
         hdr = {"Authorization": "Bearer " + self.key} if self.key else {}
         r = post_json(self.endpoint, body, hdr, timeout, self.max_bytes, allow_local=self.allow_local, what="embedder", allow_loopback=True)
         data = r.get("data") if isinstance(r, dict) else None

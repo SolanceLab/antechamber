@@ -84,6 +84,10 @@ class Index:
         self._mem_lock = threading.Lock()
         self._mem = None                  # (generation, ids, matrix or list of vectors)
         self.clock = time.time            # when a session id is first indexed (sessions_seen)
+        self.size_error = None            # set when the model's vector length differs from the settings' dims
+        self.embed_error = None           # set when a refresh embedded none of its items
+        self.embed_partial = None         # (failed, total) when only some items failed
+        self._emb = {"tried": 0, "ok": 0, "error": None}
         d = os.path.dirname(os.path.abspath(path)) or "."
         os.makedirs(d, mode=0o700, exist_ok=True)   # the index holds people's private text: owner-only
         try:
@@ -168,7 +172,48 @@ class Index:
         finally:
             lock.close()
 
+    def _probe(self):
+        """Embed one short text; a vector of the wrong length means no vectors are written (words only)."""
+        self.size_error = None
+        if self.embedder is None:
+            return
+        try:
+            n = self.embedder.probe()
+        except Exception as e:        # unreachable now: the normal embed path reports it per item
+            log.warning("index %s: size check could not run (%s)", self.path, e)
+            return
+        if n != self.embedder.dims:
+            self.size_error = (f"the embedding model returns {n} numbers; the settings expect {self.embedder.dims}; "
+                               f"change dims or the model")
+            log.warning("index %s: %s; indexing by words only", self.path, self.size_error)
+
+    def embedding_status(self):
+        """{"ok": bool, "error": str?, "failed": n?, "total": n?} for this index's vectors; None without an embedder."""
+        if self.embedder is None:
+            return None
+        if self.size_error:
+            return {"ok": False, "error": self.size_error}
+        if self.embed_error:
+            return {"ok": False, "error": self.embed_error}
+        if self.embed_partial:
+            f, t = self.embed_partial
+            return {"ok": True, "failed": f, "total": t, "error": f"{f} of {t} items could not be embedded"}
+        return {"ok": True}
+
     def _refresh(self):
+        self._probe()
+        self._emb = {"tried": 0, "ok": 0, "error": None}
+        try:
+            return self._refresh_files()
+        finally:
+            e = self._emb
+            self.embed_error, self.embed_partial = None, None
+            if e["tried"] and e["ok"] == 0:
+                self.embed_error = f"embedding failed for all {e['tried']} items ({e['error']})"
+            elif e["tried"] and e["ok"] < e["tried"]:
+                self.embed_partial = (e["tried"] - e["ok"], e["tried"])
+
+    def _refresh_files(self):
         stats = {"added": 0, "changed": 0, "removed": 0, "unchanged": 0, "failed": 0, "embed_failed": 0, "retaken": 0}
         want = self.candidates()
         with self._db() as db:
@@ -278,8 +323,8 @@ class Index:
         for p in keep:
             p["tsha"] = hashlib.sha256(p["text"].encode()).hexdigest()
         # vectors first, outside the write: reuse a stored vector for text we already embedded
-        embedded, vecs = 1, [None] * len(keep)
-        if self.embedder is not None and keep:
+        embedded, vecs = (0 if self.size_error else 1), [None] * len(keep)
+        if self.embedder is not None and keep and not self.size_error:
             dims = self.embedder.dims
             known = {}
             shas = list({p["tsha"] for p in keep})
@@ -293,11 +338,14 @@ class Index:
                 if p["tsha"] in known:
                     vecs[i] = known[p["tsha"]]
             if need:
+                self._emb["tried"] += len(need)
                 try:
                     out = self.embedder.embed_batch([keep[i]["text"] for i in need])
                     for i, v in zip(need, out):
                         vecs[i] = pack(clean_vector(v, dims))
+                    self._emb["ok"] += len(need)
                 except (EmbedError, OSError, ValueError) as e:
+                    self._emb["error"] = str(e)[:200]
                     prev = db.execute("SELECT embedded FROM files WHERE path=?", (path,)).fetchone()
                     if prev is not None and prev[0]:
                         raise EmbedError(f"embedding failed ({e})")   # last good vectors stay
@@ -617,7 +665,9 @@ def local_shelf(iid, index, embedder, to_item, limit=20, keyword_ids=None):
     def search(ctx):
         q = getattr(ctx, "q", "") or ""
         qvec = None
-        if embedder is not None:
+        if embedder is not None and getattr(index, "size_error", None):
+            mark_degraded(ctx, iid)           # vectors are off until the size is fixed: words only
+        elif embedder is not None:
             try:
                 qvec = embedder.query(q)
             except Exception as e:                    # words still answer; recall reports `degraded`

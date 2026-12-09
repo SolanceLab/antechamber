@@ -71,6 +71,8 @@ class World:
     def run(self, cmd):
         with self.lock:
             self.cmds.append(cmd)
+            if "print" in cmd:
+                return 0 if self.running else 1      # launchctl print: the job is gone once it is stopped
             if "bootstrap" in cmd or ("enable" in cmd and "--now" in cmd):
                 self.installs += 1
                 self.running = True
@@ -2753,6 +2755,96 @@ class ConfigEnvAndPort(Case):
         self.assertIn("8791", self.text())
         self.assertIn("8792", self.text())
         self.assertIn("Nothing was changed.", self.text())
+
+
+class LaunchdRestartRace(unittest.TestCase):
+    """bootout returns before the old job is gone: bootstrap waits until `launchctl print` fails."""
+
+    def setUp(self):
+        self.tmp = self.enterContext(tempfile.TemporaryDirectory())
+        self.paths = connect.Paths(self.tmp)
+        self.cmds, self.naps = [], []
+        self.print_ok_polls = 0           # `print` keeps succeeding for this many polls
+        self.bootstrap_fails = 0          # `bootstrap` is refused this many times
+
+    def run_cmd(self, cmd):
+        self.cmds.append(cmd)
+        if "print" in cmd:
+            if self.print_ok_polls > 0:
+                self.print_ok_polls -= 1
+                return 0
+            return 113
+        if "bootstrap" in cmd and self.bootstrap_fails > 0:
+            self.bootstrap_fails -= 1
+            return 5
+        return 0
+
+    def svc(self):
+        return connect.Launchd(self.paths, self.run_cmd, 501, sleep=self.naps.append)
+
+    def names(self):
+        return [c[1] for c in self.cmds]
+
+    def test_bootstrap_only_after_the_old_job_is_gone(self):
+        self.print_ok_polls = 3
+        self.svc().install(["python3", "/x/engine.py"], {})
+        names = self.names()
+        self.assertEqual(names, ["bootout", "print", "print", "print", "print", "bootstrap"])
+        self.assertEqual(self.naps, [0.25] * 3)
+
+    def test_one_refused_bootstrap_is_retried_after_a_second(self):
+        self.bootstrap_fails = 1
+        self.svc().install(["python3", "/x/engine.py"], {})
+        self.assertEqual(self.names().count("bootstrap"), 2)
+        self.assertIn(1, self.naps)
+
+    def test_still_refused_raises_the_existing_stop(self):
+        self.bootstrap_fails = 5
+        with self.assertRaises(connect.Stop) as cm:
+            self.svc().install(["python3", "/x/engine.py"], {})
+        self.assertIn("launchctl bootstrap failed", str(cm.exception))
+        self.assertEqual(self.names().count("bootstrap"), 2)
+
+    def test_restart_fallback_waits_too(self):
+        real = self.run_cmd
+        def run(cmd):
+            if "kickstart" in cmd:
+                self.cmds.append(cmd)
+                return 113
+            return real(cmd)
+        self.print_ok_polls = 2
+        connect.Launchd(self.paths, run, 501, sleep=self.naps.append).restart()
+        self.assertEqual(self.names(), ["kickstart", "print", "print", "print", "bootstrap"])
+
+    def test_status_line_says_when_vectors_are_not_made(self):
+        said = []
+        fake = types.SimpleNamespace(say=said.append)
+        connect.Setup._say_embedding(fake, {"ok": True, "embedding": {"ok": False, "error": "model returns 32 numbers"}})
+        connect.Setup._say_embedding(fake, {"ok": True, "embedding": {"ok": True, "failed": 2, "total": 9}})
+        connect.Setup._say_embedding(fake, {"ok": True})
+        self.assertEqual(len(said), 2)
+        self.assertIn("not working (model returns 32 numbers)", said[0])
+        self.assertIn("2 of 9", said[1])
+
+    def test_status_line_names_only_failed_shelves_when_others_work(self):
+        said = []
+        fake = types.SimpleNamespace(say=said.append)
+        connect.Setup._say_embedding(fake, {"embedding": {"ok": False, "error": "down", "failed_shelves": ["notes"],
+                                                          "shelves": 2}})
+        self.assertIn("notes", said[0])
+        self.assertNotIn("Search is using words only", said[0])
+        said.clear()
+        connect.Setup._say_embedding(fake, {"embedding": {"ok": False, "error": "down", "failed_shelves": ["a", "b"],
+                                                          "shelves": 2}})
+        self.assertIn("Search is using words only", said[0])
+
+    def test_status_line_does_not_promise_words_for_a_meaning_only_shelf(self):
+        said = []
+        fake = types.SimpleNamespace(say=said.append)
+        connect.Setup._say_embedding(fake, {"embedding": {"ok": False, "error": "size", "failed_shelves": ["papers"],
+                                                          "no_words_shelves": ["papers"], "shelves": 2}})
+        self.assertIn("unavailable on these shelves: papers", said[0])
+        self.assertNotIn("words only", said[0])
 
 
 if __name__ == "__main__":

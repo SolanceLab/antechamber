@@ -140,11 +140,43 @@ def _note_round(results):
             REFRESH_ERRORS.add(name)
 
 
+def _embedding_health():
+    """Whether the vectors are being made: None when no shelf embeds; else {"ok", "error"?, "failed"?, "total"?}."""
+    sts, names = [], []
+    for s in antechamber_recall.PUBLIC_SHELVES:
+        ix = getattr(s, "index", None)
+        st = ix.embedding_status() if ix is not None and hasattr(ix, "embedding_status") else None
+        if st is not None:
+            sts.append(st)
+            names.append(s.name)
+    if not sts:
+        return None
+    bad = [st for st in sts if not st["ok"]]
+    part = [st for st in sts if st["ok"] and st.get("failed")]
+    out = {"ok": not bad}
+    if bad:
+        out["error"] = bad[0]["error"]
+        out["failed_shelves"] = [n for n, st in zip(names, sts) if not st["ok"]]
+        out["shelves"] = len(sts)
+        nw = [n for n, st in zip(names, sts) if not st["ok"] and st.get("words_fallback") is False]
+        if nw:
+            out["no_words_shelves"] = nw      # failed shelves with no word search to fall back on
+    if part:
+        f, t = sum(st["failed"] for st in part), sum(st["total"] for st in part)
+        out["failed"], out["total"] = f, t
+        if not bad:
+            out["error"] = f"{f} of {t} items could not be embedded"
+    return out
+
+
 def route_health(h, qs):
     indexing = public_indexing()
     d={"ok":C.LOADED and bool(antechamber_recall.SHELVES) and public_ready() and _extensions_ready(),
        "indexing":indexing,
        "config":C.PATH if C.LOADED else "MISSING"}
+    emb = _embedding_health()
+    if emb is not None:
+        d["embedding"] = emb
     for hook in HOOKS["health_extra"]:
         d.update(hook())
     return h._send(200,d)

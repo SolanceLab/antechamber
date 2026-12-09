@@ -177,7 +177,7 @@ class Forwarder(Base):
         env = {"ANTECHAMBER_APP": "claude-code"}
         url = self.engine.url
         self.engine.close()               # nothing answers at the stored address
-        svc = K.Launchd(K.Paths(self.home), lambda cmd: 0, 501)
+        svc = K.Launchd(K.Paths(self.home), lambda cmd: 1 if "print" in cmd else 0, 501)
         svc.install(*K.service_program(K.Paths(self.home)))
         ran = []
         out, err = self.run_mcp([CALL], env, self.keys_for(), run=lambda cmd: ran.append(cmd) or 0)
@@ -378,7 +378,7 @@ class Sessions(Base):
         return out.getvalue()
 
     def service(self):
-        svc = K.Launchd(K.Paths(self.home), lambda cmd: 0, 501)
+        svc = K.Launchd(K.Paths(self.home), lambda cmd: 1 if "print" in cmd else 0, 501)
         svc.install(*K.service_program(K.Paths(self.home)))
 
     def claims(self, http):
@@ -714,7 +714,7 @@ class PinnedCommands(unittest.TestCase):
 class ServiceSyncAndAutoRecallProbes(Base):
     def test_connector_rewrites_on_missing_program_and_changed_version_not_when_unchanged(self):
         paths = K.Paths(self.home)
-        svc = K.Launchd(paths, lambda cmd: 0, 501)
+        svc = K.Launchd(paths, lambda cmd: 1 if "print" in cmd else 0, 501)
         svc.install(*K.service_program(paths))
         conn = X.resolve({"ANTECHAMBER_APP": "claude-code"}, self.home, self.keys_for())
 
@@ -743,7 +743,7 @@ class ServiceSyncAndAutoRecallProbes(Base):
 
     def test_connector_never_downgrades_newer_or_equal_different_path_and_logs_once(self):
         paths = K.Paths(self.home)
-        svc = K.Launchd(paths, lambda cmd: 0, 501)
+        svc = K.Launchd(paths, lambda cmd: 1 if "print" in cmd else 0, 501)
         env = {"ANTECHAMBER_APP": "claude-code"}
 
         # Newer installed engine (9.9.9) with existing program files: left alone, logged once

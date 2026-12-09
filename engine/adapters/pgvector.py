@@ -76,6 +76,30 @@ def build_query(inst, sql):
         cols=sql.SQL(", ").join(cols), tbl=tbl, vec=vec, id=sql.Identifier(inst["id_col"]))
 
 
+class _SizeStatus:
+    """Start-up size check for a store with no local index: embed one short text once, and keep the verdict
+    for /health. An embedder that cannot be reached is left to the normal search path to report."""
+    def __init__(self, embedder):
+        self.embedder, self.size_error = embedder, None
+        try:
+            n = embedder.probe()
+        except Exception:
+            return
+        if n != embedder.dims:
+            self.size_error = (f"the embedding model returns {n} numbers; the settings expect {embedder.dims}; "
+                               f"change dims or the model")
+
+    def refresh(self):
+        # nothing to build here, but the check has run: the shelf counts as ready (a size problem is
+        # reported through embedding_status, not by holding /health at "indexing")
+        return {"checked": True}
+
+    def embedding_status(self):
+        if self.size_error:
+            return {"ok": False, "error": self.size_error, "words_fallback": False}   # meaning only: no word search here
+        return {"ok": True}
+
+
 def from_config(cfg, embedder=None):
     insts = ((cfg or {}).get("adapters") or {}).get("pgvector") or []
     if not insts:
@@ -114,7 +138,11 @@ def from_config(cfg, embedder=None):
             raise embedders.ConfigError(f"[[adapters.pgvector]] {iid}: column {inst['vec_col']} holds {got[0][0]}-"
                                         f"dimension vectors but [embedder] dims is {embedder.dims}")
 
-        def search(ctx, run=run, query=query, limit=limit, iid=iid, name=name):
+        status = _SizeStatus(embedder)
+
+        def search(ctx, run=run, query=query, limit=limit, iid=iid, name=name, status=status):
+            if status.size_error:
+                raise PgvectorError(status.size_error)
             qvec = embedder.query(getattr(ctx, "q", ""))     # no fallback: a meaning-only store
             lit = "[" + ",".join(repr(float(x)) for x in qvec) + "]"
             out = []
@@ -125,6 +153,8 @@ def from_config(cfg, embedder=None):
                             "kind": "item", "_ns": iid})
             return out
 
-        shelves.append(FnShelf(iid, search, iid, "id"))
+        shelf = FnShelf(iid, search, iid, "id")
+        shelf.index = status
+        shelves.append(shelf)
     return shelves
 

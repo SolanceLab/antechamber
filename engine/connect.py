@@ -487,8 +487,9 @@ def _health_ok(health):
 class Launchd:
     name = "launchd user agent"
 
-    def __init__(self, paths, run, uid):
+    def __init__(self, paths, run, uid, sleep=None):
         self.paths, self.run, self.uid = paths, run, uid
+        self.sleep = sleep or time.sleep
         self.file = os.path.join(paths.home, "Library", "LaunchAgents", LABEL + ".plist")
 
     def installed(self):
@@ -523,16 +524,36 @@ class Launchd:
                            "StandardOutPath": log, "StandardErrorPath": log}, f)
         os.replace(tmp, self.file)
         self.run(["launchctl", "bootout", f"gui/{self.uid}/{LABEL}"])        # an old copy, if one is loaded
-        if self.run(["launchctl", "bootstrap", f"gui/{self.uid}", self.file]):
+        self._wait_gone()
+        if self._bootstrap():
             raise Stop("macOS refused to start the engine's background service (launchctl bootstrap failed).")
+
+    def _wait_gone(self, sleep=None, tries=40, pause=0.25):
+        """bootout returns before the old job is fully removed: wait (up to ~10 s) until launchctl no longer knows it."""
+        sleep = sleep or self.sleep
+        for _ in range(tries):
+            if self.run(["launchctl", "print", f"gui/{self.uid}/{LABEL}"]):
+                return True
+            sleep(pause)
+        return False
+
+    def _bootstrap(self):
+        """launchctl bootstrap; if refused, wait 1 s and try once more. Non-zero when still refused."""
+        cmd = ["launchctl", "bootstrap", f"gui/{self.uid}", self.file]
+        if not self.run(cmd):
+            return 0
+        self.sleep(1)
+        return self.run(cmd)
 
     def restart(self):
         if self.run(["launchctl", "kickstart", "-k", f"gui/{self.uid}/{LABEL}"]):
-            if self.run(["launchctl", "bootstrap", f"gui/{self.uid}", self.file]):
+            self._wait_gone()
+            if self._bootstrap():
                 raise Stop("macOS refused to restart the engine's background service.")
 
     def remove(self):
         self.run(["launchctl", "bootout", f"gui/{self.uid}/{LABEL}"])
+        self._wait_gone()
         with contextlib.suppress(FileNotFoundError):
             os.unlink(self.file)
 
@@ -895,7 +916,7 @@ class Setup:
         run = run or _real_run
         uid = os.getuid() if uid is None and hasattr(os, "getuid") else uid
         if self.system == "darwin":
-            self.service = Launchd(self.paths, run, uid)
+            self.service = Launchd(self.paths, run, uid, sleep=sleep)
         elif self.system.startswith("linux"):
             self.service = Systemd(self.paths, run, uid)
         else:
@@ -1955,6 +1976,28 @@ class Setup:
         self.say("The new room can't see your private facts until you switch it on.")
         return 0
 
+    def _say_embedding(self, health):
+        emb = health.get("embedding") if isinstance(health, dict) else None
+        if not isinstance(emb, dict):
+            return
+        if emb.get("ok") is False:
+            bad = emb.get("failed_shelves") or []
+            nw = [n for n in (emb.get("no_words_shelves") or []) if n in bad]
+            words = [n for n in bad if n not in nw]
+            mixed = bool(bad) and len(bad) < int(emb.get("shelves") or 0)
+            tail = ""
+            if nw:
+                tail += f" Search by meaning is unavailable on these shelves: {', '.join(nw)}."
+            if words and (mixed or nw):
+                tail += f" These shelves use words only: {', '.join(words)}."
+            elif not mixed and not nw:
+                tail = " Search is using words only."
+            self.say(f"Search by meaning: not working ({emb.get('error') or 'embedding failed'})." + tail)
+            if emb.get("failed"):
+                self.say(f"Search by meaning: {emb['failed']} of {emb.get('total')} items on other shelves could not be embedded.")
+        elif emb.get("failed"):
+            self.say(f"Search by meaning: {emb['failed']} of {emb.get('total')} items could not be embedded.")
+
     def engine_status(self):
         """Show whether the engine is running, its port and its indexing state."""
         state = self._state()
@@ -1966,6 +2009,7 @@ class Setup:
                 return 1
             if health.get("ok") is True:
                 self.say(f"Joined engine at {url} is running (ready, indexing: done).")
+                self._say_embedding(health)
                 return 0
             if health.get("indexing") is True:
                 self.say(f"Joined engine at {url} is running (indexing: in progress).")
@@ -1996,6 +2040,7 @@ class Setup:
             ok = False
         if health.get("config"):
             self.say(f"Settings: {health['config']}")
+        self._say_embedding(health)
         return 0 if ok else 1
 
     # ---- owner store commands
