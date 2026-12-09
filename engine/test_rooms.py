@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+import access
 import adapters
 import antechamber_recall as recall
 import mcp_http
@@ -469,9 +470,10 @@ class EnginePaths(unittest.TestCase):
         self.enterContext(patch.dict(mcp_http.C._d["rooms"], sealed_probes_per_hour=1000))
         probes = [f"probe{i}" for i in range(500)]
         vis = Visibility(recall.SHELVES.values(), None, self.reg.identify(room["key"]))
-        for words, expected in (("garnet drawer", 0.75), ("garnet marmalade", 0.25)):
+        # The marker's match now comes from the ranked search (recall decides it) and is passed in; the coin is unchanged.
+        for words, matched, expected in (("garnet drawer", True, 0.75), ("garnet marmalade", False, 0.25)):
             with self.subTest(words=words):
-                rate = sum(vis.room.spend_sealed_probe() and vis.sealed_marker(f"{words} {probe}")
+                rate = sum(vis.room.spend_sealed_probe() and vis.sealed_marker(f"{words} {probe}", matched)
                            for probe in probes) / len(probes)
                 self.assertAlmostEqual(rate, expected, delta=0.09)
 
@@ -519,18 +521,18 @@ class EnginePaths(unittest.TestCase):
         for (room, words, _), word in zip(attempts[:2], ("notebookonly", "chatonly")):
             self.assertEqual((room, words), (room_id, {"astrolabes", "garnet", word}))
 
-    def test_every_coin_bucket_runs_visible_rarity_and_private_match(self):
-        vis = Visibility(recall.SHELVES.values(), None, self.reg.identify(self.barred["key"]))
-        index = recall.SHELVES["history"].index
+    def test_every_coin_bucket_runs_the_same_second_ranking(self):
+        # Replaces the rare-word hunt check: whatever the coin says, the marker work is one extra fusion.
+        key = self.barred["key"]
+        real = recall._fuse
         for bucket in (0, 1, 2, 3, None):
-            for query, matched in (("crystal lanterns", True), ("crystal zeppelin", False)):
+            for query, matched in (("crystal lanterns", True), ("zqxmadeup xyzunknown", False)):
                 with (self.subTest(bucket=bucket, query=query),
-                      patch.object(index, "term_frequencies", wraps=index.term_frequencies) as frequencies,
-                      patch.object(vis, "_hidden_chat_matches", wraps=vis._hidden_chat_matches) as private_match,
+                      patch.object(recall, "_fuse", wraps=real) as fuse,
                       patch.object(rooms.Registry, "_sealed_coin", return_value=bucket)):
-                    self.assertEqual(vis.sealed_marker(query), bucket == 0 or (bucket in (1, 2) and matched))
-                    frequencies.assert_called_once()
-                    private_match.assert_called_once_with(set(query.split()))
+                    out = recall.recall(query, room=self.reg.identify(key), shelves=["history"], solo=True)
+                    self.assertEqual(fuse.call_count, 2)
+                    self.assertEqual("sealed" in out, bucket == 0 or (bucket in (1, 2) and matched))
 
     def test_a_single_distinct_content_word_spends_a_probe_but_never_marks(self):
         room_id = self.barred["room"]["id"]
@@ -563,36 +565,29 @@ class EnginePaths(unittest.TestCase):
             self.text(key, "recall", query="zqxmadeup xyzunknown")
             read.assert_called_once()
 
-    def test_rare_words_must_match_the_same_fact(self):
+    def test_a_private_fact_that_ranks_marks_whatever_words_it_shares(self):
+        # Replaces the rare-word rule (two rare words in one fact): the marker now follows the ranked search, so a
+        # private fact that would win a seat marks the answer; the coin still sees the full word sets.
         self.doc["facts"][0]["private"] = True
         self.notebook.write_text(json.dumps(self.doc), encoding="utf-8")
         with patch.object(rooms.Registry, "_sealed_coin", return_value=1) as coin:
             for query in ("garnet astrolabes", "garnet zeppelin"):
-                self.assertNotIn(SEALED_MARKER, self.text(self.barred["key"], "recall", query=query))
+                self.assertIn(SEALED_MARKER, self.text(self.barred["key"], "recall", query=query))
             self.assertEqual([call.args[1] for call in coin.call_args_list],
                              [{"garnet", "astrolabes"}, {"garnet", "zeppelin"}])
 
-    def test_common_words_use_shelf_frequency_and_stay_in_the_coin(self):
-        path = self.notebook.with_name("conversations.json")
-        chats = json.loads(path.read_text())
-        chats[0]["chat_messages"].extend(
-            {"uuid": f"common-{i}", "sender": "human", "text": "Marmalade recipe",
-             "created_at": "2026-12-02"} for i in range(10))
-        hidden_ids = [f"private-{i}" for i in range(30)]
-        self.doc["facts"][1]["source"]["message_ids"].extend(hidden_ids)
-        chats[0]["chat_messages"].extend(
-            {"uuid": item_id, "sender": "human", "text": "Peppermint reading",
-             "created_at": "2026-12-02"} for item_id in hidden_ids)
-        path.write_text(json.dumps(chats), encoding="utf-8")
-        self.assertNotIn("error", adapters.refresh_all(recall.PUBLIC_SHELVES)["history"])
-        self.doc["facts"][1]["fact"] = "Garnet marmalade"
-        self.notebook.write_text(json.dumps(self.doc), encoding="utf-8")
-        vis = Visibility(recall.SHELVES.values(), None, self.reg.identify(self.barred["key"]))
-        with patch.object(rooms.Registry, "_sealed_coin", return_value=1) as coin:
-            self.assertFalse(vis.sealed_marker("garnet marmalade"))
-            self.assertTrue(vis.sealed_marker("garnet drawer marmalade"))
-            self.assertEqual([call.args[1] for call in coin.call_args_list],
-                             [{"garnet", "marmalade"}, {"garnet", "drawer", "marmalade"}])
+    def test_a_private_notebook_fact_on_a_siloed_or_unreadable_shelf_never_marks(self):
+        # The silo (or an unreadable registry) refuses the private fact too, so privacy is not the only reason it
+        # is withheld: no marker for the barred agent, coin forced to 1. Control: on a shared shelf it marks.
+        key = self.barred["key"]
+        with patch.object(rooms.Registry, "_sealed_coin", return_value=1):
+            self.assert_sealed(self.text(key, "search_store", store="user-info", query="garnet drawer"))
+            self.reg.set_shelf_siloed(self.owner, "user-info", True, recall.SHELVES.values())
+            self.assertNotIn(SEALED_MARKER, self.text(key, "search_store", store="user-info", query="garnet drawer"))
+            self.reg.set_shelf_siloed(self.owner, "user-info", False, recall.SHELVES.values())
+            self.assertEqual(self.text(key, "search_store", store="user-info", query="garnet drawer"), SEALED_MARKER)
+            with patch.object(access.Snapshot, "load", return_value=access.Snapshot(unreadable=True)):
+                self.assertNotIn(SEALED_MARKER, self.text(key, "search_store", store="user-info", query="garnet drawer"))
 
     def test_a_barred_room_cannot_tell_a_private_id_from_a_missing_one(self):
         key = self.barred["key"]
@@ -620,6 +615,10 @@ class EnginePaths(unittest.TestCase):
             self.doc["facts"][1]["quote"] = "It moved to the oak chest"   # the index still holds the old words
             self.notebook.write_text(json.dumps(self.doc), encoding="utf-8")
             self.assertNotIn(SEALED_MARKER, self.text(key, "search_store", store="user-info", query="sandstone cabinet"))
+            # Ranking reads the index, so words only in the unrefreshed file rank nothing yet (the old whole-vault
+            # hunt read the file); after a refresh the edited private fact ranks and marks.
+            self.assertNotIn(SEALED_MARKER, self.text(key, "recall", query="oak chest"))
+            adapters.refresh_all(recall.PUBLIC_SHELVES)
             self.assertEqual(self.text(key, "recall", query="oak chest"), SEALED_MARKER)
 
     def test_people_facts_are_checked_by_the_engine(self):
@@ -641,21 +640,13 @@ class EnginePaths(unittest.TestCase):
         self.assertEqual({it["id"] for it in allowed.filter_pool(people, pool)}, set(items))
         self.assertFalse(allowed.sealed_marker("moving Lisbon"))
         self.assertEqual({it["id"] for it in barred.filter_pool(people, pool)}, {"card-name", "card-shared"})
+        # Private facts stay in the ranked pool (held), at their place, for the marker; nothing else does.
+        held = {it["id"] for it in barred.ranked_pools["people"] if id(it) in barred.private_held["people"]}
+        self.assertEqual(held, {"card-private", "card-unflagged"})
         with patch.object(rooms.Registry, "_sealed_coin", return_value=1):
-            people.index = SimpleNamespace(keyword=lambda q, k: [("card-private", 1)])
-            barred.people_shelves.append(people)
-            self.assertTrue(barred.sealed_marker("moving Lisbon"))
-            self.assertFalse(barred.sealed_marker("moving zeppelin"))
-            # The index nominates candidates. The People adapter supplies the current text and flag.
-            people.index = recall.SHELVES["history"].index
-            people.fact_ids = lambda: items.keys()
-            items["home-turn"] = {"id": "home-turn", "text": "Lanterns reveal a necklace", "metadata": {}}
-            with patch.object(people, "fact", wraps=people.fact) as fact:
-                self.assertTrue(barred.sealed_marker("lanterns necklace"))
-                fact.assert_called_once_with("home-turn")
-            people.index = None
-            self.assertTrue(barred.sealed_marker("sister Ada"))
-            self.assertFalse(barred.sealed_marker("plays oboe"))
+            self.assertTrue(barred.sealed_marker("moving Lisbon", True))
+            self.assertFalse(barred.sealed_marker("moving Lisbon", False))
+            self.assertFalse(barred.sealed_marker("moving", True))      # one word: no coin, no marker
         for item_id in ("card-private", "card-unflagged", "card-missing"):
             with self.assertRaisesRegex(ValueError, "^not found$"):
                 barred.open_item(people, item_id)
@@ -663,7 +654,7 @@ class EnginePaths(unittest.TestCase):
         self.assertEqual(vis(self.allowed["key"]).open_item(people, "card-private"), "Robin is moving to Lisbon")
         legacy = recall_service.antechamber_recall.Visibility(recall.SHELVES.values(), None)   # shared key
         self.assertEqual({it["id"] for it in legacy.filter_pool(people, pool)}, {"card-name", "card-shared"})
-        self.assertFalse(legacy.sealed_marker("moving Lisbon"))
+        self.assertFalse(legacy.sealed_marker("moving Lisbon", True))
 
     def test_people_search_takes_the_live_flag_not_the_index(self):
         indexed = {"card-oboe": {"id": "card-oboe", "kind": "note", "text": "Robin plays the oboe", "title": "Robin",
@@ -850,6 +841,121 @@ class EnginePaths(unittest.TestCase):
         self.assertEqual((code, set(made)), (200, {"code", "command", "expires_at"}))
         self.assertEqual(self.manage("POST", "/antechamber/rooms/cancel", self.owner, {"id": rid})[0], 200)
         self.assertEqual(self.call(self.barred["key"], "recall", query="astrolabes")[0], 401)
+
+
+class SealedMarkerFromWinningList(RegistryCase):
+    """The marker is decided from the ranked search: a record held back only for being private counts when it would
+    have been among the first n regular seats of the same search with it left in."""
+
+    def setUp(self):
+        super().setUp()
+        self.barred = self.reg.enrol(self.owner, "claude-code", "desk", "Desk Mac", agents=["helper"])
+        self.items = {
+            "pub-1": {"id": "pub-1", "kind": "note", "text": "Robin plays the oboe", "title": "Public one",
+                      "metadata": {"private": False}},
+            "priv-1": {"id": "priv-1", "kind": "note", "text": "Robin hides a topaz secret", "title": "Hidden topaz",
+                       "metadata": {"private": True}},
+            "pub-2": {"id": "pub-2", "kind": "note", "text": "Robin owns a kayak", "title": "Public two",
+                      "metadata": {"private": False}},
+            "gone-1": {"id": "gone-1", "kind": "note", "text": "Robin once had a lamp", "title": "Gone lamp",
+                       "metadata": {"private": False}},
+        }
+        self.order = ["pub-1", "priv-1", "pub-2"]
+        self.live = dict(self.items)
+        self.people = recall.FnShelf("people", lambda ctx: [dict(self.items[i]) for i in self.order], "people")
+        self.people.people = True
+        self.people.fact = lambda fid: self.live.get(fid)
+        self.people.rides_with = self.people.seeded_by = self.people.index = None
+        self.enterContext(patch.dict(recall.SHELVES, {"people": self.people}, clear=True))
+
+    def ask(self, coin, n=2, sealed_marker=True, query="robin secret", badge=None):
+        with patch.object(rooms.Registry, "_sealed_coin", return_value=coin):
+            return recall.recall(query, n=n, room=self.reg.identify(self.barred["key"], badge), shelves=["people"],
+                                 solo=True, sealed_marker=sealed_marker)
+
+    def titles(self, out):
+        return [w.get("title") for w in out["winners"]]
+
+    def test_a_private_item_that_would_win_a_seat_marks(self):
+        out = self.ask(1, n=2)
+        self.assertEqual(out["sealed"], SEALED_MARKER)
+
+    def test_a_private_item_below_the_winning_list_marks_only_when_the_coin_says_so(self):
+        self.assertNotIn("sealed", self.ask(1, n=1))
+        self.assertNotIn("sealed", self.ask(2, n=1))
+        self.assertNotIn("sealed", self.ask(3, n=1))
+        self.assertEqual(self.ask(0, n=1)["sealed"], SEALED_MARKER)
+        self.assertNotIn("sealed", self.ask(3, n=2))      # coin 3 never marks, even for a winning private item
+
+    def test_the_private_item_is_never_in_the_output(self):
+        out = self.ask(1, n=2)
+        blob = json.dumps(out)
+        for leak in ("topaz", "priv-1", "Hidden"):
+            self.assertNotIn(leak, blob)
+
+    def test_an_item_withheld_for_another_reason_never_marks(self):
+        self.items["gone-1"]["metadata"] = {"private": False}
+        self.order = ["gone-1", "pub-1", "pub-2"]
+        self.live.pop("gone-1")                            # gone from the shelf since it was indexed
+        self.assertNotIn("sealed", self.ask(1, n=3))
+        self.live["gone-1"] = None                         # a shelf that cannot say
+        self.assertNotIn("sealed", self.ask(2, n=3))
+
+    def test_a_private_item_on_a_siloed_shelf_never_marks_another_agent(self):
+        # The silo refuses the private fact too, so privacy is not the only reason it is withheld: no marker.
+        self.reg.set_shelf_siloed(self.owner, "people", True, recall.SHELVES.values())
+        self.assertNotIn("sealed", self.ask(1, n=2))
+        self.assertNotIn("sealed", self.ask(2, n=2))
+        self.assertEqual(self.ask(0, n=2).get("sealed"), SEALED_MARKER)   # the coin-0 bucket marks whatever the list says
+
+    def test_the_live_record_decides_not_the_indexed_copy(self):
+        # The index copy says the topaz fact is shared; the shelf's live record says private: it is withheld and counts.
+        indexed = lambda private: dict(self.items["priv-1"], metadata={"private": private})
+        live = lambda private: dict(self.items["priv-1"], metadata={"private": private})
+        self.items["priv-1"] = indexed(False)
+        self.live["priv-1"] = live(True)
+        out = self.ask(1, n=2)
+        self.assertEqual(out["sealed"], SEALED_MARKER)
+        self.assertNotIn("topaz", json.dumps(out))
+        # The reverse: private in the index, shared live. It is shown and nothing is held back.
+        self.items["priv-1"] = indexed(True)
+        self.live["priv-1"] = live(False)
+        out = self.ask(1, n=3)
+        self.assertNotIn("sealed", out)
+        self.assertIn("Hidden topaz", self.titles(out))
+        # The indexed copy sits in a session the caller may read; the live record is private AND in a session the
+        # caller may not read. Only the live record counts: the silo refuses it too, so coin 1 gives no marker.
+        mine, badge = next(iter(self.barred["badges"].items()))
+        other = self.reg.enrol(self.owner, "codex", "desk", "Desk Mac", agents=["rival"])
+        self.reg.assign_session(self.owner, "sess-mine", mine)
+        self.reg.assign_session(self.owner, "sess-other", next(iter(other["badges"])))
+        self.items["priv-1"] = dict(self.items["priv-1"], metadata={"private": False, "session": "sess-mine"})
+        self.live["priv-1"] = dict(self.items["priv-1"], metadata={"private": True, "session": "sess-other"})
+        self.reg.set_shelf_siloed(self.owner, "people", True, recall.SHELVES.values())
+        self.assertNotIn("sealed", self.ask(1, n=2, badge=badge))
+        # Control: the same live record, private but in the caller's own session, does mark.
+        self.live["priv-1"] = dict(self.items["priv-1"], metadata={"private": True, "session": "sess-mine"})
+        self.assertEqual(self.ask(1, n=2, badge=badge)["sealed"], SEALED_MARKER)
+
+    def test_auto_recall_fuses_once_and_never_marks(self):
+        with patch.object(recall, "_fuse", wraps=recall._fuse) as fuse:
+            out = self.ask(0, n=2, sealed_marker=False)
+        self.assertEqual(fuse.call_count, 1)
+        self.assertNotIn("sealed", out)
+        with patch.object(recall, "_fuse", wraps=recall._fuse) as fuse:
+            self.ask(3, n=2)
+        self.assertEqual(fuse.call_count, 2)                # a tool call: one extra look, whatever the coin
+
+    def test_the_shared_winners_are_the_same_with_or_without_the_marker(self):
+        plain = self.ask(3, n=2, sealed_marker=False)["winners"]
+        self.assertEqual(self.titles({"winners": plain}), ["Public one", "Public two"])
+        for coin in (0, 1, 2, 3):
+            for n in (1, 2, 3):
+                with self.subTest(coin=coin, n=n):
+                    out = self.ask(coin, n=n)
+                    base = self.ask(3, n=n, sealed_marker=False)["winners"]
+                    keep = lambda ws: [{k: v for k, v in w.items() if k not in recall._SOURCE_FIELDS} for w in ws]
+                    self.assertEqual(keep(out["winners"]), keep(base))
 
 
 class Agents(RegistryCase):

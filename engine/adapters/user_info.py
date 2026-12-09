@@ -3,8 +3,6 @@
 
 import json
 import os
-import sqlite3
-from collections import Counter
 
 import access
 from query import STOP as QUERY_STOP
@@ -158,8 +156,8 @@ class Visibility:
     room without private access only when it carries `private: False` (no flag reads as private). A People shelf
     provides `fact(item_id)` -> the current item (with its text and metadata) or None; search, recall and direct
     reads all take the flag and the text from it, never from the index's copy. Without it, a barred caller gets no People facts.
-    The marker uses live keyword candidates from indexed People shelves for rarity and matching. A shelf
-    without keyword lookup can provide `fact_ids()` to enumerate live records."""
+    The marker is decided from the ranked search (antechamber_recall.recall): records held back only for being
+    private stay in `ranked_pools`, at their place, and count when they would have won a regular seat."""
 
     def __init__(self, shelves, channel, room=None):
         self.items = {}
@@ -198,7 +196,10 @@ class Visibility:
         # journals, read from the registry now, so a change applies on this read.
         self.access = access.Access(room, access.Snapshot.load(access.registry_for(room)), self.people_allowed,
                                     self.shelves)
-        self.private_denied = []   # texts the read rule held back only for being private (the sealed marker's)
+        # Per shelf, the pool as it stood before the private-only removals (visible items and the items held back
+        # only for being private, in pool order), and the held items' Python ids. Only the sealed marker reads them.
+        self.ranked_pools = {}
+        self.private_held = {}
         self._files = {}           # (shelf, id) -> the read-rule fields of the file an open of that id reads
 
     def can_read(self, shelf, item, paths=None):
@@ -231,21 +232,53 @@ class Visibility:
     def _allows_chat_item(self, item_id, source_ids):
         return self.allows_message(item_id) and all(self.allows_message(mid) for mid in source_ids)
 
-    def filter_pool(self, shelf, pool):
+    def filter_pool(self, shelf, pool, ranked_pool=None):
         """The items of one shelf's pool this caller may receive: the private checks below, then the read rule.
         A shelf with a folder is judged by the file an open of the item would read (its own front matter), so
-        search and open always agree; a file that cannot be read is withheld. Records the rule holds back only
-        for being private feed the sealed marker."""
-        out = []
-        for item in self._private_filter(shelf, pool):
+        search and open always agree; a file that cannot be read is withheld. Items the rules hold back only for
+        being private stay in `ranked_pools[shelf.name]`, at their place, so the sealed marker can ask whether
+        they would have won; they are never returned. `ranked_pool` (the notebook shelf, whose search never sees
+        private items) is the same shelf searched with them included: it is judged the same way but only feeds
+        `ranked_pools`; what is returned always comes from `pool`."""
+        out, ranked, held = self._judge_pool(shelf, pool)
+        if ranked_pool is not None:
+            _, ranked, held = self._judge_pool(shelf, ranked_pool)
+        self.ranked_pools[shelf.name] = ranked
+        self.private_held[shelf.name] = held
+        return out
+
+    def _judge_pool(self, shelf, pool):
+        out, ranked, held = [], [], set()
+        for raw, item, private_only, cand in self._private_pass(shelf, pool):
+            if item is None:
+                # Held back by the private checks: it counts for the marker only when privacy is the one thing
+                # refusing it, judged on the record itself (never the index's copy) by every other rule.
+                if private_only and cand is not None:
+                    checked, paths = self._as_file_says(shelf, cand)
+                    if checked is not None:
+                        meta = checked.get("metadata") if isinstance(checked.get("metadata"), dict) else {}
+                        if self.access.private_only_refusal(dict(checked, metadata=dict(meta, private=True)),
+                                                            shelf, paths):
+                            ranked.append(raw)
+                            held.add(id(raw))
+                continue
             checked, paths = self._as_file_says(shelf, item)
             if checked is None:
                 continue
             if self.can_read(shelf, checked, paths):
                 out.append(checked)
+                ranked.append(checked)
             elif self.access.private_only_refusal(checked, shelf, paths):
-                self.private_denied.append(str(item.get("text") or ""))
-        return out
+                ranked.append(checked)
+                held.add(id(checked))
+        return out, ranked, held
+
+    def with_private_notebook(self, ctx):
+        """A copy of the search context whose notebook search also sees the items held back for being private."""
+        import copy
+        other = copy.copy(ctx)
+        other.notebook_items = {name: dict(items, **self.hidden.get(name, {})) for name, items in self.items.items()}
+        return other
 
     def _as_file_says(self, shelf, item):
         """(item judged by the file it came from, the paths to judge) or (None, None). A shelf with a folder reads
@@ -307,212 +340,65 @@ class Visibility:
             text_out.append(text)
         return fields
 
-    def _private_filter(self, shelf, pool):
+    def _private_pass(self, shelf, pool):
+        """[(raw item, the item this caller may keep or None, held back only for being private, the record to
+        judge by the other rules when it was)] in pool order."""
         if shelf.name in self.items:
             visible = self.items[shelf.name]
-            return [dict(visible[it["id"]], _cover=it["_cover"]) for it in pool
-                    if it["id"] in visible and it["text"] == visible[it["id"]]["text"][:TEXT_CAP]]
+            hidden = self.hidden.get(shelf.name, {})
+            out = []
+            for it in pool:
+                if it["id"] in visible and it["text"] == visible[it["id"]]["text"][:TEXT_CAP]:
+                    out.append((it, dict(visible[it["id"]], _cover=it["_cover"]), False, None))
+                elif it["id"] in hidden and it["text"] == hidden[it["id"]]["text"][:TEXT_CAP]:
+                    out.append((it, None, True, dict(hidden[it["id"]], _cover=it.get("_cover"))))
+                else:
+                    out.append((it, None, False, None))
+            return out
         if getattr(shelf, "people", False):
             if self.people_allowed:
-                return pool
+                return [(it, it, False, None) for it in pool]
             out = []
             for item in pool:
                 live = self._live_fact(shelf, item)
                 if live is False:          # gone from the shelf since it was indexed: nothing to show or seal
-                    continue
-                if live is not None and self._person_visible(live):
+                    out.append((item, None, False, None))
+                elif live is not None and self._person_visible(live):
                     if isinstance(live.get("text"), str):   # the live record only; the index adds ranking keys
-                        out.append(dict({k: v for k, v in item.items() if k in ROUTING_KEYS or k.startswith("_")},
-                                        **live))
+                        out.append((item, dict({k: v for k, v in item.items() if k in ROUTING_KEYS or k.startswith("_")},
+                                               **live), False, None))
+                    else:
+                        out.append((item, None, False, None))
+                elif live is not None and isinstance(live.get("text"), str):
+                    out.append((item, None, True, dict({k: v for k, v in item.items()
+                                                        if k in ROUTING_KEYS or k.startswith("_")}, **live)))
+                else:
+                    out.append((item, None, False, None))
             return out
         if not getattr(shelf, "open_visible", None):
-            return pool
+            return [(it, it, False, None) for it in pool]
         out = []
         for item in pool:
             if not self._allows_chat_item(item["id"], item["metadata"].get("source_line_ids", ())):
+                out.append((item, None, not self.unreadable, item))
                 continue
+            kept = item
             if item.get("lines"):
-                item = dict(item, lines=[line for line in item["lines"] if self.allows_message(line["id"])])
-            out.append(item)
+                kept = dict(item, lines=[line for line in item["lines"] if self.allows_message(line["id"])])
+            out.append((item, kept, False, None))
         return out
 
-    def _live_people(self, asked):
-        """Read live People records for keyword candidates, or enumerate a shelf without keyword lookup."""
-        question = " ".join(sorted(asked))
-        for shelf in self.people_shelves:
-            index = getattr(shelf, "index", None)
-            keyword = getattr(index, "keyword", None)
-            fact_ids = getattr(shelf, "fact_ids", None)
-            try:
-                if callable(keyword):
-                    ids = [item_id for item_id, _ in keyword(question, k=None)]
-                elif callable(fact_ids):
-                    ids = fact_ids()
-                else:
-                    continue
-            except (OSError, ValueError, sqlite3.Error):
-                continue
-            for item_id in ids:
-                fact = self._live_fact(shelf, {"id": item_id})
-                if fact:
-                    yield fact
-
-    def _indexed_chat_visibility(self, item_id, metadata):
-        """Return None if visibility cannot be resolved from the indexed metadata."""
-        try:
-            meta = json.loads(metadata or "{}")
-        except (TypeError, ValueError):
-            return None
-        if not isinstance(meta, dict):
-            return None
-        if meta.get("private") is True and not self.people_allowed:
-            return False
-        source_ids = meta.get("source_line_ids", ())
-        if not isinstance(source_ids, (list, tuple)):
-            return None
-        return self._allows_chat_item(item_id, source_ids)
-
-    def _hidden_chat_matches(self, rare):
-        if self.unreadable:
-            return False
-        question = " ".join(sorted(rare))
-        for shelf in self.shelves:
-            index = getattr(shelf, "index", None)
-            if index is None or not getattr(shelf, "open_visible", None):
-                continue
-            try:
-                candidates = [item_id for item_id, _ in index.keyword(question, k=None)]
-                for start in range(0, len(candidates), 400):
-                    for row in index.rows(candidates[start:start + 400]):
-                        if len(rare & ix.words(row["text"])) < 2:
-                            continue
-                        try:
-                            meta = json.loads(row.get("metadata") or "{}")
-                        except (TypeError, ValueError):
-                            meta = None
-                        if not isinstance(meta, dict):
-                            continue
-                        if self.denied_ids:
-                            source_ids = meta.get("source_line_ids", ())
-                            if isinstance(source_ids, (list, tuple)) and not self._allows_chat_item(row["id"], source_ids):
-                                return True
-                        if meta.get("private") is True and self.access.private_only_refusal(
-                                dict(row, metadata=meta), shelf):
-                            return True
-            except (OSError, ValueError, sqlite3.Error):
-                continue
-        return False
-
-    def _rule_visible(self, shelf):
-        """sqlite callback (id, metadata) -> whether the read rule lets this caller see an indexed passage, judged
-        like a search hit or an open: on the fields of its own file as read now, never on the index's copy (a note
-        made private since the last refresh leaves the rarity corpus at once). The rarity corpus counts only what
-        the caller could be shown, and only passages the file as read now still holds (a phrase edited out of a
-        note, or a heading renamed, leaves the corpus at once, as it leaves search: the same text, title and section
-        check). One read per file."""
-        seen = {}
-
-        def visible(item_id, metadata, passage=None, title=None, section=None):
-            try:
-                paths = access.item_paths(shelf, item_id)
-                key = tuple(paths) or (str(item_id),)
-                if key not in seen:
-                    text = []
-                    fields = self._file_fields(shelf, item_id, text)
-                    ok = fields is not None and self.can_read(shelf, {"id": item_id, "metadata": fields}, paths)
-                    seen[key] = text[0] if ok else None
-                return seen[key] is not None and _fields_hold(
-                    seen[key], {"text": passage, "title": title, "section": section}, next(iter(paths), None))
-            except Exception:
-                return False
-        visible.with_text = True        # the index passes each passage's text, title and section
-        return visible
-
-    def _candidates(self, shelf, rare):
-        """Every item of a shelf with a folder that holds any of the rare words, past any result pool."""
-        fn = getattr(shelf, "candidates", None)
-        if callable(fn):
-            return list(fn(rare) or ())
-        index = getattr(shelf, "index", None)
-        if not callable(getattr(index, "keyword", None)) or not callable(getattr(index, "rows", None)):
-            return []
-        ids = [item_id for item_id, _ in index.keyword(" ".join(sorted(rare)), k=None)]
-        out = []
-        for start in range(0, len(ids), 400):
-            out += [ix.row_item(shelf.name, r, shelf.name) for r in index.rows(ids[start:start + 400])]
-        return out
-
-    def _hidden_file_matches(self, rare):
-        """True when a record on a shelf with a folder holds two rare words and only its private tag keeps it from
-        this caller, judged like a search hit (its own file, as read now)."""
-        found = False
-        for shelf in self.shelves:
-            if shelf.name in self.items or not self._opens_files(shelf):
-                continue
-            try:
-                items = self._candidates(shelf, rare)
-            except (OSError, ValueError, TypeError, sqlite3.Error):
-                continue
-            for item in items:
-                if len(rare & ix.words(item.get("text"))) < 2:
-                    continue
-                checked, paths = self._as_file_says(shelf, item)
-                if checked is not None and self.access.private_only_refusal(checked, shelf, paths):
-                    found = True
-        return found
-
-    def sealed_marker(self, question):
-        """Decide whether a search that already spent a probe gets a marker."""
+    def sealed_marker(self, question, matched=False):
+        """Decide whether a search that already spent a probe gets a marker. `matched` says a record held back only
+        for being private would have been among the winning list (decided in antechamber_recall.recall from the
+        ranked search). The coin uses the full query word set and is drawn whatever `matched` is."""
         if self.room is None or self.room.private:
             return False
         asked = ix.words(question) - QUERY_STOP
         if len(asked) < 2:
             return False
-        frequency = Counter()
-        total = 0
-        for shelf in self.shelves:
-            if shelf.name in self.items or getattr(shelf, "people", False):
-                continue  # Use the live record below, including current visibility.
-            term_frequencies = getattr(getattr(shelf, "index", None), "term_frequencies", None)
-            if term_frequencies is None:
-                continue
-            visible = self._rule_visible(shelf) if self._opens_files(shelf) else None
-            if getattr(shelf, "open_visible", None):
-                if self.unreadable:
-                    continue
-                visible = self._indexed_chat_visibility
-            try:
-                count, counts = term_frequencies(asked, visible)
-            except (OSError, ValueError, sqlite3.Error):
-                continue
-            total += count
-            frequency.update(counts)
-        for items in self.items.values():
-            total += len(items)
-            for item in items.values():
-                frequency.update(asked & ix.words(item["text"]))
-        private_people = []
-        for fact in self._live_people(asked):
-            if not self._person_visible(fact):
-                private_people.append(fact)
-            else:
-                total += 1
-                frequency.update(asked & ix.words(fact.get("text")))
-
-        # A word absent from visible passages is rare. Two rare words must occur in one private record.
-        cutoff = ix.inverse_document_frequency(2, 1)
-        rare = {word for word in asked if not frequency[word]
-                or ix.inverse_document_frequency(max(2, total), frequency[word]) >= cutoff}
-        matched = len(rare) >= 2 and (
-            any(len(rare & ix.words(item["text"])) >= 2
-                for items in self.hidden.values() for item in items.values())
-            or any(len(rare & ix.words(fact.get("text"))) >= 2 for fact in private_people)
-            or any(len(rare & ix.words(text)) >= 2 for text in self.private_denied)
-            or self._hidden_chat_matches(rare)
-            or self._hidden_file_matches(rare))
-        # All buckets do the same decision work. The coin uses the full query word set.
         coin = self.room.sealed_coin(asked)
-        return coin == 0 or (coin in (1, 2) and matched)
+        return coin == 0 or (coin in (1, 2) and bool(matched))
 
     def _source_ids(self, shelf, item_id):
         """The conversation lines an indexed item (a chat note) was drawn from, as its index records them."""

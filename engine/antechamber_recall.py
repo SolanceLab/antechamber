@@ -203,6 +203,63 @@ CHRONO = os.environ.get("ANTECHAMBER_CHRONO") == "on"
 WIDE_N = int(os.environ.get("ANTECHAMBER_WIDE_N", "16"))
 
 
+def _fuse(pools, ctx):
+    """The fusion: (order of keys, item by key, pins) from each shelf's pool. Same weights, pins and spread rule
+    for the answer and for the sealed marker's second look."""
+    score, item = {}, {}
+    for s, pool in pools.items():
+        for rank, it in enumerate(pool):
+            key = SHELVES[s].key(it)
+            w = SHELVES[s].weight(it, ctx)
+            score[key] = score.get(key, 0.0) + w / (RRF_K + rank + 1)
+            item[key] = it
+
+    # Pins: each shelf may give some items a guaranteed seat (a name asked for, a rare word's best hit) —
+    # single-shelf items otherwise lose RRF to anything two shelves half-agree on. Lower pin_order first.
+    pins = []
+    for s_ in sorted(pools, key=lambda x: SHELVES[x].pin_order):
+        pins += SHELVES[s_].pins(pools[s_], ctx)
+    order = list(dict.fromkeys(pins + sorted(score, key=lambda k: -score[k])))
+    if SPREAD_CAP > 0:
+        # Test knob, off by default: at most SPREAD_CAP winners per moment (same day + same
+        # conversation) before other moments get a turn; the rest wait at the back, so slots are never left
+        # empty. Pins are exempt. Principle: a question about several occasions needs several occasions.
+        def _moment(k):
+            it = item[k]; d = it.get("said_at") or it.get("date") or it.get("created_at")
+            return (str(d)[:10], it.get("thread") or "") if d else None
+        seen_m, front, back = {}, [], []
+        for k in order:
+            m = None if (k in pins or k[0] in EXTRA_SEAT_NS) else _moment(k)   # pins and side seats are exempt
+            if m is None or seen_m.get(m, 0) < SPREAD_CAP:
+                front.append(k)
+                if m is not None: seen_m[m] = seen_m.get(m, 0) + 1
+            else:
+                back.append(k)
+        order = front + back
+    return order, item, pins
+
+
+def _private_in_winning_list(visibility, pools, order, ctx, n):
+    """True when a record held back only for being private would have been among the first n regular seats of
+    the same ranked search run with those records left in. Nothing else held back counts. Runs the same work
+    whatever the coin says."""
+    ranked = {s: visibility.ranked_pools.get(s, pool) for s, pool in pools.items()}
+    held = {SHELVES[s].key(it) for s, pool in ranked.items()
+            for it in pool if id(it) in visibility.private_held.get(s, ())}
+    full, _, _ = _fuse(ranked, ctx)
+    held -= set(order)                    # a key that is also shown to the room is not a withheld record
+    seats = 0
+    for key in full:
+        if key[0] in EXTRA_SEAT_NS:       # side-seat kinds never take a regular seat
+            continue
+        if seats >= n:
+            break
+        if key in held:
+            return True
+        seats += 1
+    return False
+
+
 def recall(q, db=None, n=N_DEFAULT, shelves=None, windows=True, links=None, solo=False, channel=None, room=None,
            sealed_marker=True):
     """Return {"query", "winners": [...], "shelves": {name: pool_size}, "failed": [names]}.
@@ -255,7 +312,18 @@ def recall(q, db=None, n=N_DEFAULT, shelves=None, windows=True, links=None, solo
         failed = [f"{s}_stale" if s in stale_names else s for s in failed]
     if failed and not any(pools.values()):
         raise AllShelvesFailed(",".join(failed))
-    pools = {s: visibility.filter_pool(SHELVES[s], pool) for s, pool in pools.items()}
+    ranked_raw = {}
+    if sealed_marker and probe_spent:
+        # The notebook search never sees private items; search it once more with them in, for the marker only.
+        # A failure here only means the notebook adds nothing to the marker; the answer is unaffected.
+        with_private = visibility.with_private_notebook(ctx)
+        for s in pools:
+            if s in visibility.items and visibility.hidden.get(s):
+                try:
+                    ranked_raw[s] = SHELVES[s].search(with_private)
+                except Exception:
+                    pass
+    pools = {s: visibility.filter_pool(SHELVES[s], pool, ranked_raw.get(s)) for s, pool in pools.items()}
     if solo:
         links = False
     elif links is None:
@@ -269,36 +337,7 @@ def recall(q, db=None, n=N_DEFAULT, shelves=None, windows=True, links=None, solo
                     pools[s] = []
                     failed.append(s)
 
-    score, item = {}, {}
-    for s, pool in pools.items():
-        for rank, it in enumerate(pool):
-            key = SHELVES[s].key(it)
-            w = SHELVES[s].weight(it, ctx)
-            score[key] = score.get(key, 0.0) + w / (RRF_K + rank + 1)
-            item[key] = it
-
-    # Pins: each shelf may give some items a guaranteed seat (a name asked for, a rare word's best hit) —
-    # single-shelf items otherwise lose RRF to anything two shelves half-agree on. Lower pin_order first.
-    pins = []
-    for s_ in sorted(pools, key=lambda x: SHELVES[x].pin_order):
-        pins += SHELVES[s_].pins(pools[s_], ctx)
-    order = list(dict.fromkeys(pins + sorted(score, key=lambda k: -score[k])))
-    if SPREAD_CAP > 0:
-        # Test knob, off by default: at most SPREAD_CAP winners per moment (same day + same
-        # conversation) before other moments get a turn; the rest wait at the back, so slots are never left
-        # empty. Pins are exempt. Principle: a question about several occasions needs several occasions.
-        def _moment(k):
-            it = item[k]; d = it.get("said_at") or it.get("date") or it.get("created_at")
-            return (str(d)[:10], it.get("thread") or "") if d else None
-        seen_m, front, back = {}, [], []
-        for k in order:
-            m = None if (k in pins or k[0] in EXTRA_SEAT_NS) else _moment(k)   # pins and side seats are exempt
-            if m is None or seen_m.get(m, 0) < SPREAD_CAP:
-                front.append(k)
-                if m is not None: seen_m[m] = seen_m.get(m, 0) + 1
-            else:
-                back.append(k)
-        order = front + back
+    order, item, pins = _fuse(pools, ctx)
     # Extra seats (switch, off by default): winners whose fusion namespace is listed in EXTRA_SEAT_NS ride
     # alongside the n regular seats, up to EXTRA_SEATS of them, instead of taking a regular seat. Use case:
     # summary-style shelves that otherwise push the raw evidence out of the top n (measured on a chat benchmark).
@@ -337,7 +376,8 @@ def recall(q, db=None, n=N_DEFAULT, shelves=None, windows=True, links=None, solo
         deg = public.degraded(ctx)
         if deg:
             out["degraded"] = deg             # adapters that answered by words only (their question embedding failed)
-    if sealed_marker and probe_spent and visibility.sealed_marker(q_asked):
+    if sealed_marker and probe_spent and visibility.sealed_marker(
+            q_asked, _private_in_winning_list(visibility, pools, order, ctx, n)):
         out["sealed"] = SEALED_MARKER
         # The shared winners beside it lose their source metadata (date, source, title, thread), all of them alike,
         # so none of them can point at where or when the sealed record was said.

@@ -814,6 +814,96 @@ class ReadRule(unittest.TestCase):
             self.assertFalse(sealed(self.B, "journal", "obsidian locket"))   # another agent's journal: not a match
             self.assertFalse(sealed(self.A, "notes", "lighthouse keeper"))
 
+    def test_a_private_item_another_rule_also_refuses_never_marks(self):
+        # On a siloed shelf an unmarked private note is refused by the silo rule too, so privacy is not the only
+        # reason it is withheld: no marker, even with the coin forced to 1.
+        self.flip("notes", True)
+        with patch.object(rooms.Registry, "_sealed_coin", return_value=1):
+            for who in (self.A, self.B):
+                out = recall.recall("vermilion teapot", room=self.reg.identify(*who), shelves=["notes"], solo=True)
+                self.assertNotIn("sealed", out)
+                self.assertEqual(out["winners"], [])
+
+    def test_a_denied_chat_note_another_rule_refuses_never_marks(self):
+        # A chat note whose quoted line is held back as private, on a siloed export or with unresolved provenance,
+        # is refused by the silo / provenance rule too: it never sets the marker, coin forced to 1. A note that only
+        # the private rule refuses (the other export's, open to everyone) does.
+        exports, notes_dir = self.root / "exports", self.root / "foldernotes"
+        exports.mkdir()
+        notes_dir.mkdir()
+        (exports / "conversations-1.json").write_text(json.dumps([
+            conversation("sess-a", "Alpha spoke of the indigo canoe.")]), encoding="utf-8")
+        (exports / "conversations-2.json").write_text(json.dumps([
+            conversation("sess-z", "Someone spoke of the pewter windmill.")]), encoding="utf-8")
+        for name, cid, summary, lines in (
+                ("a", "sess-a", "Indigo canoe trip with Alpha", ["sess-a-m0"]),
+                ("z", "sess-z", "Pewter windmill repairs noted", ["sess-z-m0"]),
+                ("q", "sess-q", "Unplaced saffron bellows remark", ["nowhere-m9"])):
+            (notes_dir / f"{name}.json").write_text(json.dumps({"conversation_id": cid, "memories": [
+                {"topic": "Notes", "summary": summary, "source_line_ids": lines}]}), encoding="utf-8")
+        cfg = {"_config_dir": str(self.root), "index": {"dir": "indexes-denied"},
+               "adapters": {"chats": [{"id": "one", "format": "claude", "path": "exports/conversations-1.json"}],
+                            "chatnotes": [{"id": "foldernotes", "folder": "foldernotes", "export": "exports"}]}}
+        shelves = adapters.load(cfg)
+        adapters.refresh_all(shelves)
+        recall.install(shelves)
+        adapters.register_kinds(shelves, recall.register_kind)
+        self.flip("one", True)
+
+        def marked(who, query):
+            with patch.object(rooms.Registry, "_sealed_coin", return_value=1), \
+                    patch.object(recall.Visibility, "allows_message", return_value=False):
+                out = recall.recall(query, room=self.reg.identify(*who), shelves=["foldernotes"], solo=True)
+            return "sealed" in out
+        self.assertFalse(marked(self.B, "indigo canoe"))       # Alpha's siloed export
+        self.assertFalse(marked(self.A, "saffron bellows"))    # unresolved provenance
+        self.assertTrue(marked(self.B, "pewter windmill"))     # only the private rule refuses it
+
+    def _marked(self, who, shelf, query, denied=True):
+        """Whether a recall on one shelf carries the sealed marker, coin forced to 1; `denied` makes every chat
+        line count as held back by the private rule."""
+        with patch.object(rooms.Registry, "_sealed_coin", return_value=1), \
+                patch.object(recall.Visibility, "allows_message", return_value=not denied):
+            out = recall.recall(query, room=self.reg.identify(*who), shelves=[shelf], solo=True)
+        self.assertEqual(out["winners"], [])
+        return "sealed" in out
+
+    def test_a_denied_direct_chat_line_another_rule_refuses_never_marks(self):
+        # Direct chat lines (a `chats` shelf, not notes drawn from it): a line on another agent's siloed export is
+        # refused by the silo too, so it never marks. The same kind of line on an export open to everyone does.
+        self._two_exports()
+        self.flip("one", True)
+        self.assertFalse(self._marked(self.B, "one", "indigo canoe"))       # Alpha's siloed export
+        self.assertTrue(self._marked(self.B, "two", "pewter windmill"))     # only the private rule refuses it
+
+    def test_a_denied_chat_note_whose_source_is_removed_never_marks(self):
+        # A note drawn from a siloed export whose shelf is removed (provenance cannot be verified) is refused by
+        # the provenance rule too: no marker for another agent.
+        self._two_exports()
+        self.flip("one", True)
+        self.assertTrue(self._marked(self.A, "spannotes", "indigo canoe"))     # Alpha's own note: only privacy refuses it
+        del recall.SHELVES["one"]
+        self.assertFalse(self._marked(self.A, "spannotes", "indigo canoe"))    # same query, provenance now missing
+
+    def test_a_removed_export_file_never_marks(self):
+        exports = self._two_exports()
+        self.flip("one", True)
+        self.assertTrue(self._marked(self.A, "spannotes", "indigo canoe"))     # control: Alpha's own, only privacy refuses
+        self.assertTrue(self._marked(self.A, "one", "indigo canoe"))
+        (exports / "conversations-1.json").rename(self.root / "moved-away.json")    # no refresh
+        self.assertFalse(self._marked(self.A, "spannotes", "indigo canoe"))     # the note's provenance is gone
+        # (a direct line on the shelf itself carries its own session, so for Alpha only privacy refuses it)
+
+    def test_an_unreadable_registry_never_marks(self):
+        # With the registry unreadable nothing but the owner's reads passes, so privacy is not the only refusal.
+        self._two_exports()
+        broken = access.Snapshot(unreadable=True)
+        with patch.object(access.Snapshot, "load", return_value=broken):
+            for shelf, query in (("two", "pewter windmill"), ("spannotes", "canoe windmill tangerine"),
+                                 ("notes", "vermilion teapot")):
+                with self.subTest(shelf=shelf):
+                    self.assertFalse(self._marked(self.A, shelf, query))
+
     def test_can_read_by_itself(self):
         shelf = recall.SHELVES["notes"]
         item = {"id": "a.md#000000000000", "metadata": {"session": "sess-a"}}
@@ -864,22 +954,7 @@ class ReadRule(unittest.TestCase):
         self.assertEqual(derived.derived_from, ["one"])
         self.assertEqual(unknown.derived_from, ["one", "other"])     # no provenance: held to every source
 
-    # ---- the sealed marker sees every private match, and only visible text sets rarity
-    def test_the_sealed_marker_finds_a_private_match_outside_the_result_pool(self):
-        with patch.object(rooms.Registry, "_sealed_coin", return_value=1):
-            visibility = recall.Visibility(recall.SHELVES.values(), None, self.reg.identify(*self.A))
-            visibility.filter_pool(recall.SHELVES["notes"], [])          # nothing reached the pool
-            self.assertTrue(visibility.sealed_marker("vermilion teapot"))
-
-    def test_withheld_markdown_does_not_make_a_private_word_look_common(self):
-        for n in range(40):
-            note(self.root / "notes" / f"garnet-{n}.md", f"Private note {n}: the garnet zeppelin drifts.",
-                 private="true")
-        self.refresh()
-        with patch.object(rooms.Registry, "_sealed_coin", return_value=1):
-            visibility = recall.Visibility(recall.SHELVES.values(), None, self.reg.identify(*self.A))
-            self.assertTrue(visibility.sealed_marker("garnet zeppelin"))
-
+    # ---- the sealed marker is decided from the ranked search (rare-word rarity tests retired with the whole-vault hunt)
     # ---- reviewer fixes: stale titles, per-note export provenance, complete vault candidates, live rarity, case
     def test_a_note_made_public_without_its_old_title_and_heading_never_shows_them(self):
         note(self.root / "notes" / "renamed.md", "# Zircon Title\n\n## Hidden Heading Words\n\n"
@@ -937,30 +1012,6 @@ class ReadRule(unittest.TestCase):
         self.assertNotIn("indigo", self.search(self.B, "foldernotes", "indigo canoe"))          # Alpha's, siloed
         self.assertIn("indigo canoe", self.search(self.A, "foldernotes", "indigo canoe"))
         self.assertNotIn("saffron", self.search(self.A, "foldernotes", "saffron bellows"))      # unresolved
-
-    def test_the_sealed_marker_matches_a_whole_vault_section_not_a_ranked_snippet(self):
-        vault = self.root / "vault"
-        note(vault / "deep.md", "The quartz falcon " + "waited quietly " * 20 + "near the hemlock ridge.",
-             private="true")
-        vm = self.root / "fake-vault-map.py"
-        vm.write_text(FAKE_VAULT_MAP, encoding="utf-8")
-        shelf = vaultmap.from_config({"adapters": {"vaultmap": [{"id": "vault", "folder": str(vault),
-                                                                 "vault_map": str(vm)}]}})[0]
-        shelf.index.refresh()
-        recall.install([shelf])
-        with patch.object(rooms.Registry, "_sealed_coin", return_value=1):
-            visibility = recall.Visibility(recall.SHELVES.values(), None, self.reg.identify(*self.A))
-            self.assertTrue(visibility.sealed_marker("quartz hemlock"))
-
-    def test_rarity_uses_each_notes_current_file_not_its_indexed_flag(self):
-        for n in range(40):
-            note(self.root / "notes" / f"jasper-{n}.md", f"Note {n}: the jasper kayak floats.", private="false")
-        self.refresh()
-        for n in range(40):        # made private, index not refreshed
-            note(self.root / "notes" / f"jasper-{n}.md", f"Note {n}: the jasper kayak floats.", private="true")
-        with patch.object(rooms.Registry, "_sealed_coin", return_value=1):
-            visibility = recall.Visibility(recall.SHELVES.values(), None, self.reg.identify(*self.A))
-            self.assertTrue(visibility.sealed_marker("jasper kayak"))
 
     # ---- second review: returned fields from the same read, removed exports, multi-export notes, live rarity text
     def test_a_search_hit_returns_the_date_its_file_holds_now_not_the_indexed_one(self):
@@ -1205,29 +1256,6 @@ class ReadRule(unittest.TestCase):
         self.reg.set_grant(self.owner, self.alpha, self.beta, True)
         self.assertIn("card-1/", self.search(self.A, "spannotes", "tangerine card"))
         self.assertNotIn("card-1/", self.search(self.B, "spannotes", "tangerine card"))      # no grant of Alpha
-
-    def test_rarity_does_not_count_a_phrase_edited_out_of_a_public_note(self):
-        note(self.root / "notes" / "vault-secret.md", "The cinnabar gondola is private.", private="true")
-        for n in range(40):
-            note(self.root / "notes" / f"edit-{n}.md", f"Note {n}: the cinnabar gondola sails.", private="false")
-        self.refresh()
-        for n in range(40):        # still public, the phrase removed, index not refreshed
-            note(self.root / "notes" / f"edit-{n}.md", f"Note {n}: nothing sails today.", private="false")
-        with patch.object(rooms.Registry, "_sealed_coin", return_value=1):
-            visibility = recall.Visibility(recall.SHELVES.values(), None, self.reg.identify(*self.A))
-            self.assertTrue(visibility.sealed_marker("cinnabar gondola"))
-
-    def test_rarity_does_not_count_a_heading_renamed_in_a_public_note(self):
-        note(self.root / "notes" / "vault-secret.md", "The cobalt zeppelin is private.", private="true")
-        for n in range(40):
-            note(self.root / "notes" / f"head-{n}.md", f"## Cobalt zeppelin\n\nNote {n}: a plain line.",
-                 private="false")
-        self.refresh()
-        for n in range(40):        # still public, same body, heading renamed, index not refreshed
-            note(self.root / "notes" / f"head-{n}.md", f"## Weather\n\nNote {n}: a plain line.", private="false")
-        with patch.object(rooms.Registry, "_sealed_coin", return_value=1):
-            visibility = recall.Visibility(recall.SHELVES.values(), None, self.reg.identify(*self.A))
-            self.assertTrue(visibility.sealed_marker("cobalt zeppelin"))
 
     def test_a_removed_siloed_export_does_not_hide_notes_from_a_shared_export(self):
         exports, notes_dir = self.root / "exports", self.root / "mixnotes"
