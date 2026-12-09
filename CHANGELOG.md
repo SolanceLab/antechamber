@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.0.3 — 9 December 2026
+
+- On macOS, `antechamber connect` now waits until the old engine's background service has stopped before starting the new one. Before, an upgrade could be refused by macOS and leave the engine down until it was started by hand.
+- A configured embedding size (`dims`) is now always asked of the model. At start the engine checks the size the model returns; a mismatch is reported in plain words instead of every item failing to index.
+- When embedding fails for a shelf, `/health` and `antechamber engine status` say so and name the shelf, instead of reporting healthy while search falls back to words only.
+
 ## 2.0.2 — 9 December 2026
 
 - Recall through an app (the MCP `recall` tool) is fast again. In a room that may not see private records, the sealed marker is now decided from the ranked answer: recall ranks once with private records included, and if one of them would have been among the answers it is left out and the room gets the one marker. The old second pass read every note on each question and took 10 to 75 seconds on a large vault; now about a second.

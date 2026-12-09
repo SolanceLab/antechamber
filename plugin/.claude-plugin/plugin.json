@@ -1,7 +1,7 @@
 {
   "name": "antechamber",
-  "description": "Antechamber in Claude Code: connects this app to your one Antechamber engine, which searches the folders you choose (notes, chats, memories) and returns only the best matches. Connect once with: uvx --from git+https://github.com/SolanceLab/antechamber@v2.0.2 antechamber connect claude-code",
-  "version": "2.0.2",
+  "description": "Antechamber in Claude Code: connects this app to your one Antechamber engine, which searches the folders you choose (notes, chats, memories) and returns only the best matches. Connect once with: uvx --from git+https://github.com/SolanceLab/antechamber@v2.0.3 antechamber connect claude-code",
+  "version": "2.0.3",
   "author": {
     "name": "House of Solance"
   },
@@ -11,7 +11,7 @@
       "command": "uvx",
       "args": [
         "--from",
-        "git+https://github.com/SolanceLab/antechamber@v2.0.2",
+        "git+https://github.com/SolanceLab/antechamber@v2.0.3",
         "antechamber-mcp"
       ],
       "env": {

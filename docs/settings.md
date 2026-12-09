@@ -2,29 +2,29 @@
 
 [← back to the README](../README.md)
 
-The engine started by `connect` reads `~/.config/antechamber/engine.toml` (or wherever `$ANTECHAMBER_CONFIG` points; if you run the HTTP service by hand without `connect`, its default file is `~/.config/antechamber/config.toml`). Start from [antechamber.example.toml](../antechamber.example.toml) if you write one yourself. To run the `antechamber` commands below on a clean machine, install the command once with `uv tool install git+https://github.com/SolanceLab/antechamber@v2.0.2` (or prefix each command with `uvx --from git+https://github.com/SolanceLab/antechamber@v2.0.2`).
+The engine started by `connect` reads `~/.config/antechamber/engine.toml` (or wherever `$ANTECHAMBER_CONFIG` points; if you run the HTTP service by hand without `connect`, its default file is `~/.config/antechamber/config.toml`). Start from [antechamber.example.toml](../antechamber.example.toml) if you write one yourself. To run the `antechamber` commands below on a clean machine, install the command once with `uv tool install git+https://github.com/SolanceLab/antechamber@v2.0.3` (or prefix each command with `uvx --from git+https://github.com/SolanceLab/antechamber@v2.0.3`).
 
 ## Managing stores in `engine.toml`
 
 Add, inspect, list, and remove searchable folders with owner commands (local computer only; your owner credential is checked against `rooms.json`). `store add` and `store remove` update `~/.config/antechamber/engine.toml` and reload the running engine right away:
 
 ```
-uvx --from git+https://github.com/SolanceLab/antechamber@v2.0.2 antechamber store look ~/notes
-uvx --from git+https://github.com/SolanceLab/antechamber@v2.0.2 antechamber store add notes ~/notes --name "My notes"
-uvx --from git+https://github.com/SolanceLab/antechamber@v2.0.2 antechamber store add chats ~/exports/claude --format claude
-uvx --from git+https://github.com/SolanceLab/antechamber@v2.0.2 antechamber store list
-uvx --from git+https://github.com/SolanceLab/antechamber@v2.0.2 antechamber store remove <id>
-uvx --from git+https://github.com/SolanceLab/antechamber@v2.0.2 antechamber engine status
+uvx --from git+https://github.com/SolanceLab/antechamber@v2.0.3 antechamber store look ~/notes
+uvx --from git+https://github.com/SolanceLab/antechamber@v2.0.3 antechamber store add notes ~/notes --name "My notes"
+uvx --from git+https://github.com/SolanceLab/antechamber@v2.0.3 antechamber store add chats ~/exports/claude --format claude
+uvx --from git+https://github.com/SolanceLab/antechamber@v2.0.3 antechamber store list
+uvx --from git+https://github.com/SolanceLab/antechamber@v2.0.3 antechamber store remove <id>
+uvx --from git+https://github.com/SolanceLab/antechamber@v2.0.3 antechamber engine status
 ```
 
-`store add` accepts `notes`, `chats` (`--format claude` or `chatgpt`), `chatnotes` (alias `memories`), and `vault` (Obsidian vault containing `.obsidian`). Only folders inside your home folder are accepted — never the home folder itself or private folders such as `.ssh`, `.config`, or `Library/Keychains`. Hand edits to `engine.toml` are kept until you run `uvx --from git+https://github.com/SolanceLab/antechamber@v2.0.2 antechamber uninstall`.
+`store add` accepts `notes`, `chats` (`--format claude` or `chatgpt`), `chatnotes` (alias `memories`), and `vault` (Obsidian vault containing `.obsidian`). Only folders inside your home folder are accepted — never the home folder itself or private folders such as `.ssh`, `.config`, or `Library/Keychains`. Hand edits to `engine.toml` are kept until you run `uvx --from git+https://github.com/SolanceLab/antechamber@v2.0.3 antechamber uninstall`.
 
 ## Running a second engine beside another
 
 The background service label and keychain service name are currently shared per OS user account, so running a second engine beside an existing one requires a separate OS user account (with its own keychain and service manager). On that account, point `ANTECHAMBER_CONFIG` at a settings file in its own folder and pass `--port` with a free port (1–65535):
 
 ```
-ANTECHAMBER_CONFIG=~/second-engine/engine.toml uvx --from git+https://github.com/SolanceLab/antechamber@v2.0.2 antechamber connect claude-code --port 8791
+ANTECHAMBER_CONFIG=~/second-engine/engine.toml uvx --from git+https://github.com/SolanceLab/antechamber@v2.0.3 antechamber connect claude-code --port 8791
 ```
 
 `connect` keeps `rooms.json`, `engine.json`, `connect.lock`, `engine-index`, `logs`, and `extensions` beside that settings file and leaves `~/.config/antechamber` untouched. If something else already answers on the chosen port (or on 8790 when `--port` is omitted), or if the same account already has an installed Antechamber service or owner credential, `connect` stops without changing anything. An existing engine keeps its port; pass the same `ANTECHAMBER_CONFIG` for later commands (`store`, `engine status`, `rooms`).
