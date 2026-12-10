@@ -209,6 +209,40 @@ def make_reader(fmt, max_bytes=None):
     return read
 
 
+def make_originals(fmt, max_bytes=None):
+    """(export file, thread, rows) -> {message id: its text as the export holds it}, for messages indexed in parts.
+    Cutting drops the space or line break at each cut, so the index alone cannot give the text back. `rows` are the
+    indexed parts; a message the file no longer holds as indexed is left out."""
+    read_conv = READERS[fmt]
+
+    def originals(path, thread, rows):
+        stored = {}
+        for r in rows:
+            mid, mark, k = r["id"].rpartition("#")
+            mid, k = (mid, int(k)) if mark and k.isdigit() else (r["id"], 1)
+            stored.setdefault(mid, {})[k] = r["text"]
+        out = {}
+        try:
+            with open_nofollow(path) as f:
+                for conv in iter_json_array(f, max_bytes=max_bytes):
+                    if not isinstance(conv, dict):
+                        continue
+                    tid, _title, msgs = read_conv(conv)
+                    if tid != thread:
+                        continue
+                    for mid, _sender, text, _date in msgs:
+                        if mid in stored and mid not in out:
+                            parts = _parts(text)
+                            if stored[mid] == dict(enumerate(parts, 1)):     # every part, none added or gone
+                                out[mid] = text
+                    if len(out) == len(stored):
+                        break
+        except (OSError, ValueError):
+            log.warning("chats: %s could not be read again", path)
+        return out
+    return originals
+
+
 def scan(path, max_bytes):
     """{file: (mtime, size)}: the export file itself, or the conversations*.json files in a folder."""
     if os.path.isdir(path):
@@ -319,6 +353,8 @@ def from_config(cfg, embedder=None):
         shelf = ix.local_shelf(iid, index, embedder, make_to_item(iid, name, index), int(inst.get("limit", 20)))
         shelf.open_visible = shelf.open = make_open(index)
         shelf.export_path = path
+        shelf.reader_kind = "chats"                      # the reader lists conversations and opens messages by id
+        shelf.reader_originals = make_originals(fmt, mx)
         ix.describe(shelf, inst, "Chats", "Your exported chat history.")
         shelves.append(shelf)
     return shelves

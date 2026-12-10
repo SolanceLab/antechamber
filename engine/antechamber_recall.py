@@ -269,7 +269,7 @@ def _private_in_winning_list(visibility, pools, order, ctx, n, asked=None):
 
 
 def recall(q, db=None, n=N_DEFAULT, shelves=None, windows=True, links=None, solo=False, channel=None, room=None,
-           sealed_marker=True):
+           sealed_marker=True, extra_seats=True):
     """Return {"query", "winners": [...], "shelves": {name: pool_size}, "failed": [names]}.
 
     Each winner is written out by the renderer registered for its kind (register_kind); an unregistered kind
@@ -282,6 +282,7 @@ def recall(q, db=None, n=N_DEFAULT, shelves=None, windows=True, links=None, solo
     `room` (a rooms.Caller) decides private access by room id. Barred rooms can receive a randomized
     `"sealed": SEALED_MARKER` (adapters.user_info.Visibility) when `sealed_marker` is True (tool calls);
     auto-recall hooks pass `sealed_marker=False` so they take no probe, show no marker and strip no source fields.
+    `extra_seats=False` gives every shelf regular seats (the reader's search of one shelf).
     """
     probe_spent = bool(sealed_marker) and room is not None and room.spend_sealed_probe()
     db = db or C.PG_DB
@@ -351,9 +352,9 @@ def recall(q, db=None, n=N_DEFAULT, shelves=None, windows=True, links=None, solo
     # summary-style shelves that otherwise push the raw evidence out of the top n (measured on a chat benchmark).
     winners, extras, rctx = [], [], _RCtx(db, windows)
     for key in order:
-        if len(winners) >= n and len(extras) >= EXTRA_SEATS:
+        if len(winners) >= n and (not extra_seats or len(extras) >= EXTRA_SEATS):
             break
-        side = key[0] in EXTRA_SEAT_NS            # side-seat kinds never take a regular seat
+        side = extra_seats and key[0] in EXTRA_SEAT_NS   # side-seat kinds never take a regular seat
         if (side and len(extras) >= EXTRA_SEATS) or (not side and len(winners) >= n):
             continue
         w = KINDS.get(key[0], _render_note)(item[key], rctx)

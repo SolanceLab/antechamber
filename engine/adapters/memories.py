@@ -464,6 +464,7 @@ def from_config(cfg, embedder=None):
         shelf.open_visible = shelf.open = make_open(index)
         shelf.redundant_with = list(red)   # declared for seating; recall does not act on it yet
         shelf.export_path = export
+        shelf.reader_kind = "chatnotes"
         shelf.derived_from = list(red)     # the read rule: these memories are as strict as the shelves they repeat
         ix.describe(shelf, inst, "Chat notes", "Short notes written from your chats.")
         shelves.append(shelf)

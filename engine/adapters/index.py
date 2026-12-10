@@ -511,6 +511,26 @@ class Index:
                 "SELECT id, sender, text, pos FROM passages WHERE thread=? AND pos BETWEEN ? AND ? ORDER BY pos",
                 (thread, pos - before, pos + after))]
 
+    def threads(self, limit, offset=0):
+        """The conversations indexed here, newest first: [{thread, title, last, messages}]. A long message cut into
+        parts (id, id#2, ...) counts once."""
+        with self._db() as db:
+            return [dict(r) for r in db.execute(
+                "SELECT thread, MAX(title) AS title, MAX(date) AS last, SUM(instr(id, '#') = 0) AS messages "
+                "FROM passages WHERE thread IS NOT NULL GROUP BY thread ORDER BY last DESC, thread LIMIT ? OFFSET ?",
+                (limit, offset))]
+
+    def thread_ids(self, thread):
+        """The passage ids of one conversation, in order."""
+        with self._db() as db:
+            return [r[0] for r in db.execute("SELECT id FROM passages WHERE thread=? ORDER BY pos, id", (thread,))]
+
+    def entries(self, limit, offset=0):
+        """Indexed passages, newest first: [{id, title, date, text}]."""
+        with self._db() as db:
+            return [dict(r) for r in db.execute(
+                "SELECT id, title, date, text FROM passages ORDER BY date DESC, id LIMIT ? OFFSET ?", (limit, offset))]
+
     def holds_session(self, session):
         """True when any indexed passage names this session id: as its conversation (thread) or in its metadata
         (`session` / `session_id`, as access.item_session reads them). Used to keep a badge from claiming a session

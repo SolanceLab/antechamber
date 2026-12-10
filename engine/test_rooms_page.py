@@ -458,7 +458,7 @@ class StaticPageChecks(unittest.TestCase):
     def test_page_files_have_no_external_assets_and_meet_ui_and_a11y_contract(self):
         page_dir = Path(rooms_ui.PAGE_DIR)
         files = sorted(p.name for p in page_dir.iterdir() if not p.name.startswith("."))
-        self.assertEqual(files, ["index.html", "rooms.css", "rooms.js"])
+        self.assertEqual(files, ["index.html", "reader.html", "reader.js", "rooms.css", "rooms.js"])
         html = (page_dir / "index.html").read_text(encoding="utf-8")
         css = (page_dir / "rooms.css").read_text(encoding="utf-8")
         js = (page_dir / "rooms.js").read_text(encoding="utf-8")
@@ -524,6 +524,7 @@ class StaticPageChecks(unittest.TestCase):
             "/antechamber/rooms/code",
             "/antechamber/rooms/agents/promote",
             "/antechamber/rooms/shelves/siloed",
+            "/antechamber/rooms/page/reader",     # the reader page a shelf row opens
         }
         self.assertEqual(paths, expected)
 

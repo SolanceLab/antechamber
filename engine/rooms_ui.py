@@ -51,6 +51,11 @@ def is_page_path(path):
     return path == "/antechamber/rooms/page" or path.startswith("/antechamber/rooms/page/")
 
 
+def is_hidden_path(path):
+    """Paths a non-local request is told do not exist: the page, and the reader's routes."""
+    return is_page_path(path) or path.startswith("/antechamber/rooms/reader/")
+
+
 class PageSession:
     """Verified local Rooms page session, bound to the registry's owner hash.
     Only PageAuth.verify_cookie() makes one."""
@@ -211,11 +216,11 @@ def _read_page_file(name):
         return f.read()
 
 
-def _serve_html(h, qs):
+def _serve_html(h, qs, name="index.html"):
     if remote_access.is_remote_request(h):
         return h._send(404, {"error": "not found"})
     try:
-        raw = _read_page_file("index.html").decode("utf-8")
+        raw = _read_page_file(name).decode("utf-8")
     except OSError:
         return h._send(404, {"error": "not found"})
     csrf = ""
@@ -308,3 +313,7 @@ def register(service):
     service.add_get("/antechamber/rooms/page/rooms.js", _serve_asset("rooms.js", "application/javascript; charset=utf-8"))
     service.add_post("/antechamber/rooms/page/token", _mint_token)
     service.add_post("/antechamber/rooms/page/session", _exchange_session)
+    service.add_get("/antechamber/rooms/page/reader", lambda h, qs: _serve_html(h, qs, "reader.html"))
+    service.add_get("/antechamber/rooms/page/reader.js", _serve_asset("reader.js", "application/javascript; charset=utf-8"))
+    import reader_ui
+    reader_ui.register(service)

@@ -22,7 +22,7 @@ CORE_EXTENSIONS = frozenset({"mcp_http:register"})
 EXTENSIONS_LOADED = []
 EXTENSIONS_FAILED = {}   # spec -> reason string for add-ons skipped at startup
 VERB_ROUTES = {}   # (method, path) -> fn(handler) for PUT/DELETE/PATCH; unregistered pairs keep the stdlib 501
-HOOKS = {"before_recall": [], "after_recall": [], "on_error": [], "health_extra": []}
+HOOKS = {"before_recall": [], "after_recall": [], "on_error": [], "health_extra": [], "resolve_message": []}
 
 def add_get(path, fn):
     """fn(handler, qs) answers GET path (it calls handler._send(code, obj))."""
@@ -44,7 +44,8 @@ def add_verb(method, path, fn):
 
 def add_hook(name, fn):
     """before_recall(q) -> (early answer or None, extra keys); after_recall(q, out); on_error(q, e) -> (code, obj);
-    health_extra() -> extra /health keys. Hooks run in the order they were added; adding one twice is a no-op."""
+    health_extra() -> extra /health keys; resolve_message(id) -> where the reader finds a message whose id is not an
+    export's own (see reader_ui), or None. Hooks run in the order they were added; adding one twice is a no-op."""
     if fn not in HOOKS[name]:
         HOOKS[name].append(fn)
 
@@ -336,7 +337,7 @@ class H(BaseHTTPRequestHandler):
             return False
         if not local_request(self):
             import rooms_ui
-            if rooms_ui.is_page_path(urllib.parse.urlparse(getattr(self, "path", "") or "").path):
+            if rooms_ui.is_hidden_path(urllib.parse.urlparse(getattr(self, "path", "") or "").path):
                 self._send(404, {"error": "not found"})
             else:
                 self._send(403, {"error": "not a local request"})

@@ -13,6 +13,8 @@
     codex: "Codex",
     antigravity: "Antigravity",
   };
+  const READER_PAGE = "/antechamber/rooms/page/reader";
+  const RETURN_KEY = "antechamber-reader-return";
   const SHARED_KEY_LINE =
     "These agents share this app's key, so they can speak as each other. To keep them apart, give each its own app setup.";
   const REMOTE_WARNING =
@@ -619,13 +621,14 @@
       .map((sh) => {
         const journal = Boolean(sh.journal);
         return `<li class="shelf-row">
-          <div class="shelf-text">
+          <a class="shelf-text shelf-open" href="${READER_PAGE}?shelf=${encodeURIComponent(sh.name)}">
             <span class="shelf-name">${esc(sh.label || sh.name)}${
               journal ? ' <span class="meta">· always per agent</span>' : ""
             }</span>
             ${sh.label ? `<span class="shelf-id">${esc(sh.name)}</span>` : ""}
             ${sh.about ? `<span class="meta">${esc(sh.about)}</span>` : ""}
-          </div>
+            <span class="shelf-cue">Open</span>
+          </a>
           ${switchButton({
             label: "Siloed",
             stateText: sh.siloed ? "On" : "Off",
@@ -1022,12 +1025,31 @@
     }
   });
 
+  // Where the reader was headed when it found no session: go back there once, right after signing in.
+  function readerReturn() {
+    try {
+      const saved = JSON.parse(window.localStorage.getItem(RETURN_KEY) || "null");
+      window.localStorage.removeItem(RETURN_KEY);
+      if (saved && String(saved.query).startsWith("?") && Date.now() - saved.at < 15 * 60 * 1000) {
+        return saved.query;
+      }
+    } catch (_err) {
+      // storage is off: stay on this page
+    }
+    return "";
+  }
+
   async function init() {
     const token = extractFragmentToken();
     clearFragment();
     if (token) {
       const ok = await exchangeToken(token);
       if (!ok) return;
+      const back = readerReturn();
+      if (back) {
+        window.location.replace(READER_PAGE + back);
+        return;
+      }
     }
     await loadAll();
   }

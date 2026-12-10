@@ -174,11 +174,12 @@ def from_config(cfg, embedder=None):
         shelf.vault_folder = folder   # read by add-ons that open a whole note; recall never uses it
         shelf.vault_map = vm   # read by add-ons that open a whole note; recall never uses it
         shelf.vault_map_sha256 = str(inst.get("vault_map_sha256") or "").lower()   # read by add-ons that open a whole note; recall never uses it
-        from .notes import make_open_note
+        from .notes import make_open_note, scan
         shelf.open = make_open_note(
             folder, "**/*.md", 2_000_000, split=split_vault_id)   # read only by the MCP open_item tool
         shelf.root, shelf.item_paths = folder, split_vault_id   # the read rule finds journals (pen/) by path
         shelf.open_path = shelf.open.exact   # the read rule checks a hit against the exact file it came from
+        shelf.reader_kind, shelf.reader_files = "files", lambda folder=folder: scan(folder, "**/*.md", 2_000_000)
 
         def candidates(words, folder=folder, open_rel=shelf.open_path):
             """Every section of every note that holds any of `words`, whole (no ranking, score floor, snippet or
