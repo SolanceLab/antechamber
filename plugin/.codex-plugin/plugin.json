@@ -1,6 +1,6 @@
 {
   "name": "antechamber",
-  "version": "2.0.5",
+  "version": "2.1.0",
   "description": "Antechamber on your own computer: one question searches every store you connect and returns only the best matches.",
   "author": {
     "name": "House of Solance",
@@ -16,7 +16,7 @@
           "hooks": [
             {
               "type": "command",
-              "command": "command -v uvx >/dev/null 2>&1 && uvx --from git+https://github.com/SolanceLab/antechamber@v2.0.5 antechamber-hook claim --app codex || true",
+              "command": "command -v uvx >/dev/null 2>&1 && uvx --from git+https://github.com/SolanceLab/antechamber@v2.1.0 antechamber-hook claim --app codex || true",
               "timeout": 10
             }
           ]
@@ -27,7 +27,7 @@
           "hooks": [
             {
               "type": "command",
-              "command": "command -v uvx >/dev/null 2>&1 && uvx --from git+https://github.com/SolanceLab/antechamber@v2.0.5 antechamber-hook recall --app codex || true",
+              "command": "command -v uvx >/dev/null 2>&1 && uvx --from git+https://github.com/SolanceLab/antechamber@v2.1.0 antechamber-hook recall --app codex || true",
               "timeout": 3
             }
           ]

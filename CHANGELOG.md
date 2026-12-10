@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.1.0 — 10 December 2026
+
+- **The reader.** Tap a shelf on the Rooms page to browse and search what is on it, and read one item at a time. Owner only, inside the Rooms page and its owner login; it reads only and stores nothing. Shelves with no listing are search only.
+- **Open one chat message by its id.** The reader shows the conversation around it, with earlier and later paging. An add-on can teach the engine other message ids (`resolve_message` hook); an id nothing can open says the full message isn't in the reader yet. A `can-open` route lets a host ask first.
+
 ## 2.0.5 — 10 December 2026
 
 - The Rooms page lists shelves by plain name, with the short shelf id kept small underneath and a one-line description where the shelf has one. A shelf may carry an optional `label` and `about`; the built-in shelves have them, and `GET /antechamber/rooms/shelves` returns them.
