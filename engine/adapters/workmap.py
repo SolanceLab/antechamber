@@ -201,5 +201,6 @@ def from_config(cfg, embedder=None):
         shelf = FnShelf(iid, search, iid, "id")
         shelf.index = idx
         shelf.open = idx.open_text       # read only by the MCP open_item tool
+        ix.describe(shelf, inst, "Work record", "Your decisions, pipelines, tasks and releases.")
         shelves.append(shelf)
     return shelves

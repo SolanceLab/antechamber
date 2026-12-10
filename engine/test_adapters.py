@@ -526,6 +526,17 @@ class Check(TempDirCase):
 
 
 # ---------------------------------------------------------------------------------------------- degraded
+class PlainNames(TempDirCase):
+    def test_configured_name_is_the_label_else_plain_words(self):
+        os.mkdir(os.path.join(self.tmp, "n"))
+        cfg = {"_config_dir": self.tmp, "index": {"dir": os.path.join(self.tmp, "idx")},
+               "adapters": {"notes": [{"id": "a", "name": "My notes", "folder": "n"},
+                                      {"id": "b", "folder": "n"}]}}
+        a, b = adapters.load(cfg, embedder=embedders.HashEmbedder())
+        self.assertEqual((a.label, b.label), ("My notes", "Notes"))
+        self.assertTrue(a.about and b.about)
+
+
 class Degraded(TempDirCase):
     def test_question_embedding_fails_words_still_answer(self):
         emb = FailingEmbedder()

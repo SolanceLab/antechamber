@@ -650,6 +650,13 @@ def instance_ids(inst, kind):
     return iid, name
 
 
+def describe(shelf, inst, label, about):
+    """The plain words the Rooms page shows for a shelf: the configured name when there is one, else `label`."""
+    shelf.label = inst.get("name") or label
+    shelf.about = about
+    return shelf
+
+
 def mark_degraded(ctx, iid):
     """Tell recall this adapter answered by words only (its question embedding failed)."""
     try:

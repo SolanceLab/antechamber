@@ -997,8 +997,8 @@ class Registry:
         return OwnerCaller(self)
 
     def list_shelves(self, cred, shelves):
-        """Every configured shelf with its switch: [{name, siloed, journal}]. `shelves` are the shelf objects (or
-        names). A journal shelf (its folder is a pen folder) is always per agent: siloed True, journal True."""
+        """Every configured shelf with its switch: [{name, label, about, siloed, journal}]. `shelves` are the shelf
+        objects (or names). label and about are the shelf's optional plain words (None when it has none). A journal shelf (its folder is a pen folder) is always per agent: siloed True, journal True."""
         import access
         data = self._load()
         if not data:
@@ -1010,6 +1010,7 @@ class Registry:
             name = getattr(s, "name", s)
             journal = access.is_journal_shelf(s)
             out.append({"name": name, "journal": journal,
+                        "label": getattr(s, "label", None), "about": getattr(s, "about", None),
                         "siloed": journal or (stored.get(name) or {}).get("siloed") is True})
         return out
 

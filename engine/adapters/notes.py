@@ -321,6 +321,7 @@ def from_config(cfg, embedder=None):
                                int(inst.get("limit", 20)))
         shelf.open = make_open_note(root, pattern, mfb)   # read only by the MCP open_item tool
         shelf.root = root                                 # the read rule finds journals (pen/) by path
+        ix.describe(shelf, inst, "Notes", "The notes in your notes folder.")
         shelves.append(shelf)
     return shelves
 

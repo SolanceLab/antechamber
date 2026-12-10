@@ -437,6 +437,23 @@ class CliOpenRooms(unittest.TestCase):
         self.assertEqual(rc2, 5)
 
 
+class ShelfPlainNames(RoomsPageCase):
+    def test_shelves_response_carries_label_and_about_or_nulls(self):
+        self.fake_shelves["notes"].label = "My notes"
+        self.fake_shelves["notes"].about = "The notes in your notes folder."
+        recall.SHELVES["notes"] = self.fake_shelves["notes"]
+        _, cookie, csrf, _ = self._mint_and_exchange()
+        r = _dispatch("GET", "/antechamber/rooms/shelves",
+                      headers={"Cookie": cookie, "X-Antechamber-CSRF": csrf})
+        self.assertEqual(r["status"], 200)
+        got = {s["name"]: s for s in json.loads(r["body"])["shelves"]}
+        self.assertEqual((got["notes"]["label"], got["notes"]["about"]),
+                         ("My notes", "The notes in your notes folder."))
+        self.assertIsNone(got["user-info"]["label"])
+        self.assertIsNone(got["user-info"]["about"])
+        self.assertEqual(set(got["notes"]), {"name", "label", "about", "siloed", "journal"})
+
+
 class StaticPageChecks(unittest.TestCase):
     def test_page_files_have_no_external_assets_and_meet_ui_and_a11y_contract(self):
         page_dir = Path(rooms_ui.PAGE_DIR)
@@ -487,6 +504,11 @@ class StaticPageChecks(unittest.TestCase):
         self.assertIn("it gets a new key and you choose its agents again.", js)
         self.assertIn("No rooms are connected.", js)
         self.assertIn("Your engine is not answering", js)
+        # A shelf shows its plain name with the id underneath; without one, the id
+        self.assertIn("esc(sh.label || sh.name)", js)
+        self.assertIn('<span class="shelf-id">${esc(sh.name)}</span>', js)
+        self.assertIn("esc(sh.about)", js)
+        self.assertIn('data-toggle-shelf="${esc(sh.name)}"', js)
         # Every API path in JS is an existing owner route (plus /page/session exchange)
         paths = set(re.findall(r'["\'](/antechamber/rooms[^"\']*)["\']', js))
         expected = {

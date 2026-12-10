@@ -155,6 +155,7 @@ def from_config(cfg, embedder=None):
 
         shelf = FnShelf(iid, search, iid, "id")
         shelf.index = status
+        ix.describe(shelf, inst, "Database", "Passages from a database table you connected.")
         shelves.append(shelf)
     return shelves
 

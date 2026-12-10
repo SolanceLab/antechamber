@@ -74,5 +74,6 @@ def from_config(cfg):
                 raise ServiceError(str(e)) from None
             return parse_answer(payload, iid, name)
 
-        shelves.append(FnShelf(iid, search, iid, "id"))
+        shelves.append(ix.describe(FnShelf(iid, search, iid, "id"), inst, "Search service",
+                                   "Results from a search service you connected."))
     return shelves

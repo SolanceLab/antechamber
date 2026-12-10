@@ -26,7 +26,7 @@ python3 engine/recall_service.py
 
 ### Connect other assistants
 
-The HTTP service answers MCP clients on the same computer that hold a room key. The shared key and channel keys are retired. Install the command once with `uv tool install git+https://github.com/SolanceLab/antechamber@v2.0.4` (or prefix each command below with `uvx --from git+https://github.com/SolanceLab/antechamber@v2.0.4`). Run `antechamber connect claude-code` (or `codex`) once; it makes that app's room key, keeps it in your keychain, and the plugin sends it for you.
+The HTTP service answers MCP clients on the same computer that hold a room key. The shared key and channel keys are retired. Install the command once with `uv tool install git+https://github.com/SolanceLab/antechamber@v2.0.5` (or prefix each command below with `uvx --from git+https://github.com/SolanceLab/antechamber@v2.0.5`). Run `antechamber connect claude-code` (or `codex`) once; it makes that app's room key, keeps it in your keychain, and the plugin sends it for you.
 
 - **Any other MCP client:** run `antechamber connect "<a name for it>"`. Its key is kept in your keychain under the name connect prints. The client sends it as `Authorization: Bearer <room key>` to `http://127.0.0.1:8790/mcp`.
 

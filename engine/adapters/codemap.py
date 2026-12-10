@@ -179,5 +179,6 @@ def from_config(cfg, embedder=None):
 
         shelf = FnShelf(iid, search, iid, "id")
         shelf.index = idx
+        ix.describe(shelf, inst, "Code map", "The parts of your code and how they connect.")
         shelves.append(shelf)
     return shelves

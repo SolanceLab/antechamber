@@ -619,9 +619,13 @@
       .map((sh) => {
         const journal = Boolean(sh.journal);
         return `<li class="shelf-row">
-          <span class="shelf-name">${esc(sh.name)}${
-            journal ? ' <span class="meta">· always per agent</span>' : ""
-          }</span>
+          <div class="shelf-text">
+            <span class="shelf-name">${esc(sh.label || sh.name)}${
+              journal ? ' <span class="meta">· always per agent</span>' : ""
+            }</span>
+            ${sh.label ? `<span class="shelf-id">${esc(sh.name)}</span>` : ""}
+            ${sh.about ? `<span class="meta">${esc(sh.about)}</span>` : ""}
+          </div>
           ${switchButton({
             label: "Siloed",
             stateText: sh.siloed ? "On" : "Off",

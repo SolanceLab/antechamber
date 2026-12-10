@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.0.5 — 10 December 2026
+
+- The Rooms page lists shelves by plain name, with the short shelf id kept small underneath and a one-line description where the shelf has one. A shelf may carry an optional `label` and `about`; the built-in shelves have them, and `GET /antechamber/rooms/shelves` returns them.
+
 ## 2.0.4 — 10 December 2026
 
 - Recall honours shelves you name (`?shelves=` on the recall door, the MCP `search_store` tool): exactly those shelves are searched, and the answer says which. An unknown shelf, an empty list or a start date (`since`, not supported yet) is refused with a plain reason instead of quietly searching everything.

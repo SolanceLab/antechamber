@@ -23,7 +23,7 @@ Made by House of Solance · free for noncommercial use · credit required
 
 [Scriptorium](https://github.com/SolanceLab/scriptorium) writes entries and chat notes, and Antechamber finds notes and chat lines without writing anything.
 
-> 🆕 **New in 2.0.4:** recall searches exactly the shelves you name, and a shelf can join automatic recall for one agent only (matched by its agent id), so an agent's own opt-in shelf comes up without being asked.
+> 🆕 **New in 2.0.5:** the Rooms page names every shelf in plain words, with its short id underneath, so you can tell what each one holds before you silo it.
 
 <table>
 <tr>
@@ -87,11 +87,11 @@ claude plugin marketplace add SolanceLab/plugins
 claude plugin install antechamber@solancelab
 ```
 
-In Codex: `codex plugin marketplace add SolanceLab/plugins`, then `codex plugin add antechamber@solancelab`. Codex runs plugin hooks only after you trust them: after `uvx --from git+https://github.com/SolanceLab/antechamber@v2.0.4 antechamber connect codex`, trust the Antechamber hooks when Codex asks, or the session claim and auto-recall stay off (the tools still work).
+In Codex: `codex plugin marketplace add SolanceLab/plugins`, then `codex plugin add antechamber@solancelab`. Codex runs plugin hooks only after you trust them: after `uvx --from git+https://github.com/SolanceLab/antechamber@v2.0.5 antechamber connect codex`, trust the Antechamber hooks when Codex asks, or the session claim and auto-recall stay off (the tools still work).
 
-In Antigravity: `agy plugin install ./plugin` from a checkout of this repo, then `uvx --from git+https://github.com/SolanceLab/antechamber@v2.0.4 antechamber connect antigravity`.
+In Antigravity: `agy plugin install ./plugin` from a checkout of this repo, then `uvx --from git+https://github.com/SolanceLab/antechamber@v2.0.5 antechamber connect antigravity`.
 
-Then connect Claude Code once in a terminal (`uvx --from git+https://github.com/SolanceLab/antechamber@v2.0.4 antechamber connect claude-code`), and add your folders with `uvx --from git+https://github.com/SolanceLab/antechamber@v2.0.4 antechamber store look ~/notes` and `uvx --from git+https://github.com/SolanceLab/antechamber@v2.0.4 antechamber store add notes ~/notes`. Your folders stay on your computer. Details: [Setting up the plugin](docs/plugin-setup.md).
+Then connect Claude Code once in a terminal (`uvx --from git+https://github.com/SolanceLab/antechamber@v2.0.5 antechamber connect claude-code`), and add your folders with `uvx --from git+https://github.com/SolanceLab/antechamber@v2.0.5 antechamber store look ~/notes` and `uvx --from git+https://github.com/SolanceLab/antechamber@v2.0.5 antechamber store add notes ~/notes`. Your folders stay on your computer. Details: [Setting up the plugin](docs/plugin-setup.md).
 
 ## What it is
 
@@ -107,7 +107,7 @@ Run the HTTP service yourself for several assistants at once, a key, or the remo
 
 ## Settings
 
-The engine keeps its settings in `~/.config/antechamber/engine.toml`. Manage your folders from a terminal with `uvx --from git+https://github.com/SolanceLab/antechamber@v2.0.4 antechamber store list` (plus `store look`, `store add`, and `store remove`), or edit the file by hand. If you run the HTTP service yourself without `connect`, start from [antechamber.example.toml](antechamber.example.toml). Every section and shelf type: [Settings](docs/settings.md).
+The engine keeps its settings in `~/.config/antechamber/engine.toml`. Manage your folders from a terminal with `uvx --from git+https://github.com/SolanceLab/antechamber@v2.0.5 antechamber store list` (plus `store look`, `store add`, and `store remove`), or edit the file by hand. If you run the HTTP service yourself without `connect`, start from [antechamber.example.toml](antechamber.example.toml). Every section and shelf type: [Settings](docs/settings.md).
 
 ## Tools
 
@@ -121,7 +121,7 @@ Over plain HTTP the service also answers `GET /antechamber/recall?q=...&limit=..
 
 ## Updates
 
-Third-party marketplaces do not auto-update by default. To turn it on once: `/plugin` > Marketplaces > `solancelab` > Enable auto-update. To update manually: `claude plugin marketplace update solancelab` then `claude plugin update antechamber@solancelab`, then restart. Updating the plugin and running `uvx --from git+https://github.com/SolanceLab/antechamber@v2.0.4 antechamber connect claude-code` (or `codex`, `antigravity`) rewrites the background service to the new version and restarts it (the connector also rewrites a stale service automatically on next use).
+Third-party marketplaces do not auto-update by default. To turn it on once: `/plugin` > Marketplaces > `solancelab` > Enable auto-update. To update manually: `claude plugin marketplace update solancelab` then `claude plugin update antechamber@solancelab`, then restart. Updating the plugin and running `uvx --from git+https://github.com/SolanceLab/antechamber@v2.0.5 antechamber connect claude-code` (or `codex`, `antigravity`) rewrites the background service to the new version and restarts it (the connector also rewrites a stale service automatically on next use).
 
 Once a day it checks GitHub for a newer version and sends nothing about you; `PLUGIN_UPDATE_CHECK=0` turns that off.
 

@@ -319,5 +319,6 @@ def from_config(cfg, embedder=None):
         shelf = ix.local_shelf(iid, index, embedder, make_to_item(iid, name, index), int(inst.get("limit", 20)))
         shelf.open_visible = shelf.open = make_open(index)
         shelf.export_path = path
+        ix.describe(shelf, inst, "Chats", "Your exported chat history.")
         shelves.append(shelf)
     return shelves

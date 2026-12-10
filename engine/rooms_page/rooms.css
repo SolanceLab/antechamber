@@ -583,9 +583,21 @@ body {
   min-width: 0;
 }
 
-.shelf-name {
+.shelf-text {
+  display: flex;
+  flex-direction: column;
   min-width: 0;
   flex: 1 1 10rem;
+  overflow-wrap: anywhere;
+}
+
+.shelf-id {
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  color: var(--page-muted);
+}
+
+.shelf-name {
   font-size: 0.875rem;
   font-weight: 500;
   overflow-wrap: anywhere;

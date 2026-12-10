@@ -187,5 +187,8 @@ def from_config(cfg, embedder=None):
         shelf.candidates = candidates
         if idx is not None:
             shelf.index = idx
+        label, about = (("Vault sections", "Sections of the notes in your Obsidian vault.") if sections
+                        else ("Vault", "The notes in your Obsidian vault."))
+        ix.describe(shelf, inst, label, about)
         shelves.append(shelf)
     return shelves

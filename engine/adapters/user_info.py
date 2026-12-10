@@ -497,5 +497,6 @@ def from_config(cfg):
 
         shelf = ix.local_shelf(iid, index, None, to_item, int(inst.get("limit", 20)), keyword_ids=keyword_ids)
         shelf.notebook_path = path
+        ix.describe(shelf, inst, "About you", "Facts about you from your notebook.")
         shelves.append(shelf)
     return shelves

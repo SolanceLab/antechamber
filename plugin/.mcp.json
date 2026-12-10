@@ -4,7 +4,7 @@
       "command": "uvx",
       "args": [
         "--from",
-        "git+https://github.com/SolanceLab/antechamber@v2.0.4",
+        "git+https://github.com/SolanceLab/antechamber@v2.0.5",
         "antechamber-mcp"
       ],
       "env": {
