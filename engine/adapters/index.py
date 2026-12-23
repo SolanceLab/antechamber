@@ -203,9 +203,14 @@ class Index:
     def _refresh(self):
         self._probe()
         self._emb = {"tried": 0, "ok": 0, "error": None}
+        self._unembedded = {}             # path -> error, for files left searchable by words only
         try:
             return self._refresh_files()
         finally:
+            if self._unembedded:
+                path, why = next(iter(self._unembedded.items()))
+                log.warning("index %s: embedding failed for %d files (e.g. %s: %s); searchable by words until a "
+                            "refresh can embed them", self.path, len(self._unembedded), path, why)
             e = self._emb
             self.embed_error, self.embed_partial = None, None
             if e["tried"] and e["ok"] == 0:
@@ -270,9 +275,9 @@ class Index:
             log.warning("index %s: %s not indexed (%s); kept last version", self.path, path, e)
             stats["failed"] += 1
             return False
-        if res == "embed_failed":
+        if res != "ok":
             stats["embed_failed"] += 1
-        return True
+        return res != "embed_pending"
 
     def _take_over(self, db, path, ids):
         """Ids this file keeps that a later path holds: the later file loses them and is marked dups, so the
@@ -349,9 +354,16 @@ class Index:
                     prev = db.execute("SELECT embedded FROM files WHERE path=?", (path,)).fetchone()
                     if prev is not None and prev[0]:
                         raise EmbedError(f"embedding failed ({e})")   # last good vectors stay
-                    log.warning("index %s: embedding %s failed (%s); searchable by words until the next refresh",
-                                self.path, path, e)
+                    self._unembedded[path] = str(e)[:200]
                     embedded, vecs = 0, [None] * len(keep)
+        # still no vectors, same bytes, same passages: leave the stored rows alone (no rewrite on every retry)
+        if not embedded:
+            old = db.execute("SELECT * FROM files WHERE path=?", (path,)).fetchone()
+            if (old is not None and old["sha256"] == sha and not old["embedded"]
+                    and {r[0] for r in db.execute("SELECT id FROM passages WHERE path=?", (path,))} == seen):
+                if (old["mtime"], old["size"], old["dups"]) != (mtime, size, dups):
+                    db.execute("UPDATE files SET mtime=?, size=?, dups=? WHERE path=?", (mtime, size, dups, path))
+                return "embed_pending"
         # then one swap
         db.execute("BEGIN IMMEDIATE")
         try:

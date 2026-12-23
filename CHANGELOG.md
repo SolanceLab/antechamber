@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.1.1 — 23 December 2026
+
+- When embedding fails (the model is unreachable or returns the wrong size), files that have not changed are no longer written to the index again on every refresh. They stay searchable by words and get their vectors once embedding works.
+- An unreachable model now logs one warning per refresh for each index, with the number of files and one example, instead of one per file.
+
 ## 2.1.0 — 10 December 2026
 
 - **The reader.** Tap a shelf on the Rooms page to browse and search what is on it, and read one item at a time. Owner only, inside the Rooms page and its owner login; it reads only and stores nothing. Shelves with no listing are search only.

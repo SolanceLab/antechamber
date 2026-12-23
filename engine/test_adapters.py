@@ -961,5 +961,120 @@ class ReviewFixes(TempDirCase):
         self.assertTrue(os.path.exists(c))
 
 
+# ---------------------------------------------------------------------------------------------- failed embeddings
+class FailedEmbeddingWrites(TempDirCase):
+    """An embedder that stays down (or the wrong size) must not rewrite unchanged files on every refresh."""
+    TEXTS = {"a.md": "# A\n\nApples grow on the old tree by the gate.\n",
+             "b.md": "# B\n\nBlue paint for the shed door, two coats.\n",
+             "c.md": "# C\n\nCherries ripen late in the shaded corner.\n"}
+
+    write = LocalIndex.write
+    make = LocalIndex.make
+
+    def setUp(self):
+        super().setUp()
+        self.root = os.path.join(self.tmp, "n")
+        os.mkdir(self.root)
+        for name, text in self.TEXTS.items():
+            self.write(os.path.join(self.root, name), text, 1000)
+
+    def count_writes(self, idx):
+        with idx._db() as db:
+            db.execute("CREATE TABLE writes(what TEXT)")
+            for table in ("passages", "terms"):
+                for op in ("INSERT", "UPDATE", "DELETE"):
+                    db.execute(f"CREATE TRIGGER count_{table}_{op} AFTER {op} ON {table} "
+                               f"BEGIN INSERT INTO writes VALUES('{table} {op}'); END")
+
+    def writes(self, idx):
+        with idx._db() as db:
+            return db.execute("SELECT COUNT(*) FROM writes").fetchone()[0]
+
+    def generation(self, idx):
+        with idx._db() as db:
+            return db.execute("SELECT value FROM meta WHERE key='generation'").fetchone()[0]
+
+    def vectors(self, idx):
+        with idx._db() as db:
+            return db.execute("SELECT COUNT(*) FROM passages WHERE vec IS NOT NULL").fetchone()[0]
+
+    def assert_stays_put(self, idx):
+        first = idx.refresh()
+        self.assertEqual((first["added"], first["embed_failed"]), (3, 3))
+        self.count_writes(idx)
+        gen = self.generation(idx)
+        for _ in range(3):
+            s = idx.refresh()
+            self.assertEqual((s["added"], s["changed"], s["retaken"], s["failed"], s["embed_failed"]), (0, 0, 0, 0, 3))
+        self.assertEqual(self.writes(idx), 0)
+        self.assertEqual(self.generation(idx), gen)
+        self.assertTrue(idx.keyword("cherries"))
+
+    def test_embedder_down_does_not_rewrite(self):
+        emb = FailingEmbedder()
+        emb.fail = True
+        idx = self.make(self.root, emb)
+        self.assert_stays_put(idx)
+        os.utime(os.path.join(self.root, "a.md"), (2000, 2000))           # touched: only the files row moves
+        idx.refresh()
+        self.assertEqual(self.writes(idx), 0)
+        with idx._db() as db:
+            self.assertEqual(db.execute("SELECT mtime FROM files WHERE path LIKE '%a.md'").fetchone()[0], 2000)
+
+    def test_wrong_size_does_not_rewrite(self):
+        self.assert_stays_put(self.make(self.root, WrongSize(64)))
+
+    def test_recovery_writes_vectors_by_itself(self):
+        emb = FailingEmbedder()
+        emb.fail = True
+        idx = self.make(self.root, emb)
+        idx.refresh()
+        idx.refresh()
+        emb.fail = False
+        s = idx.refresh()
+        self.assertEqual((s["changed"], s["embed_failed"]), (3, 0))
+        self.assertEqual(self.vectors(idx), 3)
+        self.assertEqual(idx.refresh()["unchanged"], 3)
+
+    def test_changed_text_is_indexed_while_down(self):
+        emb = FailingEmbedder()
+        emb.fail = True
+        idx = self.make(self.root, emb)
+        idx.refresh()
+        self.write(os.path.join(self.root, "a.md"), "# A\n\nPears grow on the young tree by the wall.\n", 2000)
+        s = idx.refresh()
+        self.assertEqual((s["changed"], s["embed_failed"]), (1, 3))
+        self.assertTrue(idx.keyword("pears"))
+        self.assertEqual(idx.keyword("apples"), [])
+
+    def test_shared_id_moves_to_the_later_file_while_down(self):
+        a, b = os.path.join(self.root, "a.md"), os.path.join(self.root, "b.md")
+        shared = {"id": "shared", "text": "a passage about the lighthouse"}
+        held = {a: [shared], b: [shared, {"id": "own", "text": "a passage about the harbour"}]}
+        emb = FailingEmbedder()
+        emb.fail = True
+        idx = ix.Index(os.path.join(self.tmp, "i.sqlite"), {"t": 1}, emb,
+                       lambda: {p: (1000.0, 10) for p in (a, b) if os.path.exists(p)},
+                       lambda path: [dict(x) for x in held[path]])
+        idx.refresh()
+        idx.refresh()
+        os.remove(a)
+        idx.refresh()
+        self.assertEqual(idx.rows(["shared"])[0]["path"], b)
+        self.assertTrue(idx.keyword("lighthouse"))
+
+    def test_one_summary_warning_per_refresh(self):
+        emb = FailingEmbedder()
+        emb.fail = True
+        idx = self.make(self.root, emb)
+        for _ in range(2):
+            with self.assertLogs(ix.log, level="WARNING") as logs:
+                idx.refresh()
+            lines = [line for line in logs.output if "size check" not in line]     # the probe's own line
+            self.assertEqual(len(lines), 1, logs.output)
+            for part in ("3 files", "a.md", "embedder down", idx.path):
+                self.assertIn(part, lines[0])
+
+
 if __name__ == "__main__":
     unittest.main()
